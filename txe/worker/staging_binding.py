@@ -9,13 +9,14 @@ cluster (TXE-9003). It now reads the contract itself, and holds no UID and no ph
 
     staging_binding.py TXE_REPO
 
-TXE_REPO is a local clone of txehq/txe, given explicitly. Its configured `remote.origin.url` must
-name github.com/txehq/txe. The clone's remote-tracking ref is brought up to date first
-(`git fetch origin +refs/heads/main:refs/remotes/origin/main`, a ref update only; the working tree,
-the index and every branch are left alone), and the contract is read from that exact commit, never
-from the working tree. A fetch that fails is a refusal, never a fall-back to the ref already there.
-Nothing from the clone is executed. The fetch itself follows the operator's own git configuration
-for that remote, as every git command in that clone does.
+TXE_REPO is a local clone of txehq/txe, given explicitly. The URL its origin fetches from, after
+any url.*.insteadOf rewrite (`git ls-remote --get-url origin`), must be github.com/txehq/txe. The
+commit read is the one origin's refs/heads/main names when this run asks (`git ls-remote`); the
+clone's remote-tracking ref is then brought up to date (`git fetch origin
++refs/heads/main:refs/remotes/origin/main`, a ref update only; the working tree, the index and every
+branch are left alone), and the contract is read from that commit by its id, never from the working
+tree and never through a ref another fetch could move. A remote read or a fetch that fails is a
+refusal, never a fall-back to what the clone already had. Nothing from the clone is executed.
 
 On success it prints one line, tab-separated: context, uid, namespace, the txe commit read, and
 that commit's date (ISO 8601). Anything it cannot place is refused on stderr with exit 1:
@@ -66,20 +67,36 @@ def parse(text, source=CONTRACT):
             continue
         m = _KEY.match(line)
         if line[0] != " ":
-            in_cluster = bool(m) and m.group("key") == "cluster"
+            # Every top-level line of the contract is a plain `key:` line; anything
+            # else (a quoted key, a document marker, a flow mapping) could hide a
+            # second binding, so it is refused rather than skipped.
+            if not m:
+                raise Refused(f"{source}:{n} is a top-level line this reader cannot place")
+            in_cluster = m.group("key") == "cluster"
             in_identity = False
             if in_cluster:
                 blocks += 1
+                if m.group("value"):
+                    raise Refused(f"{source}:{n} cluster: carries a value; it must be a mapping")
             continue
-        if not in_cluster or not m:
+        if not in_cluster:
             continue
-        indent, key = len(m.group("indent")), m.group("key")
+        # Inside the cluster block every line is a `key: value` or a mapping header
+        # at indent 2, or one of identity's keys at indent 4.
+        if not m:
+            raise Refused(f"{source}:{n} is a line of the cluster block this reader cannot place")
+        indent, key, value = len(m.group("indent")), m.group("key"), m.group("value")
         if indent == 2:
             in_identity = key == "identity"
+            if in_identity and value:
+                raise Refused(f"{source}:{n} cluster.identity carries a value; it must be a mapping")
             if key == "context":
-                put("context", m.group("value"), n)
-        elif indent == 4 and in_identity and key in ("applicable", "namespace", "uid"):
-            put("identity." + key, m.group("value"), n)
+                put("context", value, n)
+        elif indent == 4 and in_identity:
+            if key in ("applicable", "namespace", "uid"):
+                put("identity." + key, value, n)
+        else:
+            raise Refused(f"{source}:{n} has indent {indent} in the cluster block; this reader places only 2, and 4 under identity")
     if blocks != 1:
         raise Refused(f"{source}: {blocks} top-level cluster blocks; exactly one is expected")
     missing = [k for k in ("context", "identity.applicable", "identity.namespace", "identity.uid") if k not in found]
@@ -106,14 +123,26 @@ def _git(repo, *args):
 
 def read(repo):
     """(context, uid, namespace, commit, date) from origin/main of the txe clone at repo."""
+    # The URL git fetches from, after every url.*.insteadOf rewrite, not the
+    # configured spelling: a rewrite to another repository or a mirror is refused.
     try:
-        url = _git(repo, "config", "--get", "remote.origin.url").strip()
+        url = _git(repo, "ls-remote", "--get-url", "origin").strip()
     except Refused as e:
         raise Refused(f"{repo} is not a txehq/txe clone with an origin remote: {e}") from None
     if not ORIGIN.match(url):
-        raise Refused(f"{repo}: remote.origin.url is {url!r}, not github.com/txehq/txe")
+        raise Refused(f"{repo}: origin fetches from {url!r}, not github.com/txehq/txe")
+    # The commit is the one main names on the remote now, asked of the remote by this
+    # run; the fetch then brings its objects. origin/main itself is not trusted, since
+    # another fetch could move it between this run's fetch and its read.
+    heads = _git(repo, "ls-remote", "origin", "refs/heads/main").split()
+    if len(heads) != 2 or heads[1] != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", heads[0]):
+        raise Refused(f"{repo}: origin did not name one commit for refs/heads/main")
+    commit = heads[0]
     _git(repo, "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    commit = _git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}").strip()
+    try:
+        _git(repo, "cat-file", "-e", commit + "^{commit}")
+    except Refused:
+        raise Refused(f"{repo}: main moved to {commit} on origin, but the fetch did not bring it; run again") from None
     date = _git(repo, "show", "-s", "--format=%cI", commit).strip()
     text = _git(repo, "show", f"{commit}:{CONTRACT}")
     context, uid, namespace = parse(text, f"txehq/txe@{commit[:12]}:{CONTRACT}")

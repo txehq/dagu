@@ -102,14 +102,11 @@ func newTCRig(t *testing.T) tcRig {
 		"TXE_DAGU_HOME=" + r.txeHome, "TXE_DAGU_TXE_REPO=" + r.clone, "FAKE_KUBECTL_STATE=" + dir,
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
 	}
-	// The clone's origin is the real repository's URL; the test HOME's git config
-	// sends it to the local remote.
-	require.NoError(t, os.WriteFile(filepath.Join(r.home, ".gitconfig"),
-		[]byte("[url \""+r.remote+"\"]\n\tinsteadOf = "+tcOrigin+"\n[init]\n\tdefaultBranch = main\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(r.home, ".gitconfig"), []byte("[init]\n\tdefaultBranch = main\n"), 0o600))
 	tcGit(t, r.env, r.remote, "init", "-q", "-b", "main")
 	r.tcCommit(t, tcContract(tcContractUID))
 	tcGit(t, r.env, r.clone, "init", "-q")
-	tcGit(t, r.env, r.clone, "remote", "add", "origin", tcOrigin)
+	tcGit(t, r.env, r.clone, "remote", "add", "origin", r.remote)
 
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1893456000,"sub":"system:serviceaccount:dagu:dagu-tunnel"}`))
 	r.set(t, "token", "eyJhbGciOiJub25lIn0."+payload+"."+tcTokenSecret)
@@ -117,29 +114,76 @@ func newTCRig(t *testing.T) tcRig {
 	r.set(t, "server", tcServer)
 	r.set(t, "ready", "true\nfalse")
 	r.set(t, "context", "txe-staging")
+	r.set(t, "can-i-secrets", "no")
+	r.set(t, "get-url", tcOrigin)
 	// The fake answers each call the script makes and records its argv. It fails
-	// loudly on anything else.
+	// loudly on anything else. A file fail-<read> makes that read print its usual
+	// answer and still exit 1, as a kubectl that half-fails would. Without --raw,
+	// kubectl config view prints DATA+OMITTED for certificate data, as the real one does.
 	script := `#!/usr/bin/env bash
 set -euo pipefail
 s="$FAKE_KUBECTL_STATE"
 printf '%s\n' "$*" >>"$s/calls"
 a="$*"
 ctx="$(cat "$s/context")"
+answer() { # answer READ OUTPUT...: print, then fail when fail-READ exists
+  local read="$1"; shift
+  printf '%s' "$*"
+  if [ -e "$s/fail-$read" ]; then echo "fake kubectl: $read failed" >&2; exit 1; fi
+}
 case "$a" in
-  "config view --minify --flatten --context $ctx -o jsonpath={.clusters[0].cluster.server}") cat "$s/server" ;;
-  "config view --minify --flatten --context $ctx -o jsonpath={.clusters[0].cluster.certificate-authority-data}") printf 'Q0EtREFUQQ==' ;;
-  "config view --minify --flatten --context "*) echo "error: context was not found for specified context" >&2; exit 1 ;;
+  "config view --minify --flatten --raw --context $ctx -o jsonpath={.clusters[0].cluster.server}") answer server "$(cat "$s/server")" ;;
+  "config view --minify --flatten --raw --context $ctx -o jsonpath={.clusters[0].cluster.certificate-authority-data}") answer ca 'Q0EtREFUQQ==' ;;
+  "config view --minify --flatten --context $ctx -o jsonpath={.clusters[0].cluster.certificate-authority-data}") printf 'DATA+OMITTED' ;;
+  "config view --minify --flatten "*) echo "error: context was not found for specified context" >&2; exit 1 ;;
   "config view --kubeconfig "*" -o jsonpath={.clusters[0].cluster.server}") printf 'https://old.example.invalid' ;;
-  "--context $ctx get ns kube-system -o jsonpath={.metadata.uid}") cat "$s/uid" ;;
-  "--context $ctx -n dagu get endpointslices -l kubernetes.io/service-name=dagu "*) cat "$s/ready" ;;
+  "--context $ctx get ns kube-system -o jsonpath={.metadata.uid}") answer uid "$(cat "$s/uid")" ;;
+  "--context $ctx -n dagu get endpointslices -l kubernetes.io/service-name=dagu "*) answer ready "$(cat "$s/ready")" ;;
   "--context $ctx -n dagu create token dagu-tunnel --duration "*) cat "$s/token" ;;
   "--kubeconfig "*" -n dagu auth can-i create pods --subresource=portforward") echo yes ;;
-  "--kubeconfig "*" -n dagu auth can-i get secrets") echo no; exit 1 ;;
+  "--kubeconfig "*" -n dagu auth can-i get secrets")
+    case "$(cat "$s/can-i-secrets")" in
+      yes) echo yes ;;
+      no) echo no; exit 1 ;;
+      *) echo "error: the server is currently unable to handle the request" >&2; exit 1 ;;
+    esac ;;
   "--kubeconfig "*" -n dagu get svc/dagu -o name") echo service/dagu ;;
   *) echo "fake kubectl: unexpected: $a" >&2; exit 99 ;;
 esac
 `
 	require.NoError(t, os.WriteFile(filepath.Join(r.bin, "kubectl"), []byte(script), 0o700))
+	// The clone's origin is a local repository; git is the real one except for the
+	// one question a test cannot put to GitHub, where origin fetches from, which is
+	// answered from get-url (or passed to git when real-get-url exists). mv and cp
+	// are the real ones unless fail-mv-expires or fail-cp-restore exists.
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	realMv, err := exec.LookPath("mv")
+	require.NoError(t, err)
+	realCp, err := exec.LookPath("cp")
+	require.NoError(t, err)
+	wrappers := map[string]string{
+		"git": `#!/usr/bin/env bash
+s="$FAKE_KUBECTL_STATE"
+if [ "${1:-}" = -C ] && [ -d "${2:-}/.git" ] && [ "${3:-} ${4:-} ${5:-}" = "ls-remote --get-url origin" ] && [ ! -e "$s/real-get-url" ]; then
+  cat "$s/get-url"; echo; exit 0
+fi
+exec ` + realGit + ` "$@"
+`,
+		"mv": `#!/usr/bin/env bash
+for last; do :; done
+case "$last" in *kubeconfig.expires) [ ! -e "$FAKE_KUBECTL_STATE/fail-mv-expires" ] || { echo "mv: injected failure" >&2; exit 1; } ;; esac
+exec ` + realMv + ` "$@"
+`,
+		"cp": `#!/usr/bin/env bash
+for last; do :; done
+case "$last" in *.restore.*) [ ! -e "$FAKE_KUBECTL_STATE/fail-cp-restore" ] || { echo "cp: injected failure" >&2; exit 1; } ;; esac
+exec ` + realCp + ` "$@"
+`,
+	}
+	for name, body := range wrappers {
+		require.NoError(t, os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o700))
+	}
 	return r
 }
 
@@ -204,6 +248,8 @@ func TestTunnelCredentialBindsToTheContract(t *testing.T) {
 	b, err := os.ReadFile(r.kubeconfig())
 	require.NoError(t, err)
 	assert.Contains(t, string(b), `"server": "`+tcServer+`"`)
+	// The CA's bytes, not kubectl's DATA+OMITTED placeholder.
+	assert.Contains(t, string(b), `"certificate-authority-data": "Q0EtREFUQQ=="`)
 	assert.Contains(t, string(b), tcTokenSecret)
 	st, err := os.Stat(r.kubeconfig())
 	require.NoError(t, err)
@@ -226,10 +272,28 @@ func TestTunnelCredentialFetchesTheContract(t *testing.T) {
 	require.NoError(t, err, out)
 	assert.Contains(t, out, tcContractUID)
 
+	// A remote that cannot be read is a refusal, never the clone's old ref.
 	require.NoError(t, os.RemoveAll(r.remote))
 	out, err = r.run(t, nil, "--expect-server", tcServer)
 	require.Error(t, err)
+	assert.Contains(t, out, "staging binding refused: git ls-remote origin refs/heads/main")
+}
+
+// The fetch itself failing is also a refusal: the remote answers ls-remote, but the
+// fetch is refused (here by a fetch-only failure the fake git injects).
+func TestTunnelCredentialRefusesAFailedFetch(t *testing.T) {
+	r := newTCRig(t)
+	fake := filepath.Join(r.bin, "git")
+	b, err := os.ReadFile(fake)
+	require.NoError(t, err)
+	edited := strings.Replace(string(b), "exec ", `[ "${3:-}" != fetch ] || { echo "fatal: injected fetch failure" >&2; exit 128; }
+exec `, 1)
+	require.NotEqual(t, string(b), edited)
+	require.NoError(t, os.WriteFile(fake, []byte(edited), 0o700))
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
 	assert.Contains(t, out, "staging binding refused: git fetch")
+	assert.Empty(t, r.calls(t))
 }
 
 // T2: a cluster that answers with another UID is refused before any token is asked
@@ -259,10 +323,42 @@ func TestTunnelCredentialRefusesAnUnreadableBinding(t *testing.T) {
 		"no clone given": {env: []string{"TXE_DAGU_TXE_REPO="}, want: "no txehq/txe clone given"},
 		"not a clone":    {env: []string{"TXE_DAGU_TXE_REPO=/nonexistent/txe"}, want: "is not a txehq/txe clone"},
 		"another origin": {
+			prep: func(t *testing.T, r tcRig) { r.set(t, "get-url", "https://github.com/someone/txe.git") },
+			want: "origin fetches from 'https://github.com/someone/txe.git', not github.com/txehq/txe",
+		},
+		// The spelling is txehq/txe, but git's own answer, after the rewrite, is another
+		// repository: the URL checked is the one fetched from.
+		"origin rewritten by insteadOf": {
 			prep: func(t *testing.T, r tcRig) {
-				tcGit(t, r.env, r.clone, "remote", "set-url", "origin", "https://github.com/someone/txe.git")
+				r.set(t, "real-get-url", "")
+				tcGit(t, r.env, r.clone, "remote", "set-url", "origin", tcOrigin)
+				tcGit(t, r.env, r.clone, "config", "url."+r.remote+".insteadOf", tcOrigin)
 			},
 			want: "not github.com/txehq/txe",
+		},
+		"identity is a block scalar": {
+			prep: func(t *testing.T, r tcRig) {
+				r.tcCommit(t, strings.Replace(tcContract(tcContractUID), "  identity:\n", "  identity: |\n", 1))
+			},
+			want: "cluster.identity carries a value",
+		},
+		"a quoted second cluster key": {
+			prep: func(t *testing.T, r tcRig) {
+				r.tcCommit(t, tcContract(tcContractUID)+"\"cluster\":\n  context: elsewhere\n")
+			},
+			want: "a top-level line this reader cannot place",
+		},
+		"cluster carries a value": {
+			prep: func(t *testing.T, r tcRig) {
+				r.tcCommit(t, strings.Replace(tcContract(tcContractUID), "cluster:\n", "cluster: {}\n", 1))
+			},
+			want: "cluster: carries a value",
+		},
+		"a deeper key in the cluster block": {
+			prep: func(t *testing.T, r tcRig) {
+				r.tcCommit(t, strings.Replace(tcContract(tcContractUID), "    namespace:", "      uid: "+tcOtherUID+"\n    namespace:", 1))
+			},
+			want: "has indent 6 in the cluster block",
 		},
 		"uid given twice": {
 			prep: func(t *testing.T, r tcRig) {
@@ -464,4 +560,142 @@ func TestStagingBindingReadsTheContractShape(t *testing.T) {
 	assert.Equal(t, []string{"txe-staging", tcContractUID, "kube-system"}, f[:3])
 	assert.Regexp(t, `^[0-9a-f]{40}$`, f[3])
 	assert.Regexp(t, `^\d{4}-\d{2}-\d{2}T`, f[4])
+	// The commit is the one the remote names for main, not whatever the clone had.
+	head, err := exec.Command("git", "-C", r.remote, "rev-parse", "HEAD").Output()
+	require.NoError(t, err)
+	assert.Equal(t, strings.TrimSpace(string(head)), f[3])
+}
+
+// A read that prints a passing answer but fails is a refusal, not a pass: each pre-mint
+// read of the operator's context, with a matching UID or a ready endpoint on its
+// stdout, exits 1, and no token is asked for.
+func TestTunnelCredentialRefusesAFailedRead(t *testing.T) {
+	for read, want := range map[string]string{
+		"server": "is not in your kubeconfig",
+		"ca":     "could not read context txe-staging's CA",
+		"uid":    "could not read kube-system's UID",
+		"ready":  "could not read svc/dagu's endpoints",
+	} {
+		t.Run(read, func(t *testing.T) {
+			r := newTCRig(t)
+			r.set(t, "fail-"+read, "")
+			out, err := r.run(t, nil, "--expect-server", tcServer)
+			require.Error(t, err)
+			assert.Contains(t, out, want)
+			assert.NotContains(t, r.calls(t), "create token")
+			assert.Empty(t, r.tunnelFiles(t))
+		})
+	}
+}
+
+// The Secrets check counts only kubectl's exact "no": a "yes" and a check that failed
+// are both refusals, and nothing is replaced.
+func TestTunnelCredentialSecretsCheckFailsClosed(t *testing.T) {
+	for answer, want := range map[string]string{
+		"yes":   "can read Secrets",
+		"error": "could not check whether the new credential can read Secrets",
+	} {
+		t.Run(answer, func(t *testing.T) {
+			r := newTCRig(t)
+			r.set(t, "can-i-secrets", answer)
+			out, err := r.run(t, nil, "--expect-server", tcServer)
+			require.Error(t, err)
+			assert.Contains(t, out, want)
+			assert.Empty(t, r.tunnelFiles(t), "only the empty tunnel directory may be left")
+		})
+	}
+}
+
+// One renewal at a time: a held lock refuses before any token is asked for, and is
+// not removed by the run it refused.
+func TestTunnelCredentialRefusesWhileAnotherRunHoldsTheLock(t *testing.T) {
+	r := newTCRig(t)
+	lock := filepath.Join(filepath.Dir(r.kubeconfig()), "renew.lock")
+	require.NoError(t, os.MkdirAll(lock, 0o700))
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "another tunnel-credential.sh run holds "+lock)
+	assert.NotContains(t, r.calls(t), "create token")
+	assert.DirExists(t, lock)
+
+	// A run that took the lock gives it back, on success and on failure.
+	require.NoError(t, os.Remove(lock))
+	out, err = r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	assert.NoDirExists(t, lock)
+	r.set(t, "can-i-secrets", "yes")
+	_, err = r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.NoDirExists(t, lock)
+}
+
+// An expiry file left without its kubeconfig is still backed up before it is replaced,
+// and the rollback restores it and removes the new kubeconfig.
+func TestTunnelCredentialBacksUpALoneExpiry(t *testing.T) {
+	r := newTCRig(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(r.kubeconfig()), 0o700))
+	require.NoError(t, os.WriteFile(r.kubeconfig()+".expires", []byte("1700000000\n"), 0o600))
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	ebaks, err := filepath.Glob(r.kubeconfig() + ".expires.bak-*")
+	require.NoError(t, err)
+	require.Len(t, ebaks, 1)
+	m := regexp.MustCompile(`(?m)^rollback (.+)$`).FindStringSubmatch(out)
+	require.NotNil(t, m, out)
+	cmd := exec.Command("bash", "-c", m[1])
+	cmd.Env = r.env
+	b, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(b))
+	assert.NoFileExists(t, r.kubeconfig())
+	exp, err := os.ReadFile(r.kubeconfig() + ".expires")
+	require.NoError(t, err)
+	assert.Equal(t, "1700000000\n", string(exp))
+}
+
+// The expiry cannot follow the new kubeconfig: the previous kubeconfig is put back,
+// the previous expiry was never touched, and the backups are kept.
+func TestTunnelCredentialFailedSwapPutsThePreviousBack(t *testing.T) {
+	r := newTCRig(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(r.kubeconfig()), 0o700))
+	require.NoError(t, os.WriteFile(r.kubeconfig(), []byte("old"), 0o600))
+	require.NoError(t, os.WriteFile(r.kubeconfig()+".expires", []byte("1700000000\n"), 0o600))
+	r.set(t, "fail-mv-expires", "")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "the previous kubeconfig is back in place, and the backups are kept")
+	cfg, err := os.ReadFile(r.kubeconfig())
+	require.NoError(t, err)
+	assert.Equal(t, "old", string(cfg))
+	exp, err := os.ReadFile(r.kubeconfig() + ".expires")
+	require.NoError(t, err)
+	assert.Equal(t, "1700000000\n", string(exp))
+	baks, _ := filepath.Glob(r.kubeconfig() + "*.bak-*")
+	assert.Len(t, baks, 2)
+}
+
+// The expiry cannot follow and the previous kubeconfig cannot be put back either: the
+// backups stay, holding the old bytes, and the message names the command that restores
+// them, with no credential in it.
+func TestTunnelCredentialFailedRestoreKeepsTheBackups(t *testing.T) {
+	r := newTCRig(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(r.kubeconfig()), 0o700))
+	oldCfg := `{"old":"OLD-TOKEN-NEVER-PRINTED"}`
+	require.NoError(t, os.WriteFile(r.kubeconfig(), []byte(oldCfg), 0o600))
+	require.NoError(t, os.WriteFile(r.kubeconfig()+".expires", []byte("1700000000\n"), 0o600))
+	r.set(t, "fail-mv-expires", "")
+	r.set(t, "fail-cp-restore", "")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "could not put the previous kubeconfig back; the backups are kept; restore by hand: mv -f ")
+	assert.NotContains(t, out, "OLD-TOKEN-NEVER-PRINTED")
+	assert.NotContains(t, out, tcTokenSecret)
+	baks, err := filepath.Glob(r.kubeconfig() + ".bak-*")
+	require.NoError(t, err)
+	require.Len(t, baks, 1)
+	b, err := os.ReadFile(baks[0])
+	require.NoError(t, err)
+	assert.Equal(t, oldCfg, string(b))
+	assert.Contains(t, out, baks[0])
+	restores, _ := filepath.Glob(r.kubeconfig() + ".restore.*")
+	assert.Empty(t, restores)
 }

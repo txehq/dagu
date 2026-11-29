@@ -87,9 +87,11 @@ overrides the UID.
 Before it mints or writes anything it checks, in order: the context's server equals
 `--expect-server` (required, compared exactly, a trailing slash aside; kubeconfig metadata only);
 kube-system's UID through your context equals the contract's; and `svc/dagu` has at least one
-ready endpoint, read through your context, so a cluster with no hub gets no credential. The new
-credential is then proved with its own identity: it can port-forward, cannot read Secrets, and can
-get `svc/dagu`.
+ready endpoint, read through your context, so a cluster with no hub gets no credential. A read
+that fails is a refusal even when it printed a passing answer. The new credential is then proved
+with its own identity: it can port-forward, cannot read Secrets (only kubectl's exact `no`
+counts; a check that errors refuses), and can get `svc/dagu`. One run at a time holds
+`tunnel/renew.lock`; a run that finds it refuses, and names it for removal if no run is going.
 
 It replaces `tunnel/kubeconfig` and `tunnel/kubeconfig.expires` only after copying them, mode 0600,
 to `kubeconfig.bak-<UTC>` and `kubeconfig.expires.bak-<UTC>`, and it prints both paths, the old
@@ -100,8 +102,10 @@ mv -f ~/.local/share/txe-dagu/tunnel/kubeconfig.bak-<UTC> ~/.local/share/txe-dag
   && mv -f ~/.local/share/txe-dagu/tunnel/kubeconfig.expires.bak-<UTC> ~/.local/share/txe-dagu/tunnel/kubeconfig.expires
 ```
 
-A run that fails before the swap replaces nothing and leaves no backup; one whose expiry file
-cannot follow the kubeconfig puts the previous kubeconfig back. No token is printed, old or new.
+Each of the two files that exists is backed up on its own. A run that fails before the swap
+replaces nothing and leaves no backup; one whose expiry file cannot follow the kubeconfig puts the
+previous kubeconfig back and keeps the backups, and if even that fails it says so and prints the
+rollback command. No token is printed, old or new.
 The tunnel agent picks the new file up at its next kubectl start; the script restarts nothing.
 
 The install refuses a machine with no alert webhook: see "Credential watch".
