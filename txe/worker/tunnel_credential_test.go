@@ -74,6 +74,15 @@ func tcGit(t *testing.T, env []string, dir string, args ...string) {
 	require.NoError(t, err, "git %v: %s", args, out)
 }
 
+// tcRefs lists every ref of repo with its commit, HEAD included.
+func tcRefs(t *testing.T, repo string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", repo, "for-each-ref", "--format=%(refname) %(objectname)").Output()
+	require.NoError(t, err)
+	head, _ := exec.Command("git", "-C", repo, "symbolic-ref", "-q", "HEAD").Output()
+	return string(out) + "HEAD " + string(head)
+}
+
 // tcCommit commits contract to the remote's main.
 func (r tcRig) tcCommit(t *testing.T, contract string) {
 	t.Helper()
@@ -116,6 +125,7 @@ func newTCRig(t *testing.T) tcRig {
 	r.set(t, "context", "txe-staging")
 	r.set(t, "can-i-secrets", "no")
 	r.set(t, "get-url", tcOrigin)
+	r.set(t, "remote-path", r.remote)
 	// The fake answers each call the script makes and records its argv. It fails
 	// loudly on anything else. A file fail-<read> makes that read print its usual
 	// answer and still exit 1, as a kubectl that half-fails would. Without --raw,
@@ -167,6 +177,15 @@ esac
 s="$FAKE_KUBECTL_STATE"
 if [ "${1:-}" = -C ] && [ -d "${2:-}/.git" ] && [ "${3:-} ${4:-} ${5:-}" = "ls-remote --get-url origin" ] && [ ! -e "$s/real-get-url" ]; then
   cat "$s/get-url"; echo; exit 0
+fi
+# A fetch from the real repository's URL is served by the local remote: no test
+# reaches the network.
+if [ "${3:-}" = fetch ]; then
+  args=()
+  for a in "$@"; do
+    if [ "$a" = "` + tcOrigin + `" ]; then args+=("$(cat "$s/remote-path")"); else args+=("$a"); fi
+  done
+  set -- "${args[@]}"
 fi
 exec ` + realGit + ` "$@"
 `,
@@ -271,11 +290,18 @@ func TestTunnelCredentialBindsToTheContract(t *testing.T) {
 func TestTunnelCredentialFetchesTheContract(t *testing.T) {
 	r := newTCRig(t)
 	r.tcCommit(t, tcContract(tcOtherUID))
-	tcGit(t, r.env, r.clone, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+	tcGit(t, r.env, r.clone, "fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main")
 	r.tcCommit(t, tcContract(tcContractUID)) // the move, after the clone last fetched
+	refsBefore := tcRefs(t, r.clone)
+	require.Contains(t, refsBefore, "refs/remotes/origin/main")
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.NoError(t, err, out)
 	assert.Contains(t, out, tcContractUID)
+	// The run read the remote's new main without moving any ref of the clone:
+	// refs/remotes/origin/main still names the commit the clone last fetched, the
+	// run's own ref is gone, and no FETCH_HEAD was written.
+	assert.Equal(t, refsBefore, tcRefs(t, r.clone))
+	assert.NoFileExists(t, filepath.Join(r.clone, ".git", "FETCH_HEAD"))
 
 	// A remote that cannot be read is a refusal, never the clone's old ref.
 	require.NoError(t, os.RemoveAll(r.remote))
@@ -534,13 +560,35 @@ func TestTunnelCredentialFailedBackupReplacesNothing(t *testing.T) {
 	assert.Equal(t, "old", string(cfg))
 }
 
-// T7, the class check: no file of this kit names a physical cluster, by kube-system
-// UID or by a physical context name. Which cluster staging is lives in txehq/txe's
-// contract alone; the next file that copies one fails here. The tests are exempt:
-// their UIDs are made up, and this list has to name the contexts it refuses.
+var (
+	tcUUID = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	// What makes a UUID a cluster binding: the line also names kube-system, a cluster
+	// UID, a *_UID setting or a `uid:`/`uid=` key. Any other UUID (a fixture's id, a
+	// request id) is not this check's business.
+	tcClusterBindingTerm = regexp.MustCompile(`(?i)kube-system|cluster[ _.-]?uid|[A-Za-z0-9]_UID\b|\buid\s*[:=]|metadata\.uid`)
+	// The physical contexts staging has run on, as names: not inside a longer word, and
+	// not as the start of a longer hyphenated name (txe-hivelocity-tunnel.log). A
+	// hyphen before the name still counts, as in a shell default ${X:-name}.
+	tcPhysicalContext = regexp.MustCompile(`(^|[^A-Za-z0-9])(capso-txe-development(-oidc)?|capso-development|txe-hivelocity)($|[^A-Za-z0-9-])`)
+)
+
+// clusterBindings returns each line of content that binds a physical cluster: a UUID
+// on a line that also names a cluster-UID binding, or a physical context name.
+func clusterBindings(content string) []string {
+	var found []string
+	for line := range strings.SplitSeq(content, "\n") {
+		if (tcUUID.MatchString(line) && tcClusterBindingTerm.MatchString(line)) || tcPhysicalContext.MatchString(line) {
+			found = append(found, strings.TrimSpace(line))
+		}
+	}
+	return found
+}
+
+// T7, the class check: no file of this kit binds a physical cluster, by its
+// kube-system UID or by a physical context name. Which cluster staging is lives in
+// txehq/txe's contract alone; the next file that copies one fails here. The tests are
+// exempt: their UIDs are made up, and this check has to name the contexts it refuses.
 func TestNoPhysicalClusterIsNamedInTheKit(t *testing.T) {
-	uuid := regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
-	physical := []string{"capso-txe-development", "capso-development", "txe-hivelocity"}
 	files := 0
 	require.NoError(t, filepath.WalkDir(".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || strings.HasSuffix(p, "_test.go") {
@@ -551,14 +599,41 @@ func TestNoPhysicalClusterIsNamedInTheKit(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		assert.Empty(t, uuid.FindAllString(string(b), -1), "%s names a UUID; bind to txehq/txe config/contracts/staging.yaml instead", p)
-		for _, name := range physical {
-			assert.False(t, strings.Contains(string(b), name), "%s names the physical context %s", p, name)
-		}
+		assert.Empty(t, clusterBindings(string(b)), "%s binds a physical cluster; bind to txehq/txe config/contracts/staging.yaml instead", p)
 		return nil
 	}))
 	// The walk saw the kit, so a broken walk cannot pass by finding nothing.
 	assert.Greater(t, files, 10)
+}
+
+// The class check's own cases: what it must catch, and legitimate UUIDs it must leave.
+func TestClusterBindingCheck(t *testing.T) {
+	const u = "0f0e0d0c-0b0a-4908-8706-050403020100"
+	for _, line := range []string{
+		`TXE_DAGU_CLUSTER_UID="` + u + `"`, // the defect TXE-9007 removed
+		`    uid: ` + u,
+		`expected kube-system UID ` + u,
+		`STAGING_UID=` + u,
+		`uid = "` + u + `"`,
+		`jsonpath={.metadata.uid} == ` + u,
+		`TXE_DAGU_CONTEXT="${TXE_DAGU_CONTEXT:-capso-txe-development}"`,
+		`kubectl --context capso-txe-development-oidc get ns`,
+		`--context txe-hivelocity`,
+		`(capso-development)`,
+	} {
+		assert.NotEmpty(t, clusterBindings("x\n"+line+"\ny"), "not caught: %s", line)
+	}
+	for _, line := range []string{
+		`machine_id: ` + u,
+		`request ` + u + ` failed`,
+		`"id": "` + u + `"`,
+		`fixture_uid_like: ` + u, // a key that merely contains uid
+		`txe-staging`,            // the role alias is the binding's own name
+		`dagu-capso-txe-development-cache`,
+		`txe-hivelocity-tunnel.log`,
+	} {
+		assert.Empty(t, clusterBindings(line), "wrongly caught: %s", line)
+	}
 }
 
 // T8: the parser reads the real contract's shape, the cluster block's own keys only,

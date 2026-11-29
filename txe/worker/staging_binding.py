@@ -11,10 +11,10 @@ cluster (TXE-9003). It now reads the contract itself, and holds no UID and no ph
 
 TXE_REPO is a local clone of txehq/txe, given explicitly. The URL its origin fetches from, after
 any url.*.insteadOf rewrite (`git ls-remote --get-url origin`), must be github.com/txehq/txe. The
-remote's main is then fetched into a ref only this run writes (refs/txe-dagu/staging-binding/<pid>,
-deleted again before the read returns; git also moves origin/main to it, as any fetch of main does
-in a clone with the default fetch refspec; the working tree, the index and every branch are left
-alone), and the contract is read from the commit that fetch brought, by its id: never from
+remote's main is then fetched from that verified URL (not through the remote's name) into a ref
+only this run writes (refs/txe-dagu/staging-binding/<pid>, deleted again before the read returns),
+with no FETCH_HEAD; the working tree, the index, every branch and every refs/remotes/* ref are left
+as they were. The contract is read from the commit that fetch brought, by its id: never from
 the working tree, never from what the clone already had, and never through a ref another fetch
 could move. A fetch that fails is a refusal. Nothing from the clone is executed.
 
@@ -144,9 +144,12 @@ def read(repo):
     # only this run writes, and read from there. origin/main is not used, since another
     # fetch could move it between this run's fetch and its read, and a commit asked of
     # the remote before the fetch could be older than the one fetched.
+    # It is fetched by the verified URL, not by the remote's name, so git has no remote
+    # whose refs it could update (no refs/remotes/*, no remote HEAD), and FETCH_HEAD is
+    # not written: the clone's checkout and shared refs are left exactly as they were.
     own = f"refs/txe-dagu/staging-binding/{os.getpid()}"
     try:
-        _git(repo, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/main:{own}")
+        _git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", url, f"+refs/heads/main:{own}")
         commit = _git(repo, "rev-parse", "--verify", own + "^{commit}").strip()
     finally:
         subprocess.run(["git", "-C", repo, "update-ref", "-d", own], capture_output=True, check=False)
