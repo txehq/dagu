@@ -96,19 +96,36 @@ umask 077
 mkdir -p "$TXE_DAGU_HOME/tunnel"
 out="$TXE_DAGU_HOME/tunnel/kubeconfig"
 lock="$TXE_DAGU_HOME/tunnel/renew.lock"
-made_bak=() cand="" locked=0 changed=0
+made_bak=() cand="" locked=0 changed=0 swapped=0
+# put_back FILE COPY HAD: FILE as it was before the swap: COPY's bytes when there was a
+# FILE (HAD=1), or no FILE at all. The copy itself is kept.
+put_back() {
+  if [ "$3" = 1 ]; then
+    if ! { cp -p "$2" "$1.restore.$$" && mv -f "$1.restore.$$" "$1"; }; then
+      rm -f "$1.restore.$$"
+      return 1
+    fi
+  else
+    rm -f "$1"
+  fi
+}
 cleanup() {
   local rc=$?
   set +e
   [ -z "$cand" ] || rm -f "$cand" "$cand.expires"
   # Backups made by a run that then changed nothing are copies of the live files and
-  # are not left behind. Once a live file has changed they are the record of what was
+  # are not left behind. Once the swap has begun they are the record of what was
   # there, and they are kept whatever happens next.
   if [ "$rc" != 0 ] && [ "$changed" = 0 ] && [ "${#made_bak[@]}" -gt 0 ]; then rm -f "${made_bak[@]}"; fi
-  # A swap that began and did not finish (a failure the swap reports itself, or a
-  # signal between its two moves) leaves the backups and says how to restore them.
-  if [ "$rc" != 0 ] && [ "$changed" = 1 ] && [ -n "${rollback:-}" ]; then
-    printf 'txe-dagu: the swap did not complete; the backups are kept; to restore what was there: %s\n' "$rollback" >&2
+  # A swap that began and did not finish, whether a move failed or a signal landed
+  # between the two moves, is undone here, before the lock is released: both files
+  # are put back as they were, so a new kubeconfig never stays beside an old expiry.
+  if [ "$rc" != 0 ] && [ "$changed" = 1 ] && [ "$swapped" = 0 ]; then
+    if put_back "$out" "$bak" "$had" && put_back "$out.expires" "$ebak" "$had_exp"; then
+      printf 'txe-dagu: the swap did not complete; the previous files are back in place; the backups are kept\n' >&2
+    else
+      printf 'txe-dagu: the swap did not complete and could not put the previous files back; the backups are kept; restore by hand: %s\n' "$rollback" >&2
+    fi
   fi
   [ "$locked" = 0 ] || rmdir "$lock"
   exit "$rc"
@@ -203,25 +220,14 @@ else
   rollback="$rollback && rm -f $(shell_word "$out.expires")"
 fi
 
-# The swap. If the expiry cannot follow the kubeconfig, the previous kubeconfig is
-# put back (or the new one removed when there was none), so the two never disagree.
-# The previous .expires is untouched in that case: its move is the one that failed.
-# changed is set BEFORE the first move, so a signal that lands after the rename but
-# before the next line still finds the backups marked as the record of what was there.
-# A move that fails is a rename that did not happen, so it changes nothing.
+# The swap. changed is set BEFORE the first move and swapped only after the second,
+# so a failure or a signal anywhere between them leaves cleanup to put both files back
+# from the backups (put_back); a run never ends with a new kubeconfig beside an old
+# expiry. A first move that fails is a rename that did not happen: nothing changed.
 changed=1
 if ! mv -f "$cand" "$out"; then changed=0; die "could not replace $out; nothing replaced"; fi
-if ! mv -f "$cand.expires" "$out.expires"; then
-  if [ "$had" = 1 ]; then
-    if ! { cp -p "$bak" "$out.restore.$$" && mv -f "$out.restore.$$" "$out"; }; then
-      rm -f "$out.restore.$$"
-      die "could not write $out.expires and could not put the previous kubeconfig back; the backups are kept; restore by hand: $rollback"
-    fi
-  else
-    rm -f "$out" || die "could not write $out.expires and could not remove the new $out; remove it by hand: rm -f $(shell_word "$out")"
-  fi
-  die "could not write $out.expires; the previous kubeconfig is back in place, and the backups are kept"
-fi
+mv -f "$cand.expires" "$out.expires" || die "could not write $out.expires"
+swapped=1
 
 printf 'wrote    %s (expires %s), server %s\n' "$out" \
   "$(date -r "$(cat "$out.expires")" -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)" "$server"

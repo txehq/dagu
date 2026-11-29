@@ -104,8 +104,9 @@ mv -f ~/.local/share/txe-dagu/tunnel/kubeconfig.bak-<UTC> ~/.local/share/txe-dag
 ```
 
 Each of the two files that exists is backed up on its own. A run that fails before the swap
-replaces nothing and leaves no backup; one whose expiry file cannot follow the kubeconfig puts the
-previous kubeconfig back and keeps the backups, and if even that fails it says so and prints the
+replaces nothing and leaves no backup. A swap that begins and does not finish, because a move
+fails or a signal (HUP, INT, TERM) lands between the two moves, puts both files back from the
+backups before the run ends and keeps the backups; if even that fails it says so and prints the
 rollback command. No token is printed, old or new.
 The tunnel agent picks the new file up at its next kubectl start; the script restarts nothing.
 

@@ -171,7 +171,9 @@ fi
 exec ` + realGit + ` "$@"
 `,
 		"mv": `#!/usr/bin/env bash
+# Only the swap's own moves (from the candidate) fail; a restore's move does not.
 for last; do :; done
+case "$*" in *.restore.*) exec ` + realMv + ` "$@" ;; esac
 case "$last" in
   *kubeconfig.expires) [ ! -e "$FAKE_KUBECTL_STATE/fail-mv-expires" ] || { echo "mv: injected failure" >&2; exit 1; } ;;
   */kubeconfig) [ ! -e "$FAKE_KUBECTL_STATE/fail-mv-kubeconfig" ] || { echo "mv: injected failure" >&2; exit 1; } ;;
@@ -699,7 +701,8 @@ func TestTunnelCredentialFailedSwapPutsThePreviousBack(t *testing.T) {
 	r.set(t, "fail-mv-expires", "")
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.Error(t, err)
-	assert.Contains(t, out, "the previous kubeconfig is back in place, and the backups are kept")
+	assert.Contains(t, out, "could not write "+r.kubeconfig()+".expires")
+	assert.Contains(t, out, "the swap did not complete; the previous files are back in place; the backups are kept")
 	cfg, err := os.ReadFile(r.kubeconfig())
 	require.NoError(t, err)
 	assert.Equal(t, "old", string(cfg))
@@ -708,6 +711,17 @@ func TestTunnelCredentialFailedSwapPutsThePreviousBack(t *testing.T) {
 	assert.Equal(t, "1700000000\n", string(exp))
 	baks, _ := filepath.Glob(r.kubeconfig() + "*.bak-*")
 	assert.Len(t, baks, 2)
+}
+
+// On a first renewal (nothing there before) a swap that cannot finish leaves nothing:
+// the new kubeconfig does not stay without its expiry.
+func TestTunnelCredentialFailedFirstSwapLeavesNothing(t *testing.T) {
+	r := newTCRig(t)
+	r.set(t, "fail-mv-expires", "")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "the previous files are back in place")
+	assert.Empty(t, r.tunnelFiles(t))
 }
 
 // The expiry cannot follow and the previous kubeconfig cannot be put back either: the
@@ -723,7 +737,7 @@ func TestTunnelCredentialFailedRestoreKeepsTheBackups(t *testing.T) {
 	r.set(t, "fail-cp-restore", "")
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.Error(t, err)
-	assert.Contains(t, out, "could not put the previous kubeconfig back; the backups are kept; restore by hand: mv -f ")
+	assert.Contains(t, out, "could not put the previous files back; the backups are kept; restore by hand: mv -f ")
 	assert.NotContains(t, out, "OLD-TOKEN-NEVER-PRINTED")
 	assert.NotContains(t, out, tcTokenSecret)
 	baks, err := filepath.Glob(r.kubeconfig() + ".bak-*")
