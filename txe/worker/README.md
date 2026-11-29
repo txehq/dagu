@@ -1,7 +1,7 @@
 # Local Dagu worker (macOS; Linux in "Linux (systemd)")
 
-Runs Connor's jobs on his machine for the Dagu service in the TXE staging cluster
-(`capso-txe-development`, namespace `dagu`). The service schedules a job; this worker runs its
+Runs Connor's jobs on his machine for the Dagu service in the TXE staging cluster (the one
+txehq/txe `config/contracts/staging.yaml` binds, namespace `dagu`). The service schedules a job; this worker runs its
 scripts locally with local tools and credentials, and returns status, logs and artifacts to the
 service. Two launchd agents keep it running whether or not a coding session is open.
 
@@ -48,7 +48,8 @@ Everything lives under `~/.local/share/txe-dagu`, outside every git worktree.
 | `packages/` | job packages (written by the CLI, TXE-3408) | kept |
 | `outputs/` | job outputs and deliverables, `outputs/<job id>/` | kept |
 | `receipts/`, `client/`, `skill/` | registration receipts, the CLI's context store with its API key, the shared skill (all owned by the CLI, TXE-3408) | kept |
-| `tunnel/kubeconfig` | the tunnel's ServiceAccount token, mode 0600 | renewed by `tunnel-credential.sh` |
+| `tunnel/kubeconfig`, `tunnel/kubeconfig.expires` | the tunnel's ServiceAccount token, mode 0600, and its expiry | renewed by `tunnel-credential.sh` |
+| `tunnel/kubeconfig.bak-<UTC>`, `tunnel/kubeconfig.expires.bak-<UTC>` | what each renewal replaced, mode 0600 | kept; yours to remove once the new credential works |
 | `tunnel/tunnel-supervise.py`, `tunnel/supervise-state.json` | the tunnel supervisor, and the times it replaced the forward in the last hour | the script is replaced by each install |
 | `worker-credential.json`, `worker-credential.json.lock` | the worker's machine credential, mode 0600, and the lock the worker holds while renewing it | written by `dagu txe enrol`; the worker rewrites it when the provider rotates the refresh token |
 | `worker-home/` | the worker's `DAGU_HOME` | kept |
@@ -67,10 +68,41 @@ The cluster side (namespace, Service, the `dagu-tunnel` ServiceAccount and its R
 txehq/txe `kubernetes/dagu` and must exist first.
 
 ```sh
-txe/worker/tunnel-credential.sh                     # uses your own context once
+txe/worker/tunnel-credential.sh --txe-repo ~/Projects/txe --expect-server https://<api server>   # your own context, once
 txe/worker/install.sh --tag txe-v2.18.2-2 --owner-id own_... --alert-webhook-file /abs/webhook.url
 txe/worker/status.sh
 ```
+
+### The tunnel credential
+
+`tunnel-credential.sh` names no cluster itself (TXE-9007). Which cluster staging is comes from
+txehq/txe `config/contracts/staging.yaml` (TXE-8434): its `cluster.context`, a role alias your
+kubeconfig maps to the physical cluster, and its kube-system UID. The script reads that file at
+`origin/main` of the txe clone you name (`--txe-repo`, or `TXE_DAGU_TXE_REPO`; there is no
+default), after fetching that one ref, and never from the clone's working tree. It refuses a clone
+whose `origin` is not github.com/txehq/txe, a fetch that fails, and a contract it cannot place.
+`TXE_DAGU_CONTEXT` names another context of the same cluster; the UID still binds it, and nothing
+overrides the UID.
+
+Before it mints or writes anything it checks, in order: the context's server equals
+`--expect-server` (required, compared exactly, a trailing slash aside; kubeconfig metadata only);
+kube-system's UID through your context equals the contract's; and `svc/dagu` has at least one
+ready endpoint, read through your context, so a cluster with no hub gets no credential. The new
+credential is then proved with its own identity: it can port-forward, cannot read Secrets, and can
+get `svc/dagu`.
+
+It replaces `tunnel/kubeconfig` and `tunnel/kubeconfig.expires` only after copying them, mode 0600,
+to `kubeconfig.bak-<UTC>` and `kubeconfig.expires.bak-<UTC>`, and it prints both paths, the old
+server and the rollback command:
+
+```sh
+mv -f ~/.local/share/txe-dagu/tunnel/kubeconfig.bak-<UTC> ~/.local/share/txe-dagu/tunnel/kubeconfig \
+  && mv -f ~/.local/share/txe-dagu/tunnel/kubeconfig.expires.bak-<UTC> ~/.local/share/txe-dagu/tunnel/kubeconfig.expires
+```
+
+A run that fails before the swap replaces nothing and leaves no backup; one whose expiry file
+cannot follow the kubeconfig puts the previous kubeconfig back. No token is printed, old or new.
+The tunnel agent picks the new file up at its next kubectl start; the script restarts nothing.
 
 The install refuses a machine with no alert webhook: see "Credential watch".
 
@@ -266,7 +298,7 @@ Each unit runs its program under `bin/logpipe.py`, as the macOS agents do, so bo
 with the same limits (TXE-5408).
 
 ```sh
-txe/worker/tunnel-credential.sh                                  # needs this machine's cluster access
+txe/worker/tunnel-credential.sh --txe-repo <txe clone> --expect-server <url>   # needs cluster access
 txe/worker/install-systemd.sh --tag txe-v2.18.2-<n> --owner-id own_...   # first install
 dagu txe enrol --client-id <this machine's worker client> --wait 15m    # then, as on macOS
 txe/worker/install-systemd.sh --tag txe-v2.18.2-<n>                      # the worker now passes it

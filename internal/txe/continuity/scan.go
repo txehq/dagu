@@ -189,7 +189,7 @@ var machineHomeRules = []rule{
 	{name: "outputs", kind: kindDir, policy: PolicyImmutable},
 	{name: "client", kind: kindDir, exclude: "the CLI's Dagu home holds its hub credential; not read"},
 	{name: "skill", kind: kindDir, exclude: "unpacked skill revisions; reinstalled, not retained data"},
-	{name: "tunnel", kind: kindDir, exclude: "the tunnel's port-forward credential (a ServiceAccount kubeconfig and its expiry), renewed by tunnel-credential.sh; not read"},
+	{name: "tunnel", kind: kindDir, exclude: "the tunnel's port-forward credential (a ServiceAccount kubeconfig and its expiry, and the .bak-<UTC> copies of what each renewal replaced), renewed by tunnel-credential.sh; not read"},
 	// The credential watch's webhook at its default path (txe/worker/lib.sh
 	// watch_webhook): the file holds the webhook's secret URL, so it is
 	// excluded by name and type and never opened or hashed (TXE-7233).
