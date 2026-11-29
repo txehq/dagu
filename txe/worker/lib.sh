@@ -7,11 +7,9 @@
 
 TXE_DAGU_HOME="${TXE_DAGU_HOME:-$HOME/.local/share/txe-dagu}"
 TXE_DAGU_REPO="${TXE_DAGU_REPO:-https://github.com/txehq/dagu.git}"
-# The one cluster this tooling may talk to. Its kube-system UID is the identity
-# txehq/txe config/contracts/staging.yaml binds; a context of the same name that
-# reaches any other cluster is refused.
-TXE_DAGU_CONTEXT="${TXE_DAGU_CONTEXT:-capso-txe-development}"
-TXE_DAGU_CLUSTER_UID="f06a22da-b29c-4ac7-9b2b-b5dad50aed6a"
+# The one cluster this tooling may talk to is the one txehq/txe
+# config/contracts/staging.yaml binds (TXE-8434). Nothing here names it: no UID, no
+# physical context. staging_binding reads both from that contract (TXE-9007).
 TXE_DAGU_NAMESPACE="dagu"
 TXE_DAGU_TUNNEL_SA="dagu-tunnel"
 TXE_DAGU_SERVICE="svc/dagu"
@@ -40,6 +38,22 @@ TXE_DAGU_LABELS=("$TXE_DAGU_TUNNEL_LABEL" "$TXE_DAGU_WORKER_LABEL" "$TXE_DAGU_WA
 TXE_DAGU_UNITS=("$TXE_DAGU_WORKER_UNIT" "$TXE_DAGU_TUNNEL_UNIT" "$TXE_DAGU_WATCH_TIMER" "$TXE_DAGU_WATCH_SERVICE")
 
 die() { printf 'txe-dagu: %s\n' "$*" >&2; exit 1; }
+
+# staging_binding TXE_REPO: set the staging cluster's binding from txehq/txe
+# config/contracts/staging.yaml, read at main as this run fetches it into the txe clone
+# TXE_REPO (staging_binding.py fetches that ref first and refuses anything it cannot
+# place). It sets TXE_DAGU_CLUSTER_UID, the kube-system UID the cluster must answer
+# with, for which there is no override; TXE_DAGU_CONTEXT, the contract's context (a
+# role alias) unless the caller already set one, which the UID still binds; and
+# TXE_DAGU_BINDING_COMMIT and TXE_DAGU_BINDING_DATE, the txe commit read and its date.
+staging_binding() {
+  local repo="$1" line ctx ns
+  [ -n "$repo" ] || die "no txehq/txe clone given: pass --txe-repo PATH or set TXE_DAGU_TXE_REPO"
+  line="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/staging_binding.py" "$repo")" || exit 1
+  IFS=$'\t' read -r ctx TXE_DAGU_CLUSTER_UID ns TXE_DAGU_BINDING_COMMIT TXE_DAGU_BINDING_DATE <<<"$line"
+  [ -n "$TXE_DAGU_BINDING_DATE" ] || die "staging binding: unexpected output from staging_binding.py"
+  TXE_DAGU_CONTEXT="${TXE_DAGU_CONTEXT:-$ctx}"
+}
 
 # launchd_reload LABEL PLIST: replace a launchd agent with PLIST's definition
 # (TXE-4185). `launchctl bootout` returns before launchd has finished removing the
