@@ -140,16 +140,24 @@ def read(repo):
         raise Refused(f"{repo} is not a txehq/txe clone with an origin remote: {e}") from None
     if not ORIGIN.match(url):
         raise Refused(f"{repo}: origin fetches from {url!r}, not github.com/txehq/txe")
+    # git applies url.*.insteadOf once per resolution, so the URL fetched below would be
+    # rewritten again if a rule matches it: the verified URL must be one no rule
+    # rewrites, or the fetch would read from somewhere this check never saw.
+    again = _git(repo, "ls-remote", "--get-url", url).strip()
+    if again != url:
+        raise Refused(f"{repo}: the verified URL {url!r} is rewritten again by url.*.insteadOf (to {again!r}); refusing")
     # The commit read is the one THIS run's fetch brought: main is fetched into a ref
     # only this run writes, and read from there. origin/main is not used, since another
     # fetch could move it between this run's fetch and its read, and a commit asked of
     # the remote before the fetch could be older than the one fetched.
     # It is fetched by the verified URL, not by the remote's name, so git has no remote
-    # whose refs it could update (no refs/remotes/*, no remote HEAD), and FETCH_HEAD is
-    # not written: the clone's checkout and shared refs are left exactly as they were.
+    # whose refs it could update (no refs/remotes/*, no remote HEAD); FETCH_HEAD is not
+    # written, and no submodule is fetched: the clone's checkout and shared refs, and
+    # those of its submodules, are left exactly as they were.
     own = f"refs/txe-dagu/staging-binding/{os.getpid()}"
     try:
-        _git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", url, f"+refs/heads/main:{own}")
+        _git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+             "--", url, f"+refs/heads/main:{own}")
         commit = _git(repo, "rev-parse", "--verify", own + "^{commit}").strip()
     finally:
         subprocess.run(["git", "-C", repo, "update-ref", "-d", own], capture_output=True, check=False)

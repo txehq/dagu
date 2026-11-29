@@ -77,7 +77,7 @@ func tcGit(t *testing.T, env []string, dir string, args ...string) {
 // tcRefs lists every ref of repo with its commit, HEAD included.
 func tcRefs(t *testing.T, repo string) string {
 	t.Helper()
-	out, err := exec.Command("git", "-C", repo, "for-each-ref", "--format=%(refname) %(objectname)").Output()
+	out, err := exec.Command("git", "-C", repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)").Output()
 	require.NoError(t, err)
 	head, _ := exec.Command("git", "-C", repo, "symbolic-ref", "-q", "HEAD").Output()
 	return string(out) + "HEAD " + string(head)
@@ -107,7 +107,7 @@ func newTCRig(t *testing.T) tcRig {
 		require.NoError(t, os.MkdirAll(d, 0o700))
 	}
 	r.env = []string{
-		"HOME=" + r.home, "PATH=" + r.bin + ":/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1",
+		"HOME=" + r.home, "PATH=" + r.bin + ":/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=file",
 		"TXE_DAGU_HOME=" + r.txeHome, "TXE_DAGU_TXE_REPO=" + r.clone, "FAKE_KUBECTL_STATE=" + dir,
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid",
 	}
@@ -178,12 +178,22 @@ s="$FAKE_KUBECTL_STATE"
 if [ "${1:-}" = -C ] && [ -d "${2:-}/.git" ] && [ "${3:-} ${4:-} ${5:-}" = "ls-remote --get-url origin" ] && [ ! -e "$s/real-get-url" ]; then
   cat "$s/get-url"; echo; exit 0
 fi
-# A fetch from the real repository's URL is served by the local remote: no test
-# reaches the network.
+# A fetch from the real repository's URL is served by the local remote, and a fetch
+# from any other URL is refused here, so no test reaches the network (the test
+# environment also allows git the file transport only). Each fetch's argv is recorded.
 if [ "${3:-}" = fetch ]; then
-  args=()
+  printf '%s\n' "$*" >>"$s/git-fetch-calls"
+  args=() after=0
   for a in "$@"; do
-    if [ "$a" = "` + tcOrigin + `" ]; then args+=("$(cat "$s/remote-path")"); else args+=("$a"); fi
+    if [ "$after" = 1 ] && [ "${a#+}" = "$a" ]; then
+      case "$a" in
+        "` + tcOrigin + `") a="$(cat "$s/remote-path")" ;;
+        /*) ;;
+        *) echo "fake git: unexpected fetch destination: $a" >&2; exit 97 ;;
+      esac
+    fi
+    [ "$a" != -- ] || after=1
+    args+=("$a")
   done
   set -- "${args[@]}"
 fi
@@ -283,6 +293,12 @@ func TestTunnelCredentialBindsToTheContract(t *testing.T) {
 	assert.Equal(t, "1893456000\n", string(exp))
 	// The context came from the contract, not from a name in this kit.
 	assert.Contains(t, r.calls(t), "--context txe-staging -n dagu create token dagu-tunnel")
+	// The one fetch went to the verified URL, into the run's own ref, writing no
+	// FETCH_HEAD and fetching no submodule.
+	fetches, err := os.ReadFile(filepath.Join(r.dir, "git-fetch-calls"))
+	require.NoError(t, err)
+	assert.Regexp(t, `^-C \S+ fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules -- `+
+		regexp.QuoteMeta(tcOrigin)+` \+refs/heads/main:refs/txe-dagu/staging-binding/\d+\n$`, string(fetches))
 }
 
 // The clone's origin/main is fetched before it is read: a clone whose ref still holds
@@ -290,18 +306,26 @@ func TestTunnelCredentialBindsToTheContract(t *testing.T) {
 func TestTunnelCredentialFetchesTheContract(t *testing.T) {
 	r := newTCRig(t)
 	r.tcCommit(t, tcContract(tcOtherUID))
-	tcGit(t, r.env, r.clone, "fetch", "-q", "--no-write-fetch-head", "origin", "+refs/heads/main:refs/remotes/origin/main")
+	// The clone's own fetch writes origin/main, origin/HEAD and a FETCH_HEAD.
+	tcGit(t, r.env, r.clone, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+	tcGit(t, r.env, r.clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 	r.tcCommit(t, tcContract(tcContractUID)) // the move, after the clone last fetched
 	refsBefore := tcRefs(t, r.clone)
 	require.Contains(t, refsBefore, "refs/remotes/origin/main")
+	fetchHead := filepath.Join(r.clone, ".git", "FETCH_HEAD")
+	fhBefore, err := os.ReadFile(fetchHead)
+	require.NoError(t, err)
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.NoError(t, err, out)
 	assert.Contains(t, out, tcContractUID)
 	// The run read the remote's new main without moving any ref of the clone:
-	// refs/remotes/origin/main still names the commit the clone last fetched, the
-	// run's own ref is gone, and no FETCH_HEAD was written.
+	// every ref and symbolic ref still names what it did (origin/main the commit the
+	// clone last fetched), the run's own ref is gone, and FETCH_HEAD is byte for byte
+	// the clone's own.
 	assert.Equal(t, refsBefore, tcRefs(t, r.clone))
-	assert.NoFileExists(t, filepath.Join(r.clone, ".git", "FETCH_HEAD"))
+	fhAfter, err := os.ReadFile(fetchHead)
+	require.NoError(t, err)
+	assert.Equal(t, string(fhBefore), string(fhAfter))
 
 	// A remote that cannot be read is a refusal, never the clone's old ref.
 	require.NoError(t, os.RemoveAll(r.remote))
@@ -366,6 +390,17 @@ func TestTunnelCredentialRefusesAnUnreadableBinding(t *testing.T) {
 				tcGit(t, r.env, r.clone, "config", "url."+r.remote+".insteadOf", tcOrigin)
 			},
 			want: "not github.com/txehq/txe",
+		},
+		// A chain: the first rewrite yields the permitted URL, which a second rule
+		// would rewrite again at fetch time, to a mirror.
+		"a verified URL rewritten again": {
+			prep: func(t *testing.T, r tcRig) {
+				r.set(t, "real-get-url", "")
+				tcGit(t, r.env, r.clone, "remote", "set-url", "origin", "txe:txehq/txe.git")
+				tcGit(t, r.env, r.clone, "config", "url.https://github.com/.insteadOf", "txe:")
+				tcGit(t, r.env, r.clone, "config", "url."+r.dir+"/mirror/.insteadOf", "https://github.com/")
+			},
+			want: "is rewritten again by url.*.insteadOf",
 		},
 		"identity is a block scalar": {
 			prep: func(t *testing.T, r tcRig) {
@@ -563,9 +598,9 @@ func TestTunnelCredentialFailedBackupReplacesNothing(t *testing.T) {
 var (
 	tcUUID = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	// What makes a UUID a cluster binding: the line also names kube-system, a cluster
-	// UID, a *_UID setting or a `uid:`/`uid=` key. Any other UUID (a fixture's id, a
-	// request id) is not this check's business.
-	tcClusterBindingTerm = regexp.MustCompile(`(?i)kube-system|cluster[ _.-]?uid|[A-Za-z0-9]_UID\b|\buid\s*[:=]|metadata\.uid`)
+	// UID or a staging UID. Any other UUID, even one called a uid (a request's, an
+	// object's metadata.uid, a fixture's), is not this check's business.
+	tcClusterBindingTerm = regexp.MustCompile(`(?i)kube-system|cluster[ _.-]?uid|staging[ _.-]?uid`)
 	// The physical contexts staging has run on, as names: not inside a longer word, and
 	// not as the start of a longer hyphenated name (txe-hivelocity-tunnel.log). A
 	// hyphen before the name still counts, as in a shell default ${X:-name}.
@@ -611,11 +646,10 @@ func TestClusterBindingCheck(t *testing.T) {
 	const u = "0f0e0d0c-0b0a-4908-8706-050403020100"
 	for _, line := range []string{
 		`TXE_DAGU_CLUSTER_UID="` + u + `"`, // the defect TXE-9007 removed
-		`    uid: ` + u,
 		`expected kube-system UID ` + u,
+		`kubectl get ns kube-system -o jsonpath={.metadata.uid}  # ` + u,
 		`STAGING_UID=` + u,
-		`uid = "` + u + `"`,
-		`jsonpath={.metadata.uid} == ` + u,
+		`cluster_uid: ` + u,
 		`TXE_DAGU_CONTEXT="${TXE_DAGU_CONTEXT:-capso-txe-development}"`,
 		`kubectl --context capso-txe-development-oidc get ns`,
 		`--context txe-hivelocity`,
@@ -628,7 +662,10 @@ func TestClusterBindingCheck(t *testing.T) {
 		`request ` + u + ` failed`,
 		`"id": "` + u + `"`,
 		`fixture_uid_like: ` + u, // a key that merely contains uid
-		`txe-staging`,            // the role alias is the binding's own name
+		`REQUEST_UID="` + u + `"`,
+		`    uid: ` + u,
+		`jsonpath={.metadata.uid} == ` + u,
+		`txe-staging`, // the role alias is the binding's own name
 		`dagu-capso-txe-development-cache`,
 		`txe-hivelocity-tunnel.log`,
 	} {
