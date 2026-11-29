@@ -673,6 +673,31 @@ func TestClusterBindingCheck(t *testing.T) {
 	}
 }
 
+// A comment on a mapping header, or after a value, is a comment: the contract with
+// such comments binds exactly as the plain one does (connector finding on #318).
+func TestStagingBindingReadsHeaderComments(t *testing.T) {
+	r := newTCRig(t)
+	c := tcContract(tcContractUID)
+	for _, edit := range [][2]string{
+		{"cluster:\n", "cluster: # the staging binding\n"},
+		{"  identity:\n", "  identity: # namespace and UID\n"},
+		{"    applicable: true\n", "    applicable: true # always\n"},
+		{"  context: txe-staging\n", "  context: txe-staging   # the role alias\n"},
+	} {
+		require.Contains(t, c, edit[0])
+		c = strings.Replace(c, edit[0], edit[1], 1)
+	}
+	r.tcCommit(t, c)
+	py, err := filepath.Abs("staging_binding.py")
+	require.NoError(t, err)
+	cmd := exec.Command("python3", "-I", py, r.clone)
+	cmd.Env = r.env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	require.NoError(t, cmd.Run(), stderr.String())
+	assert.Equal(t, []string{"txe-staging", tcContractUID, "kube-system"}, strings.Split(stdout.String(), "\t")[:3])
+}
+
 // T8: the parser reads the real contract's shape, the cluster block's own keys only,
 // and prints the commit it read.
 func TestStagingBindingReadsTheContractShape(t *testing.T) {

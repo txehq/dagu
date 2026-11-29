@@ -34,8 +34,9 @@ CONTRACT = "config/contracts/staging.yaml"
 ORIGIN = re.compile(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)txehq/txe(?:\.git)?/?$")
 
 # `key:` or `key: value`, with an optional comment. As in YAML, a `#` starts a comment
-# only after whitespace: `true#x` is the value `true#x`, which then fails its check.
-_KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z_][A-Za-z0-9_]*):(?:[ \t]+(?P<value>.*?))?(?:[ \t]+#.*)?[ \t]*$")
+# only after whitespace: `true#x` is the value `true#x`, which then fails its check;
+# and a value never starts with `#`, so `cluster: # note` is a header with a comment.
+_KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z_][A-Za-z0-9_]*):(?:[ \t]+(?P<value>[^\s#].*?))?(?:[ \t]+#.*)?[ \t]*$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # A kubeconfig context name as the scripts pass it on: no whitespace, no tab, no quote.
 _CONTEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]*$")
