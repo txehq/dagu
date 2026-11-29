@@ -77,10 +77,11 @@ txe/worker/status.sh
 
 `tunnel-credential.sh` names no cluster itself (TXE-9007). Which cluster staging is comes from
 txehq/txe `config/contracts/staging.yaml` (TXE-8434): its `cluster.context`, a role alias your
-kubeconfig maps to the physical cluster, and its kube-system UID. The script reads that file at
-`origin/main` of the txe clone you name (`--txe-repo`, or `TXE_DAGU_TXE_REPO`; there is no
-default), after fetching that one ref, and never from the clone's working tree. It refuses a clone
-whose `origin` is not github.com/txehq/txe, a fetch that fails, and a contract it cannot place.
+kubeconfig maps to the physical cluster, and its kube-system UID. The script reads that file at the
+commit it fetches, in this run, from `main` of the txe clone's origin (`--txe-repo`, or
+`TXE_DAGU_TXE_REPO`; there is no default), through a ref of its own that it deletes again; never
+from the clone's working tree or what the clone had fetched before. It refuses a clone whose origin
+fetches from anywhere but github.com/txehq/txe, a fetch that fails, and a contract it cannot place.
 `TXE_DAGU_CONTEXT` names another context of the same cluster; the UID still binds it, and nothing
 overrides the UID.
 

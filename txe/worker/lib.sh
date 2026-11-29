@@ -40,7 +40,7 @@ TXE_DAGU_UNITS=("$TXE_DAGU_WORKER_UNIT" "$TXE_DAGU_TUNNEL_UNIT" "$TXE_DAGU_WATCH
 die() { printf 'txe-dagu: %s\n' "$*" >&2; exit 1; }
 
 # staging_binding TXE_REPO: set the staging cluster's binding from txehq/txe
-# config/contracts/staging.yaml, read at the current origin/main of the txe clone
+# config/contracts/staging.yaml, read at main as this run fetches it into the txe clone
 # TXE_REPO (staging_binding.py fetches that ref first and refuses anything it cannot
 # place). It sets TXE_DAGU_CLUSTER_UID, the kube-system UID the cluster must answer
 # with, for which there is no override; TXE_DAGU_CONTEXT, the contract's context (a

@@ -172,7 +172,10 @@ exec ` + realGit + ` "$@"
 `,
 		"mv": `#!/usr/bin/env bash
 for last; do :; done
-case "$last" in *kubeconfig.expires) [ ! -e "$FAKE_KUBECTL_STATE/fail-mv-expires" ] || { echo "mv: injected failure" >&2; exit 1; } ;; esac
+case "$last" in
+  *kubeconfig.expires) [ ! -e "$FAKE_KUBECTL_STATE/fail-mv-expires" ] || { echo "mv: injected failure" >&2; exit 1; } ;;
+  */kubeconfig) [ ! -e "$FAKE_KUBECTL_STATE/fail-mv-kubeconfig" ] || { echo "mv: injected failure" >&2; exit 1; } ;;
+esac
 exec ` + realMv + ` "$@"
 `,
 		"cp": `#!/usr/bin/env bash
@@ -276,7 +279,7 @@ func TestTunnelCredentialFetchesTheContract(t *testing.T) {
 	require.NoError(t, os.RemoveAll(r.remote))
 	out, err = r.run(t, nil, "--expect-server", tcServer)
 	require.Error(t, err)
-	assert.Contains(t, out, "staging binding refused: git ls-remote origin refs/heads/main")
+	assert.Contains(t, out, "staging binding refused: git fetch")
 }
 
 // The fetch itself failing is also a refusal: the remote answers ls-remote, but the
@@ -353,6 +356,18 @@ func TestTunnelCredentialRefusesAnUnreadableBinding(t *testing.T) {
 				r.tcCommit(t, strings.Replace(tcContract(tcContractUID), "cluster:\n", "cluster: {}\n", 1))
 			},
 			want: "cluster: carries a value",
+		},
+		"a second identity mapping": {
+			prep: func(t *testing.T, r tcRig) {
+				r.tcCommit(t, strings.Replace(tcContract(tcContractUID), "\nalert_routing:", "  identity:\n\nalert_routing:", 1))
+			},
+			want: "cluster.identity is given twice",
+		},
+		"a hash with no space is part of the value": {
+			prep: func(t *testing.T, r tcRig) {
+				r.tcCommit(t, strings.Replace(tcContract(tcContractUID), "applicable: true", "applicable: true#disabled", 1))
+			},
+			want: "applicable is 'true#disabled', not true",
 		},
 		"a deeper key in the cluster block": {
 			prep: func(t *testing.T, r tcRig) {
@@ -560,10 +575,32 @@ func TestStagingBindingReadsTheContractShape(t *testing.T) {
 	assert.Equal(t, []string{"txe-staging", tcContractUID, "kube-system"}, f[:3])
 	assert.Regexp(t, `^[0-9a-f]{40}$`, f[3])
 	assert.Regexp(t, `^\d{4}-\d{2}-\d{2}T`, f[4])
-	// The commit is the one the remote names for main, not whatever the clone had.
+	// The commit is the one the fetch brought from the remote's main, and the ref this
+	// run fetched it into is gone again.
 	head, err := exec.Command("git", "-C", r.remote, "rev-parse", "HEAD").Output()
 	require.NoError(t, err)
 	assert.Equal(t, strings.TrimSpace(string(head)), f[3])
+	refs, err := exec.Command("git", "-C", r.clone, "for-each-ref", "refs/txe-dagu").Output()
+	require.NoError(t, err)
+	assert.Empty(t, strings.TrimSpace(string(refs)))
+}
+
+// The first move failing is a rename that did not happen: nothing is replaced and the
+// backups are not left behind.
+func TestTunnelCredentialFailedFirstMoveReplacesNothing(t *testing.T) {
+	r := newTCRig(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(r.kubeconfig()), 0o700))
+	require.NoError(t, os.WriteFile(r.kubeconfig(), []byte("old"), 0o600))
+	require.NoError(t, os.WriteFile(r.kubeconfig()+".expires", []byte("1700000000\n"), 0o600))
+	r.set(t, "fail-mv-kubeconfig", "")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "could not replace "+r.kubeconfig()+"; nothing replaced")
+	assert.NotContains(t, out, "the swap did not complete")
+	assert.ElementsMatch(t, []string{"kubeconfig", "kubeconfig.expires"}, r.tunnelFiles(t))
+	cfg, err := os.ReadFile(r.kubeconfig())
+	require.NoError(t, err)
+	assert.Equal(t, "old", string(cfg))
 }
 
 // A read that prints a passing answer but fails is a refusal, not a pass: each pre-mint

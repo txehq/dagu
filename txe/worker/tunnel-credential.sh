@@ -5,7 +5,7 @@
 #   txe/worker/tunnel-credential.sh --expect-server URL [--txe-repo PATH] [--duration 720h]
 #
 # Run it from your own shell. Which cluster that is comes from txehq/txe
-# config/contracts/staging.yaml, read at origin/main of the txe clone named by
+# config/contracts/staging.yaml, read at main as this run fetches it into the txe clone named by
 # --txe-repo or TXE_DAGU_TXE_REPO (there is no default: TXE-9007). The context is the
 # contract's (a role alias each operator's kubeconfig maps to the physical cluster)
 # unless TXE_DAGU_CONTEXT names another; either way the cluster must answer with the
@@ -105,10 +105,19 @@ cleanup() {
   # are not left behind. Once a live file has changed they are the record of what was
   # there, and they are kept whatever happens next.
   if [ "$rc" != 0 ] && [ "$changed" = 0 ] && [ "${#made_bak[@]}" -gt 0 ]; then rm -f "${made_bak[@]}"; fi
+  # A swap that began and did not finish (a failure the swap reports itself, or a
+  # signal between its two moves) leaves the backups and says how to restore them.
+  if [ "$rc" != 0 ] && [ "$changed" = 1 ] && [ -n "${rollback:-}" ]; then
+    printf 'txe-dagu: the swap did not complete; the backups are kept; to restore what was there: %s\n' "$rollback" >&2
+  fi
   [ "$locked" = 0 ] || rmdir "$lock"
   exit "$rc"
 }
 trap cleanup EXIT
+# A signal ends the run through the same cleanup (bash runs the EXIT trap on exit).
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # One renewal at a time: two would race for the same backup names and could pair
 # one run's token with the other's expiry. mkdir is the exclusive step.
 mkdir "$lock" 2>/dev/null \
@@ -197,8 +206,11 @@ fi
 # The swap. If the expiry cannot follow the kubeconfig, the previous kubeconfig is
 # put back (or the new one removed when there was none), so the two never disagree.
 # The previous .expires is untouched in that case: its move is the one that failed.
-mv -f "$cand" "$out" || die "could not replace $out; nothing replaced"
+# changed is set BEFORE the first move, so a signal that lands after the rename but
+# before the next line still finds the backups marked as the record of what was there.
+# A move that fails is a rename that did not happen, so it changes nothing.
 changed=1
+if ! mv -f "$cand" "$out"; then changed=0; die "could not replace $out; nothing replaced"; fi
 if ! mv -f "$cand.expires" "$out.expires"; then
   if [ "$had" = 1 ]; then
     if ! { cp -p "$bak" "$out.restore.$$" && mv -f "$out.restore.$$" "$out"; }; then

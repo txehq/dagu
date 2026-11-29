@@ -11,18 +11,19 @@ cluster (TXE-9003). It now reads the contract itself, and holds no UID and no ph
 
 TXE_REPO is a local clone of txehq/txe, given explicitly. The URL its origin fetches from, after
 any url.*.insteadOf rewrite (`git ls-remote --get-url origin`), must be github.com/txehq/txe. The
-commit read is the one origin's refs/heads/main names when this run asks (`git ls-remote`); the
-clone's remote-tracking ref is then brought up to date (`git fetch origin
-+refs/heads/main:refs/remotes/origin/main`, a ref update only; the working tree, the index and every
-branch are left alone), and the contract is read from that commit by its id, never from the working
-tree and never through a ref another fetch could move. A remote read or a fetch that fails is a
-refusal, never a fall-back to what the clone already had. Nothing from the clone is executed.
+remote's main is then fetched into a ref only this run writes (refs/txe-dagu/staging-binding/<pid>,
+deleted again before the read returns; git also moves origin/main to it, as any fetch of main does
+in a clone with the default fetch refspec; the working tree, the index and every branch are left
+alone), and the contract is read from the commit that fetch brought, by its id: never from
+the working tree, never from what the clone already had, and never through a ref another fetch
+could move. A fetch that fails is a refusal. Nothing from the clone is executed.
 
 On success it prints one line, tab-separated: context, uid, namespace, the txe commit read, and
 that commit's date (ISO 8601). Anything it cannot place is refused on stderr with exit 1:
 a missing or second `cluster:` block, a key it reads that is missing, empty or given twice,
 `applicable` other than true, a namespace other than kube-system, or a UID that is not a UUID.
 """
+import os
 import re
 import subprocess
 import sys
@@ -32,7 +33,9 @@ CONTRACT = "config/contracts/staging.yaml"
 # The forms GitHub hands out for the repository, with or without ".git".
 ORIGIN = re.compile(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)txehq/txe(?:\.git)?/?$")
 
-_KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z_][A-Za-z0-9_]*):(?:\s+(?P<value>[^#]*?))?\s*(?:#.*)?$")
+# `key:` or `key: value`, with an optional comment. As in YAML, a `#` starts a comment
+# only after whitespace: `true#x` is the value `true#x`, which then fails its check.
+_KEY = re.compile(r"^(?P<indent> *)(?P<key>[A-Za-z_][A-Za-z0-9_]*):(?:[ \t]+(?P<value>.*?))?(?:[ \t]+#.*)?[ \t]*$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # A kubeconfig context name as the scripts pass it on: no whitespace, no tab, no quote.
 _CONTEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]*$")
@@ -56,6 +59,7 @@ def parse(text, source=CONTRACT):
     blocks = 0
     in_cluster = in_identity = False
     found = {}
+    seen = set()
 
     def put(key, raw, n):
         if key in found:
@@ -87,6 +91,11 @@ def parse(text, source=CONTRACT):
             raise Refused(f"{source}:{n} is a line of the cluster block this reader cannot place")
         indent, key, value = len(m.group("indent")), m.group("key"), m.group("value")
         if indent == 2:
+            # A key given twice at this level (a second identity: mapping included)
+            # is ambiguous, whichever copy a YAML reader would keep.
+            if key in seen:
+                raise Refused(f"{source}:{n} cluster.{key} is given twice")
+            seen.add(key)
             in_identity = key == "identity"
             if in_identity and value:
                 raise Refused(f"{source}:{n} cluster.identity carries a value; it must be a mapping")
@@ -122,7 +131,7 @@ def _git(repo, *args):
 
 
 def read(repo):
-    """(context, uid, namespace, commit, date) from origin/main of the txe clone at repo."""
+    """(context, uid, namespace, commit, date) from main, fetched now, of the txe clone at repo."""
     # The URL git fetches from, after every url.*.insteadOf rewrite, not the
     # configured spelling: a rewrite to another repository or a mirror is refused.
     try:
@@ -131,18 +140,16 @@ def read(repo):
         raise Refused(f"{repo} is not a txehq/txe clone with an origin remote: {e}") from None
     if not ORIGIN.match(url):
         raise Refused(f"{repo}: origin fetches from {url!r}, not github.com/txehq/txe")
-    # The commit is the one main names on the remote now, asked of the remote by this
-    # run; the fetch then brings its objects. origin/main itself is not trusted, since
-    # another fetch could move it between this run's fetch and its read.
-    heads = _git(repo, "ls-remote", "origin", "refs/heads/main").split()
-    if len(heads) != 2 or heads[1] != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", heads[0]):
-        raise Refused(f"{repo}: origin did not name one commit for refs/heads/main")
-    commit = heads[0]
-    _git(repo, "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    # The commit read is the one THIS run's fetch brought: main is fetched into a ref
+    # only this run writes, and read from there. origin/main is not used, since another
+    # fetch could move it between this run's fetch and its read, and a commit asked of
+    # the remote before the fetch could be older than the one fetched.
+    own = f"refs/txe-dagu/staging-binding/{os.getpid()}"
     try:
-        _git(repo, "cat-file", "-e", commit + "^{commit}")
-    except Refused:
-        raise Refused(f"{repo}: main moved to {commit} on origin, but the fetch did not bring it; run again") from None
+        _git(repo, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/main:{own}")
+        commit = _git(repo, "rev-parse", "--verify", own + "^{commit}").strip()
+    finally:
+        subprocess.run(["git", "-C", repo, "update-ref", "-d", own], capture_output=True, check=False)
     date = _git(repo, "show", "-s", "--format=%cI", commit).strip()
     text = _git(repo, "show", f"{commit}:{CONTRACT}")
     context, uid, namespace = parse(text, f"txehq/txe@{commit[:12]}:{CONTRACT}")
