@@ -2720,10 +2720,11 @@ def remote_reads_stdin(remote: str):
                         inner = remote_reads_stdin(payload) if payload else None
                         if inner is not None:
                             return inner
-                        if re.search(r"\$(?:[0-9@*]|\{[0-9@*#])|\beval\b", payload):
-                            # The code expands its positional parameters ("$@", $1) or evals: the
-                            # data words after $0 run as a command too (security review of 3c32f9f53).
-                            data = args[q + 2:]
+                        if re.search(r"\$(?:[0-9@*]|\{[0-9@*#!])|\beval\b|BASH_ARGV", payload):
+                            # The code expands its positional parameters ("$@", $1, $0), indirectly
+                            # (${!n}, BASH_ARGV) or evals: every word after the code, $0 included,
+                            # may run as a command (security reviews of 3c32f9f53 and f3e409b96).
+                            data = args[q + 1:]
                             for cand in data + [" ".join(shlex.quote(x) for x in data)]:
                                 inner = remote_reads_stdin(cand) if cand else None
                                 if inner is not None:
