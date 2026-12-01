@@ -880,6 +880,8 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 			`ssh remote-dev "bash -c 'python3 -'" < tests/scripts/test_prod_release.py`,
 			`ssh remote-dev "bash -ec 'bash -s'" < ops/ci/test-apply-prod-alertmanager.sh`,
 			"ssh remote-dev bash --rcfile /dev/null -s < ops/ci/test-apply-prod-alertmanager.sh",
+			// options after -c, with values, before the code (security review of 82b2f2748)
+			`ssh remote-dev "bash -c -o pipefail 'python3 -'" < tests/scripts/test_prod_release.py`,
 		)
 		w.allowed(t, w.wt, `ssh remote-dev "bash -c 'cat > /tmp/copy.sh'" < ops/ci/test-apply-prod-alertmanager.sh`)
 	})

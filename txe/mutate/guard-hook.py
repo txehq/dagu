@@ -2635,7 +2635,25 @@ def remote_reads_stdin(remote: str):
                     if shell and ch == "c":
                         # `bash -c 'python3 -'`: the code itself may start an interpreter that reads
                         # ssh's forwarded stdin (review 6). Judge the payload the same way.
-                        payload = next((b for b in args[j + 1:] if not b.startswith(("-", "+"))), "")
+                        # The code is the first operand after the options, read with the same
+                        # value rules (-o/-O/+o/+O take a word; `--` ends them). Not found: a
+                        # shell reads stdin (fail closed).
+                        payload, q = None, j + 1
+                        while q < len(args):
+                            b = args[q]
+                            if b == "--":
+                                payload = args[q + 1] if q + 1 < len(args) else None
+                                break
+                            if b in ("-o", "+o", "-O", "+O") or (b[:1] in "-+" and b[-1:] in "oO" and len(b) > 1):
+                                q += 2
+                                continue
+                            if b[:1] in "-+" and len(b) > 1:
+                                q += 1
+                                continue
+                            payload = b
+                            break
+                        if payload is None:
+                            return "shell"
                         inner = remote_reads_stdin(payload) if payload else None
                         if inner is not None:
                             return inner
