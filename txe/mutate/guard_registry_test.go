@@ -941,7 +941,15 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		)
 	})
 	t.Run("S8 export -p still assigns; declare -p with an assignment still assigns", func(t *testing.T) {
-		w.refused(t, w.wt, "export -p MUTATE_SANDBOXED=1", "declare -p MUTATE_SANDBOXED=1")
+		w.refused(t, w.wt, "export -p MUTATE_SANDBOXED=1", "declare -p MUTATE_SANDBOXED=1",
+			`X='MUTATE_SANDBOXED=1'; declare -p "$X"`)
+	})
+	t.Run("S9 code that expands its positional parameters runs them", func(t *testing.T) {
+		w.refused(t, w.wt, `ssh remote-dev "bash -c '\"\$@\"' x python3 -" < tests/scripts/test_prod_release.py`)
+		bin := filepath.Join(w.tmp, "s9-bin")
+		require.NoError(t, os.MkdirAll(bin, 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh"), filepath.Join(bin, "runme")))
+		w.refused(t, w.wt, "PATH="+bin+":$PATH; env PATH=/nonexistent:$PATH runme")
 	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)

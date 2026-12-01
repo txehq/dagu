@@ -1758,8 +1758,10 @@ class Judge:
         env_path = os.environ.get("PATH", "")
         # The effective PATH: an `env PATH=...` wrapper assignment wins over the shell's (review 8).
         assigned = dict(n.partition("=")[::2] for n in self.env_assigned_names)
-        value = assigned.get("PATH", {**self.outer, **self.vars}.get("PATH", env_path))
-        value = re.sub(r"\$\{?PATH\}?", lambda _: env_path, value)
+        shell_path = {**self.outer, **self.vars}.get("PATH", env_path)
+        shell_path = re.sub(r"\$\{?PATH\}?", lambda _: env_path, shell_path)
+        # $PATH inside an env PATH= value is the shell's effective PATH, itself expanded.
+        value = re.sub(r"\$\{?PATH\}?", lambda _: shell_path, assigned["PATH"]) if "PATH" in assigned else shell_path
         home = os.path.expanduser("~")
         value = re.sub(r"\$\{?HOME\}?", lambda _: home, value)
         for d in value.split(":"):
@@ -1889,7 +1891,7 @@ class Judge:
         if prog in ("export", "declare", "typeset", "readonly", "local"):
             opts = [a.text for a in args if a.text[:1] in "-+" and not a.text.startswith("--")]
             if prog in ("declare", "typeset", "local") and any("p" in o[1:] for o in opts if o.startswith("-")) \
-                    and not any("=" in a.text for a in args if a.text[:1] not in "-+"):
+                    and not any("=" in a.text or a.expanded for a in args if a.text[:1] not in "-+"):
                 # declare/typeset/local -p with no assignment only displays (`declare -p
                 # MUTATE_SANDBOXED` is a read; review 7). export/readonly -p, -f and -F keep their
                 # destinations (security review of 0aea2a651).
@@ -2718,6 +2720,14 @@ def remote_reads_stdin(remote: str):
                         inner = remote_reads_stdin(payload) if payload else None
                         if inner is not None:
                             return inner
+                        if re.search(r"\$(?:[0-9@*]|\{[0-9@*#])|\beval\b", payload):
+                            # The code expands its positional parameters ("$@", $1) or evals: the
+                            # data words after $0 run as a command too (security review of 3c32f9f53).
+                            data = args[q + 2:]
+                            for cand in data + [" ".join(shlex.quote(x) for x in data)]:
+                                inner = remote_reads_stdin(cand) if cand else None
+                                if inner is not None:
+                                    return inner
                     break
                 if shell and ch == "s":
                     from_stdin = True
