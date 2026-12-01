@@ -735,6 +735,10 @@ and process substitution, redirections, here-documents) and judges only what wou
     - a command word built from an expansion: `${X}d /tmp && bash ops/ci/<data>.sh` (only the
       data-pin exemption depends on seeing the directory change);
     - a registry weakened in every copy read (`TestGuardRegistryWeakened` pins this);
+    - the option grammar of interpreters other than shells, python and node when they read a
+      program from ssh's forwarded stdin (`ssh host ruby -E utf-8 - < x`, php, Rscript). Every
+      registered consumer is a shell or Python file, so this matters only for the
+      unreadable-registry fail-closed rule, where such a run is not refused;
     - the trust bit set by code the guard cannot read: a script file that sets it, or a variable
       name built at run time;
     - the trust bit set through an arithmetic context the parser does not record, all deliberate
