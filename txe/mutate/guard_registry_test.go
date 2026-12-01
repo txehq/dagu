@@ -874,6 +874,23 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		)
 		w.allowed(t, w.wt, `echo "${note-MUTATE_SANDBOXED=1}"`, `echo "${#note}"`)
 	})
+	// The independent review of 3e7141325 (review/codex-review-6.md), one regression each.
+	t.Run("R6-1 ssh stdin read by an interpreter inside bash -c, or after a long option", func(t *testing.T) {
+		w.refused(t, w.wt,
+			`ssh remote-dev "bash -c 'python3 -'" < tests/scripts/test_prod_release.py`,
+			`ssh remote-dev "bash -ec 'bash -s'" < ops/ci/test-apply-prod-alertmanager.sh`,
+			"ssh remote-dev bash --rcfile /dev/null -s < ops/ci/test-apply-prod-alertmanager.sh",
+		)
+		w.allowed(t, w.wt, `ssh remote-dev "bash -c 'cat > /tmp/copy.sh'" < ops/ci/test-apply-prod-alertmanager.sh`)
+	})
+	t.Run("R6-2 a quoted or escaped expansion inside a fallback word is data", func(t *testing.T) {
+		w.allowed(t, w.wt, `echo ${note:-'${MUTATE_SANDBOXED:=1}'}`, `echo "${note:-\${MUTATE_SANDBOXED:=1}}"`)
+		w.refused(t, w.wt, `echo "${note:-${MUTATE_SANDBOXED:=1}}"`)
+	})
+	t.Run("R6-3 another variable whose name contains the flag's", func(t *testing.T) {
+		w.allowed(t, w.wt, `echo "$(( NOT_MUTATE_SANDBOXED=1 ))"`, `echo "$(( ++MUTATE_SANDBOXED_COUNT ))"`)
+		w.refused(t, w.wt, `echo "$(( MUTATE_SANDBOXED=1 ))"`)
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})

@@ -317,8 +317,10 @@ def param_arithmetic(span: str) -> list:
     if rest.startswith(":") and rest[1:2] not in ("-", "=", "?", "+"):
         out.append(rest[1:])  # :OFFSET or :OFFSET:LENGTH
     return out
-ARITH_SET = re.compile(r"MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
-                       r"|MUTATE_SANDBOXED\s*(?:\+\+|--)|(?:\+\+|--)\s*MUTATE_SANDBOXED")
+# The flag as a whole identifier: not NOT_MUTATE_SANDBOXED or MUTATE_SANDBOXED_COUNT (review 6).
+_FLAG_ID = r"(?<![A-Za-z0-9_])MUTATE_SANDBOXED(?![A-Za-z0-9_])"
+ARITH_SET = re.compile(_FLAG_ID + r"\s*(?:\[[^\]]*\])?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
+                       r"|" + _FLAG_ID + r"\s*(?:\+\+|--)|(?:\+\+|--)\s*" + _FLAG_ID)
 SUITE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA256_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
 LOCAL_FORM = ("~/.coding_global/bin/mutate-sandboxed [--mutants <list.json> | --diagnostic] --tree <dir> "
@@ -2630,6 +2632,13 @@ def remote_reads_stdin(remote: str):
                 ch = a[n]
                 if ch in code_opts:
                     code = True
+                    if shell and ch == "c":
+                        # `bash -c 'python3 -'`: the code itself may start an interpreter that reads
+                        # ssh's forwarded stdin (review 6). Judge the payload the same way.
+                        payload = next((b for b in args[j + 1:] if not b.startswith(("-", "+"))), "")
+                        inner = remote_reads_stdin(payload) if payload else None
+                        if inner is not None:
+                            return inner
                     break
                 if shell and ch == "s":
                     from_stdin = True
@@ -2676,7 +2685,10 @@ def sets_flag_in_expansions(parser: "Parser", judge: "Judge", indirect: bool = F
     # Arithmetic is only an arithmetic body or a parameter's own subscript (`${a[i]}`), never a
     # parameter's operator or fallback text: `${note:-MUTATE_SANDBOXED=1}` is a literal (review 5).
     arithmetic = parser.ariths + [part for p in parser.params for part in param_arithmetic(p)]
-    hit = any(SANDBOX_EXPANSION_SET.search(p) for p in parser.params) or any(ARITH_SET.search(s) for s in arithmetic)
+    # Each expansion is judged by its OWN head (`${MUTATE_SANDBOXED:=`), never by text inside its
+    # word: a nested expansion the shell performs is recorded as a span of its own, while a quoted
+    # or escaped one (`${note:-'${MUTATE_SANDBOXED:=1}'}`) is not, and is data (review 6).
+    hit = any(SANDBOX_EXPANSION_SET.match(p) for p in parser.params) or any(ARITH_SET.search(s) for s in arithmetic)
     if not hit and indirect:
         hit = any("$" in s for s in arithmetic) and any(SANDBOX_FLAG in str(v) for v in judge.env_values())
     if hit and REG is not None:
