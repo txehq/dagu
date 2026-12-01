@@ -2720,7 +2720,8 @@ def remote_reads_stdin(remote: str):
                         inner = remote_reads_stdin(payload) if payload else None
                         if inner is not None:
                             return inner
-                        if re.search(r"\$(?:[0-9@*]|\{[0-9@*#!])|\beval\b|BASH_ARGV", payload):
+                        if re.search(r"\$(?:[0-9@*]|\{[0-9@*#!])|\beval\b|BASH_ARGV|\bfor\s+\w+\s*(?:;|\bdo\b)"
+                                     r"|\bselect\b|\bgetopts\b|OPTARG|/proc/", payload):
                             # The code expands its positional parameters ("$@", $1, $0), indirectly
                             # (${!n}, BASH_ARGV) or evals: every word after the code, $0 included,
                             # may run as a command (security reviews of 3c32f9f53 and f3e409b96).

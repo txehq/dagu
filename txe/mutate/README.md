@@ -735,6 +735,10 @@ and process substitution, redirections, here-documents) and judges only what wou
     - a command word built from an expansion: `${X}d /tmp && bash ops/ci/<data>.sh` (only the
       data-pin exemption depends on seeing the directory change);
     - a registry weakened in every copy read (`TestGuardRegistryWeakened` pins this);
+    - `ssh host "bash -c '<code>' \$0 <args>" < <consumer>` where the code runs its arguments in a
+      way the guard does not list. Listed: `$@`, `$1`, `$0`, `${!n}`, `BASH_ARGV`, `eval`,
+      `for x;`, `select`, `getopts`, `/proc/`. Unlisted examples: `set -- "$@"; "${@:1}"`, or the
+      arguments read back from a file;
     - the option grammar of interpreters other than shells, python and node when they read a
       program from ssh's forwarded stdin (`ssh host ruby -E utf-8 - < x`, php, Rscript). Every
       registered consumer is a shell or Python file, so this matters only for the
