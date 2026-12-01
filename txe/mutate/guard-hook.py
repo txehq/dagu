@@ -2665,6 +2665,10 @@ def remote_reads_stdin(remote: str):
                     # -S is still found (security review of 0aea2a651).
                     m += 2 if (k is not None and k == len(t) - 1) or t in ("--unset", "--chdir") else 1
                     continue
+                if "\\" in payload or "${" in payload:
+                    # env -S decodes its own escapes (\_ is a space, \c ends input) and expands
+                    # ${NAME}: what runs is not this text, so it counts as a shell reading stdin.
+                    return "shell"
                 inner = remote_reads_stdin(" ".join([payload] + [shlex.quote(x) for x in rest]))
                 if inner is not None:
                     return inner
