@@ -101,7 +101,7 @@ func writeCredential(t *testing.T, dir, endpoint string) string {
 		t.Skip("a machine credential is refused on Windows")
 	}
 	path := filepath.Join(dir, "machine-credential.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema:        transportauth.CredentialSchema,
 		Issuer:        testIssuer,
 		TokenEndpoint: endpoint,
@@ -118,7 +118,7 @@ func newSource(t *testing.T, endpoint *tokenEndpoint, c *clock) (*transportauth.
 	server := httptest.NewServer(endpoint)
 	t.Cleanup(server.Close)
 	path := writeCredential(t, t.TempDir(), server.URL+"/token")
-	source, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+	source, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 	require.NoError(t, err)
 	return source, path
 }
@@ -302,7 +302,7 @@ func TestAnswersThatAreNotVerdictsAreOutages(t *testing.T) {
 		url := server.URL
 		server.Close()
 		path := writeCredential(t, t.TempDir(), url+"/token")
-		source, err := transportauth.NewRefreshingSource(path)
+		source, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker)
 		require.NoError(t, err)
 		_, err = source.Token(context.Background())
 		require.ErrorIs(t, err, transportauth.ErrProviderUnavailable)
@@ -481,9 +481,9 @@ func TestSourcesSharingACredentialFileUseTheLatestRefreshToken(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	path := writeCredential(t, t.TempDir(), server.URL+"/token")
-	first, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+	first, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 	require.NoError(t, err)
-	second, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+	second, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 	require.NoError(t, err)
 	ctx := context.Background()
 
@@ -513,7 +513,7 @@ func TestASourceRefusesACredentialFileReplacedUnderIt(t *testing.T) {
 	other, err := transportauth.ReadMachineCredential(path)
 	require.NoError(t, err)
 	other.MachineID = machineA2
-	require.NoError(t, transportauth.WriteMachineCredential(path, other))
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, other))
 
 	_, err = source.Token(context.Background())
 	require.ErrorContains(t, err, "different credential")
@@ -546,7 +546,7 @@ func TestCredentialFilesAreRefusedOnWindows(t *testing.T) {
 		t.Skip("Windows only")
 	}
 	path := filepath.Join(t.TempDir(), "machine-credential.json")
-	err := transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	err := transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: 1, Issuer: testIssuer, TokenEndpoint: "https://issuer.example/token", ClientID: clientA1Worker,
 		Class: authn.ClassWorker, MachineID: machineA1, RefreshToken: "r",
 	})
@@ -642,7 +642,7 @@ func TestASaveRetryNeverOverwritesANewerRefreshToken(t *testing.T) {
 		credential, err := transportauth.ReadMachineCredential(path)
 		require.NoError(t, err)
 		credential.RefreshToken = refresh
-		require.NoError(t, transportauth.WriteMachineCredential(path, credential))
+		require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, credential))
 	}
 
 	t.Run("another process rotated after this one", func(t *testing.T) {
@@ -704,7 +704,7 @@ func TestAnUnreadableFileIsKeptWhileASaveIsPending(t *testing.T) {
 	credential, err := transportauth.ReadMachineCredential(path)
 	require.NoError(t, err)
 	credential.RefreshToken = "offline-3"
-	require.NoError(t, transportauth.WriteMachineCredential(path, credential))
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, credential))
 	require.NoError(t, os.Chmod(path, 0o644))
 	c.Advance(10 * time.Second)
 	_, err = source.Token(ctx)
@@ -814,9 +814,9 @@ func TestAnUnsavedRotationKeepsOtherProcessesFromTheRetiredToken(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	path := writeCredential(t, t.TempDir(), server.URL+"/token")
-	first, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+	first, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 	require.NoError(t, err)
-	second, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+	second, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 	require.NoError(t, err)
 	ctx := context.Background()
 	_, err = first.Token(ctx)
@@ -882,7 +882,7 @@ func TestASourceThatCannotGoOnReleasesTheCredentialLock(t *testing.T) {
 		c = &clock{now: time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)}
 		endpoint = &tokenEndpoint{}
 		first, path = newSource(t, endpoint, c)
-		second, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+		second, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 		require.NoError(t, err)
 		_, err = first.Token(context.Background())
 		require.NoError(t, err)
@@ -926,7 +926,7 @@ func TestASourceThatCannotGoOnReleasesTheCredentialLock(t *testing.T) {
 			Schema: 1, Issuer: testIssuer, TokenEndpoint: "http://127.0.0.1:1/token", ClientID: clientA2Worker,
 			Class: authn.ClassWorker, MachineID: machineA2, RefreshToken: "offline-new",
 		}
-		require.NoError(t, transportauth.WriteMachineCredential(path, replacement))
+		require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, replacement))
 		c.Advance(10 * time.Second)
 		_, err := first.Token(context.Background())
 		require.ErrorContains(t, err, "different credential")
@@ -938,7 +938,7 @@ func TestASourceThatCannotGoOnReleasesTheCredentialLock(t *testing.T) {
 		assert.Equal(t, replacement.RefreshToken, saved.RefreshToken, "nothing was written over it")
 
 		// A source on the new credential takes the lock.
-		fresh, err := transportauth.NewRefreshingSource(path, transportauth.WithSourceClock(c.Now))
+		fresh, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, transportauth.WithSourceClock(c.Now))
 		require.NoError(t, err)
 		_, err = fresh.Token(short(t))
 		require.ErrorIs(t, err, transportauth.ErrProviderUnavailable, "the lock was free; the replacement's provider is not reachable here")

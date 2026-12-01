@@ -95,7 +95,7 @@ func TestTXEStepRequestNamesWhetherTheRenewalOrTheHubStalled(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, os.WriteFile(path, raw, 0o600))
 			// The hub request's own bound ends first, as it did in TXE-6337.
-			source, err := transportauth.NewRefreshingSource(path, transportauth.WithHTTPClient(&http.Client{Timeout: 5 * time.Second}))
+			source, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterStepAuth, transportauth.WithHTTPClient(&http.Client{Timeout: 5 * time.Second}))
 			require.NoError(t, err)
 			remote := &remoteClient{baseURL: hub.URL + "/api/v1", client: &http.Client{Timeout: 400 * time.Millisecond}}
 			worker, err := remote.withMachineCredential(source, credential)

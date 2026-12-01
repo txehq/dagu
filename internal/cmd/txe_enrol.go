@@ -387,7 +387,7 @@ func txeChannelCheck(ctx context.Context, hubURL, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("--hub-url: %w", err)
 	}
-	source, err := transportauth.NewRefreshingSource(path)
+	source, err := transportauth.NewRefreshingSource(ctx, path, transportauth.WriterEnrolChannelCheck)
 	if err != nil {
 		return "", err
 	}
@@ -546,7 +546,7 @@ func txeEnrolWrite(ctx context.Context, path string, credential transportauth.Ma
 		return fmt.Errorf("lock %s: %w", path, err)
 	}
 	defer func() { _ = lock.Unlock() }()
-	return transportauth.WriteMachineCredential(path, credential)
+	return transportauth.WriteMachineCredential(ctx, transportauth.WriterEnrol, path, credential)
 }
 
 // txeEnrolClient is client without redirects: the worker's token goes to
@@ -669,7 +669,7 @@ func txeEnrolError(status int, body []byte) error {
 // once. Renewal goes through the worker's own source, so a rotated refresh
 // token is saved as the worker would save it.
 func (h txeEnrolHub) await(ctx context.Context, path string, wait time.Duration, view *txeEnrolView) error {
-	source, err := transportauth.NewRefreshingSource(path, transportauth.WithHTTPClient(&http.Client{Timeout: defaultRemoteTimeout}))
+	source, err := transportauth.NewRefreshingSource(ctx, path, transportauth.WriterEnrolWait, transportauth.WithHTTPClient(&http.Client{Timeout: defaultRemoteTimeout}))
 	if err != nil {
 		return err
 	}

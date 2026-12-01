@@ -26,6 +26,7 @@ import (
 	"github.com/gofrs/flock"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/txe/authn"
 	"github.com/dagucloud/dagu/v2/internal/txe/onbehalf"
 )
@@ -187,30 +188,34 @@ func ReadMachineCredential(path string) (MachineCredential, error) {
 
 // WriteMachineCredential replaces a credential file atomically and durably,
 // readable by its owner only. It is refused on Windows, where owner-only
-// access cannot be set by a file mode.
-func WriteMachineCredential(path string, credential MachineCredential) error {
-	_, err := writeMachineCredential(path, credential)
+// access cannot be set by a file mode. The write, whatever its outcome, is
+// recorded as a CredentialWriteEvent naming writer, through ctx's logger.
+func WriteMachineCredential(ctx context.Context, writer Writer, path string, credential MachineCredential) error {
+	if err := writer.check(); err != nil {
+		return err
+	}
+	_, err := persistCredential(logger.FromContext(ctx), writer, opWrite, path, credential)
 	return err
 }
 
-// writeMachineCredential is WriteMachineCredential that also says whether
-// the new file was renamed into place, which it can be although the
-// directory sync after it failed.
-func writeMachineCredential(path string, credential MachineCredential) (renamed bool, err error) {
+// writeMachineCredential writes the file and says whether the new file was
+// renamed into place, which it can be although the directory sync after it
+// failed, and at which stage it failed. Only persistCredential calls it.
+func writeMachineCredential(path string, credential MachineCredential) (renamed bool, stage writeStage, err error) {
 	if runtime.GOOS == "windows" {
-		return false, errNoOwnerOnlyFiles
+		return false, stageUnsupported, errNoOwnerOnlyFiles
 	}
 	if err := credential.Validate(); err != nil {
-		return false, err
+		return false, stageValidate, err
 	}
 	raw, err := json.MarshalIndent(credential, "", "  ") //nolint:gosec // writing the refresh token to its owner-only file is the point
 	if err != nil {
-		return false, err
+		return false, stageEncode, err
 	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
 	if err != nil {
-		return false, fmt.Errorf("transportauth: write machine credential: %w", err)
+		return false, stageCreateTemp, fmt.Errorf("transportauth: write machine credential: %w", err)
 	}
 	tmpName := tmp.Name()
 	committed := false
@@ -221,27 +226,27 @@ func writeMachineCredential(path string, credential MachineCredential) (renamed 
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return false, fmt.Errorf("transportauth: write machine credential: %w", err)
+		return false, stageChmod, fmt.Errorf("transportauth: write machine credential: %w", err)
 	}
 	if _, err := tmp.Write(append(raw, '\n')); err != nil {
 		_ = tmp.Close()
-		return false, fmt.Errorf("transportauth: write machine credential: %w", err)
+		return false, stageWrite, fmt.Errorf("transportauth: write machine credential: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return false, fmt.Errorf("transportauth: write machine credential: %w", err)
+		return false, stageSync, fmt.Errorf("transportauth: write machine credential: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return false, fmt.Errorf("transportauth: write machine credential: %w", err)
+		return false, stageClose, fmt.Errorf("transportauth: write machine credential: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		return false, fmt.Errorf("transportauth: write machine credential: %w", err)
+		return false, stageRename, fmt.Errorf("transportauth: write machine credential: %w", err)
 	}
 	committed = true
 	if err := syncCredentialDir(dir); err != nil {
-		return true, fmt.Errorf("transportauth: write machine credential: the directory could not be synced: %w", err)
+		return true, stageDirSync, fmt.Errorf("transportauth: write machine credential: the directory could not be synced: %w", err)
 	}
-	return true, nil
+	return true, stageNone, nil
 }
 
 // RefreshingSource gives a worker machine's access token, renewing it from
@@ -252,9 +257,13 @@ func writeMachineCredential(path string, credential MachineCredential) (renamed 
 type RefreshingSource struct {
 	path      string
 	machineID string
-	client    *http.Client
-	now       func() time.Time
-	fileLock  *flock.Flock
+	// writer and log are whom this source's saves are recorded as, and
+	// where (CredentialWriteEvent).
+	writer   Writer
+	log      logger.Logger
+	client   *http.Client
+	now      func() time.Time
+	fileLock *flock.Flock
 	// renewing holds one token while a renewal runs in this process.
 	renewing chan struct{}
 	// state holds the secrets and the lock that guards them.
@@ -303,8 +312,12 @@ func WithSourceClock(now func() time.Time) SourceOption {
 }
 
 // NewRefreshingSource reads the machine credential at path. It does not
-// contact the provider.
-func NewRefreshingSource(path string, opts ...SourceOption) (*RefreshingSource, error) {
+// contact the provider. Every save of a rotated refresh token is recorded as
+// a CredentialWriteEvent naming writer, through ctx's logger.
+func NewRefreshingSource(ctx context.Context, path string, writer Writer, opts ...SourceOption) (*RefreshingSource, error) {
+	if err := writer.check(); err != nil {
+		return nil, err
+	}
 	credential, err := ReadMachineCredential(path)
 	if err != nil {
 		return nil, err
@@ -312,6 +325,8 @@ func NewRefreshingSource(path string, opts ...SourceOption) (*RefreshingSource, 
 	s := &RefreshingSource{
 		path:      path,
 		machineID: credential.MachineID,
+		writer:    writer,
+		log:       logger.FromContext(ctx),
 		client:    &http.Client{Timeout: defaultHTTPTimeout},
 		now:       time.Now,
 		fileLock:  flock.New(path + ".lock"),
@@ -463,7 +478,7 @@ func (s *RefreshingSource) reconcile() error {
 	onDisk, readErr := ReadMachineCredential(s.path)
 	switch {
 	case readErr != nil && unsaved && errors.Is(readErr, fs.ErrNotExist):
-		s.save(held)
+		s.save(held, opSaveRetry)
 	case readErr != nil:
 		return readErr
 	case !onDisk.sameEnrolment(held):
@@ -481,10 +496,10 @@ func (s *RefreshingSource) reconcile() error {
 		st.inFile = held.RefreshToken
 		st.mu.Unlock()
 		if unsaved {
-			s.recordSave(held.RefreshToken, false, syncCredentialDir(filepath.Dir(s.path)))
+			s.recordSave(held.RefreshToken, false, resyncCredentialDir(s.log, s.writer, s.path, held))
 		}
 	case unsaved && onDisk.RefreshToken == inFile:
-		s.save(held)
+		s.save(held, opSaveRetry)
 	default:
 		st.mu.Lock()
 		st.credential, st.inFile = onDisk, onDisk.RefreshToken
@@ -495,8 +510,8 @@ func (s *RefreshingSource) reconcile() error {
 }
 
 // save writes credential, the held one, to the file and records the outcome.
-func (s *RefreshingSource) save(credential MachineCredential) {
-	renamed, err := writeMachineCredential(s.path, credential)
+func (s *RefreshingSource) save(credential MachineCredential, op credentialOperation) {
+	renamed, err := persistCredential(s.log, s.writer, op, s.path, credential)
 	s.recordSave(credential.RefreshToken, renamed, err)
 }
 
@@ -538,7 +553,7 @@ func (s *RefreshingSource) install(startedAt time.Time, answer renewal, err erro
 	}
 	st.mu.Unlock()
 	if rotated != nil {
-		s.save(*rotated)
+		s.save(*rotated, opRotation)
 	}
 
 	st.mu.Lock()

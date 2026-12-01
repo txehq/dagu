@@ -62,7 +62,7 @@ func TestTheChannelCheckSaysWhoRefused(t *testing.T) {
 	t.Cleanup(nothing.Close)
 	withEndpoint := func(t *testing.T, client, machine, endpoint string) string {
 		path := filepath.Join(t.TempDir(), "machine.json")
-		require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+		require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 			Schema: transportauth.CredentialSchema, Issuer: authTestIssuer, TokenEndpoint: endpoint,
 			ClientID: client, Class: authn.ClassWorker, MachineID: machine, RefreshToken: "offline",
 		}))
@@ -118,7 +118,7 @@ func TestTheChannelCheckFailsWhenARotationCannotBeSaved(t *testing.T) {
 	t.Cleanup(rotating.Close)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "machine.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: authTestIssuer, TokenEndpoint: rotating.URL + "/token",
 		ClientID: "dagu-worker-" + h.machine, Class: authn.ClassWorker, MachineID: h.machine, RefreshToken: "offline",
 	}))

@@ -478,7 +478,7 @@ func TestTXEStepRedactsAnEchoedBearer(t *testing.T) {
 func TestTXEStepChecksTheTokenItPresents(t *testing.T) {
 	f := newStepAuthFixture(t)
 	f.enrolled(t)
-	source, err := transportauth.NewRefreshingSource(f.path())
+	source, err := transportauth.NewRefreshingSource(context.Background(), f.path(), transportauth.WriterStepAuth)
 	require.NoError(t, err)
 	tr := &txeMachineTransport{source: source, issuer: f.provider.Issuer(), clientID: txeEnrolTestClient, machineID: txeEnrolTestMachine}
 	jwt := func(claims map[string]string) string {
