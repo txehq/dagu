@@ -1717,6 +1717,12 @@ class Judge:
             var = VARIABLE.match(t)
             if var and (var.group(1) or var.group(2)) in self.vars:
                 prog = base(self.vars[var.group(1) or var.group(2)].split(" ")[0])
+            if "/" not in t and t and words[i].procsub is None and REG is not None and not VARIABLE.match(t):
+                # A bare name runs the first executable of that name on PATH (the command's own
+                # PATH= when it sets one): a symlink there to a consumer is that consumer (review 7).
+                found = self.on_path(t)
+                if found and REG.executable(found):
+                    return True
             if "/" in t and words[i].procsub is None and REG is not None and (REG.executable(t) or runs_unjudgeable(t)):
                 # A program given as a path is checked as a file BEFORE any wrapper or builtin
                 # dispatch: /tmp/env, /tmp/rx or /tmp/ssh may be a symlink to a registered consumer
@@ -1745,6 +1751,21 @@ class Judge:
                 continue
             return self.judge(prog, words[i], words[i + 1:], cmd)
         return False
+
+    def on_path(self, name: str):
+        """The file `name` runs as on PATH: the command's own PATH (a `PATH=...` assignment, its
+        $PATH expanded from the environment) or the hook's, searched in order; None if none."""
+        env_path = os.environ.get("PATH", "")
+        value = {**self.outer, **self.vars}.get("PATH", env_path)
+        value = re.sub(r"\$\{?PATH\}?", lambda _: env_path, value)
+        for d in value.split(":"):
+            d = os.path.expanduser(d) if d else "."
+            if not os.path.isabs(d) and REG is not None:
+                d = os.path.join(REG.cwd, d)
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return None
 
     def past_wrapper(self, prog: str, words: list, i: int) -> "int | bool":
         """Index of the wrapped command, or the verdict when the wrapper decides it: `command -v`
@@ -1863,6 +1884,10 @@ class Judge:
 
         if prog in ("export", "declare", "typeset", "readonly", "local"):
             opts = [a.text for a in args if a.text[:1] in "-+" and not a.text.startswith("--")]
+            if any(set(o[1:]) & set("pfF") for o in opts if o.startswith("-")):
+                # -p displays, -f/-F name functions: a query or a function, not a variable
+                # assignment (`declare -p MUTATE_SANDBOXED` is a read; review 7).
+                return []
             dests = [a for a in args if a.text[:1] not in "-+"]
             values = [a.text.partition("=")[2] for a in dests if "=" in a.text]
             if any("n" in o[1:] for o in opts):  # a nameref: its value is the variable assigned
@@ -2603,7 +2628,30 @@ def remote_reads_stdin(remote: str):
     except Exception:  # noqa: BLE001 - not readable: assume a shell reads stdin
         return "shell"
     for c in cmds:
-        ws = program_words([w.text for w in c.words])
+        raw = [w.text for w in c.words]
+        # `env -S 'python3 -'` (also clustered -iS): the split string is the command (review 7).
+        for n, word in enumerate(raw):
+            if base(word) != "env":
+                continue
+            for m in range(n + 1, len(raw)):
+                t = raw[m]
+                if not t.startswith("-") or t == "-":
+                    break
+                k = next((x for x in range(1, len(t)) if t[x] in "uCPS"), None) if not t.startswith("--") else None
+                if t == "--split-string" or (k is not None and t[k] == "S" and k == len(t) - 1):
+                    payload = raw[m + 1] if m + 1 < len(raw) else ""
+                    rest = raw[m + 2:]
+                elif t.startswith("--split-string="):
+                    payload, rest = t.split("=", 1)[1], raw[m + 1:]
+                elif k is not None and t[k] == "S":
+                    payload, rest = t[k + 1:], raw[m + 1:]
+                else:
+                    continue
+                inner = remote_reads_stdin(" ".join([payload] + [shlex.quote(x) for x in rest]))
+                if inner is not None:
+                    return inner
+            break
+        ws = program_words(raw)
         if not ws:
             continue
         prog, args = base(ws[0]), ws[1:]
@@ -2635,28 +2683,17 @@ def remote_reads_stdin(remote: str):
                     if shell and ch == "c":
                         # `bash -c 'python3 -'`: the code itself may start an interpreter that reads
                         # ssh's forwarded stdin (review 6). Judge the payload the same way.
-                        # The code is the first operand after the options, read with the same
-                        # value rules (-o/-O/+o/+O take a word; `--` ends them). Not found: a
-                        # shell reads stdin (fail closed).
-                        payload, q = None, j + 1
-                        while q < len(args):
-                            b = args[q]
-                            if b == "--":
-                                payload = args[q + 1] if q + 1 < len(args) else None
-                                break
-                            if b in ("-o", "+o", "-O", "+O") or (b[:1] in "-+" and b[-1:] in "oO" and len(b) > 1):
-                                q += 2
-                                continue
-                            if b[:1] in "-+" and len(b) > 1:
-                                q += 1
-                                continue
-                            payload = b
-                            break
-                        if payload is None:
+                        # Which word is the code depends on option values (-o, clustered -co, `-`,
+                        # `--`), so EVERY operand after -c is judged as code, and any that reads
+                        # stdin counts; none at all means a shell reads stdin (fail closed;
+                        # security review of 7bd3f4f89).
+                        operands = [b for b in args[j + 1:] if b and not (b[:1] in "-+" and len(b) > 1)]
+                        if not operands:
                             return "shell"
-                        inner = remote_reads_stdin(payload) if payload else None
-                        if inner is not None:
-                            return inner
+                        for payload in operands:
+                            inner = remote_reads_stdin(payload)
+                            if inner is not None:
+                                return inner
                     break
                 if shell and ch == "s":
                     from_stdin = True

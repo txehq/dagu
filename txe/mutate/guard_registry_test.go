@@ -893,6 +893,33 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		w.allowed(t, w.wt, `echo "$(( NOT_MUTATE_SANDBOXED=1 ))"`, `echo "$(( ++MUTATE_SANDBOXED_COUNT ))"`)
 		w.refused(t, w.wt, `echo "$(( MUTATE_SANDBOXED=1 ))"`)
 	})
+	// The independent review of 82b2f2748 (review/codex-review-7.md) and the automated review of
+	// 7bd3f4f89, one regression each.
+	t.Run("R7-1 ssh stdin through env -S", func(t *testing.T) {
+		w.refused(t, w.wt,
+			`ssh remote-dev "env -S 'python3 -'" < tests/scripts/test_prod_release.py`,
+			`ssh remote-dev "env -iS 'bash -s'" < ops/ci/test-apply-prod-alertmanager.sh`,
+		)
+	})
+	t.Run("R7-2 declare -p is a read", func(t *testing.T) {
+		w.allowed(t, w.wt, "declare -p MUTATE_SANDBOXED", "typeset -p MUTATE_SANDBOXED", "export -p")
+		w.refused(t, w.wt, "declare -x MUTATE_SANDBOXED")
+	})
+	t.Run("R7-3 a bare name found on PATH as a symlink to a consumer", func(t *testing.T) {
+		bin := filepath.Join(w.tmp, "review-bin")
+		require.NoError(t, os.MkdirAll(bin, 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh"), filepath.Join(bin, "runme")))
+		code, stderr := w.judge(t, "PATH="+bin+":$PATH runme", w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "suite alertmanager-apply")
+		w.allowed(t, w.wt, "PATH="+bin+":$PATH true")
+	})
+	t.Run("S7 every operand after -c is judged (-, clustered -co)", func(t *testing.T) {
+		w.refused(t, w.wt,
+			`ssh remote-dev "bash -c - 'python3 -'" < tests/scripts/test_prod_release.py`,
+			`ssh remote-dev "bash -co pipefail 'python3 -'" < tests/scripts/test_prod_release.py`,
+		)
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})
