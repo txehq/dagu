@@ -239,7 +239,7 @@ func credentialFor(t *testing.T) string {
 	require.NoError(t, os.Chmod(dir, 0o700)) //nolint:gosec // the owner's own directory
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	path := filepath.Join(dir, "worker-credential.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: "https://issuer.rig.test", TokenEndpoint: provider.URL + "/token",
 		ClientID: rigToken, Class: authn.ClassWorker, MachineID: rigMachine, RefreshToken: "offline",
 	}))

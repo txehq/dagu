@@ -205,7 +205,7 @@ func TestTXEEnrolWritesTheWorkerCredentialAndApplies(t *testing.T) {
 	// (TXE-4733).
 	asReviewer := rotated
 	asReviewer.Class = authn.ClassReviewer
-	require.NoError(t, transportauth.WriteMachineCredential(f.path(), asReviewer))
+	require.NoError(t, transportauth.WriteMachineCredential(t.Context(), transportauth.WriterEnrol, f.path(), asReviewer))
 	_, err = f.run("enrol", "--client-id", txeEnrolTestClient, "--resume")
 	assert.ErrorContains(t, err, "not this machine's worker credential")
 }

@@ -43,7 +43,7 @@ func NewCoordinatorClient(ctx context.Context, cfg *config.Config) (coordinator.
 		return nil, fmt.Errorf("invalid coordinator client configuration: %w", err)
 	}
 	if path := cfg.Worker.Auth.CredentialFile; path != "" {
-		source, err := transportauth.NewRefreshingSource(path)
+		source, err := transportauth.NewRefreshingSource(ctx, path, transportauth.WriterWorker)
 		if err != nil {
 			return nil, fmt.Errorf("worker.auth.credential_file: %w", err)
 		}
@@ -102,7 +102,7 @@ func newChannelClient(ctx context.Context, cfg *config.Config) (coordinator.Clie
 	if err != nil {
 		return nil, fmt.Errorf("worker.hub_url is not a URL")
 	}
-	source, err := transportauth.NewRefreshingSource(path)
+	source, err := transportauth.NewRefreshingSource(ctx, path, transportauth.WriterWorker)
 	if err != nil {
 		return nil, fmt.Errorf("worker.auth.credential_file: %w", err)
 	}

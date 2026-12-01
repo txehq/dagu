@@ -188,7 +188,7 @@ func (h *stepHub) add(client, subject string) *stepMachine {
 		"--dagu-home="+filepath.Join(m.cli.home, "client"))
 	require.NoError(t, err)
 	path := filepath.Join(m.cli.home, "worker-credential.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: h.provider.server.URL, TokenEndpoint: h.provider.server.URL + "/token",
 		ClientID: client, Class: authn.ClassWorker, MachineID: m.machine, RefreshToken: "offline",
 	}))

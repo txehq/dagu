@@ -235,7 +235,7 @@ func (h *authTestHub) workerClient(t *testing.T, credentialFile string) coordina
 func (h *authTestHub) credentialFile(t *testing.T, client, machine string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "machine.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: authTestIssuer, TokenEndpoint: h.provider.tokenEndpoint(t),
 		ClientID: client, Class: authn.ClassWorker, MachineID: machine, RefreshToken: "offline",
 	}))
@@ -419,7 +419,7 @@ func TestWorkerIdentityMustNameTheEnrolledMachine(t *testing.T) {
 		t.Skip("the machine credential is refused on Windows")
 	}
 	path := filepath.Join(t.TempDir(), "machine.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: authTestIssuer, TokenEndpoint: "https://issuer.example/token",
 		ClientID: "dagu-worker-mch_A", Class: authn.ClassWorker, MachineID: "mch_A", RefreshToken: "r",
 	}))
@@ -443,7 +443,7 @@ func TestWorkerIdentityMustNameTheEnrolledMachine(t *testing.T) {
 	// A reviewer's credential is valid for its steps, not for the worker:
 	// the coordinator takes only a worker's (TXE-4733).
 	reviewer := filepath.Join(t.TempDir(), "reviewer.json")
-	require.NoError(t, transportauth.WriteMachineCredential(reviewer, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, reviewer, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: authTestIssuer, TokenEndpoint: "https://issuer.example/token",
 		ClientID: "dagu-reviewer-mch_A", Class: authn.ClassReviewer, MachineID: "mch_A", RefreshToken: "r",
 	}))

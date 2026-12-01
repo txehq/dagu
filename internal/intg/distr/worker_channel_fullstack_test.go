@@ -205,7 +205,7 @@ func (s *fullStack) serve(t *testing.T, coord *test.Coordinator) {
 func (s *fullStack) credentialFile(t testing.TB, client, machine string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "worker-credential.json")
-	require.NoError(t, transportauth.WriteMachineCredential(path, transportauth.MachineCredential{
+	require.NoError(t, transportauth.WriteMachineCredential(context.Background(), transportauth.WriterEnrol, path, transportauth.MachineCredential{
 		Schema: transportauth.CredentialSchema, Issuer: s.provider.server.URL, TokenEndpoint: s.provider.server.URL + "/token",
 		ClientID: client, Class: authn.ClassWorker, MachineID: machine, RefreshToken: "offline",
 	}))

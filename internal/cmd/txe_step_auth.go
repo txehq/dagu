@@ -185,7 +185,7 @@ func txeEnrolledRemote(ctx context.Context, home txepkg.Home, class authn.Class,
 	if cfg.Issuer != credential.Issuer {
 		return nil, fmt.Errorf("the %s credential is from %s, but the hub at %s names %s; nothing was sent", class, credential.Issuer, remote.baseURL, cfg.Issuer)
 	}
-	source, err := transportauth.NewRefreshingSource(entry.CredentialFile, transportauth.WithHTTPClient(&http.Client{Timeout: defaultRemoteTimeout}))
+	source, err := transportauth.NewRefreshingSource(ctx, entry.CredentialFile, transportauth.WriterStepAuth, transportauth.WithHTTPClient(&http.Client{Timeout: defaultRemoteTimeout}))
 	if err != nil {
 		return nil, err
 	}

@@ -76,7 +76,7 @@ func sameOrigin(t *testing.T, endpoint *tokenEndpoint) *httptest.Server {
 func sourceAt(t *testing.T, server *httptest.Server, opts ...transportauth.SourceOption) *transportauth.RefreshingSource {
 	t.Helper()
 	path := writeCredential(t, t.TempDir(), server.URL+"/token")
-	source, err := transportauth.NewRefreshingSource(path, opts...)
+	source, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker, opts...)
 	require.NoError(t, err)
 	return source
 }

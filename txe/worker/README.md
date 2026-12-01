@@ -51,7 +51,7 @@ Everything lives under `~/.local/share/txe-dagu`, outside every git worktree.
 | `tunnel/kubeconfig`, `tunnel/kubeconfig.expires` | the tunnel's ServiceAccount token, mode 0600, and its expiry | renewed by `tunnel-credential.sh` |
 | `tunnel/kubeconfig.bak-<UTC>`, `tunnel/kubeconfig.expires.bak-<UTC>` | what each renewal replaced, mode 0600 | kept; yours to remove once the new credential works |
 | `tunnel/tunnel-supervise.py`, `tunnel/supervise-state.json` | the tunnel supervisor, and the times it replaced the forward in the last hour | the script is replaced by each install |
-| `worker-credential.json`, `worker-credential.json.lock` | the worker's machine credential, mode 0600, and the lock the worker holds while renewing it | written by `dagu txe enrol`; the worker rewrites it when the provider rotates the refresh token |
+| `worker-credential.json`, `worker-credential.json.lock` | the worker's machine credential, mode 0600, and the lock the worker holds while renewing it | written by `dagu txe enrol`; the worker, and a job step presenting the credential, rewrite it when the provider rotates the refresh token. Every write, failed ones included, logs one `txe.machine_credential.write` event in the writing process's log (the worker's in `logs/`, a step's in its run log): the writer, the operation, the outcome, the time, the pid and the machine, never a token |
 | `worker-home/` | the worker's `DAGU_HOME` | kept |
 | `bin/credential-watch.py`, `credential-watch/state.json` | the credential watch, and the findings it has delivered | the script is replaced by each install |
 | `alert-webhook.url` | the alert webhook's URL, mode 0600, if the install is not given another file | yours to write |
