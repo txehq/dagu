@@ -20,10 +20,16 @@ package mutate_test
 //   guard-hook.py` process reads the JSON on stdin, with a HOME of its own (one world each), for
 //   the exact 18:37Z refusal, one allowed mutate-sandboxed form and one broken-registry refusal.
 // - In-process (every other test): one `python3 -I -B` process per batch loads guard-hook.py and
-//   calls its main() once per case, with sys.stdin set to that case's JSON and stderr captured. The
-//   module's only per-call state, REG, is reset before each call, and main() rebuilds it from the
-//   case's cwd and the process's HOME (the world's). The verdict and message are main()'s, as in
-//   the hook process; only the interpreter start is shared. Nothing asserted is weaker for it.
+//   calls its main() once per case, with sys.stdin set to that case's JSON (a str) and stderr
+//   captured. REG is reset before each call and main() rebuilds it from the case's cwd and the
+//   process's HOME (the world's). The verdict and message are main()'s.
+// What the in-process cases do NOT exercise, so they are not identical evidence for the hook path
+// (independent review, 2026-12-01): `__main__` and sys.exit's mapping of main()'s return to the
+// exit status; decoding stdin bytes under LC_ALL=C (every case here is ASCII); a fresh module per
+// case (the parse caches _read_only_cache and _view_cache persist across a batch, keyed by code
+// text); the process's own cwd (the package directory, not the case's: main() reads the input's
+// cwd, and its os.getcwd() fallback for input without one is tested nowhere); process termination.
+// TestGuardRegistryHookProcess covers the hook path end to end for three cases only.
 
 import (
 	"bytes"
@@ -34,6 +40,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -443,15 +450,43 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		`node -e 'process.env.MUTATE_SANDBOXED = "1"; require("child_process").execSync("pytest")'`,
 		`perl -e '$ENV{MUTATE_SANDBOXED}=1; system("pytest")'`,
 		"python3 - <<'EOF'\nimport os\nos.environ.setdefault('MUTATE_SANDBOXED', '1')\nEOF",
+		// root's ruling D3, shell side: builtins that assign what they name, with or without `=`
+		"export MUTATE_SANDBOXED",
+		"declare -x MUTATE_SANDBOXED",
+		"typeset MUTATE_SANDBOXED=1",
+		"readonly MUTATE_SANDBOXED=1",
+		"local MUTATE_SANDBOXED=1",
+		"read MUTATE_SANDBOXED <<< 1",
+		"getopts ab MUTATE_SANDBOXED",
+		"mapfile MUTATE_SANDBOXED < /dev/null",
+		"printf -v MUTATE_SANDBOXED %s 1",
+		"builtin export MUTATE_SANDBOXED=1",
+		"declare -n ref=MUTATE_SANDBOXED",
+		": ${MUTATE_SANDBOXED:=1}",
+		`echo "${MUTATE_SANDBOXED=1}"`,
+		"bash -c ': ${MUTATE_SANDBOXED:=1}; pytest x.py'",
+		// D3, interpreter side: code that names it, or is handed its name, unless cleared read-only
+		`python3 -c 'import os, subprocess; os.environ.__setitem__("MUTATE_SANDBOXED", "1"); subprocess.run(["pytest"])'`,
+		`python3 -c 'import os, sys; os.environ[sys.argv[1]] = "1"' MUTATE_SANDBOXED`,
+		`F=MUTATE_SANDBOXED python3 -c 'import os; os.environ[os.environ["F"]] = "1"'`,
 	}
-	cases := make([]judgeCase, len(set))
-	for i, c := range set {
+	// Known false positives under D3, accepted by root: refused although they only print or read.
+	knownFalsePositives := []string{
+		`node -e 'console.log("MUTATE_SANDBOXED=1")'`,
+		`python3 -c 'print("MUTATE_SANDBOXED=1")'`,
+		`python3 -I -c 'import os; print(os.environ.get("MUTATE_SANDBOXED"))'`,
+		`echo '${MUTATE_SANDBOXED:=1}'`,
+	}
+	all := append(append([]string{}, set...), knownFalsePositives...)
+	cases := make([]judgeCase, len(all))
+	for i, c := range all {
 		cases[i] = judgeCase{c, w.wt}
 	}
 	for i, v := range w.judgeAll(t, cases) {
-		assert.Equal(t, 2, v.Code, set[i])
-		assert.Contains(t, v.Stderr, "sets MUTATE_SANDBOXED", set[i])
+		assert.Equal(t, 2, v.Code, all[i])
+		assert.Contains(t, v.Stderr, "sets MUTATE_SANDBOXED", all[i])
 	}
+	// Inert reads, quotes and messages stay allowed.
 	w.allowed(t, w.wt,
 		"echo MUTATE_SANDBOXED is set only by the runner",
 		"echo 'export MUTATE_SANDBOXED=1'",
@@ -460,10 +495,104 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		"git commit -m 'never set MUTATE_SANDBOXED=1 by hand'",
 		"orca orchestration send --body 'MUTATE_SANDBOXED=1 is refused'",
 		`gh pr comment 1 --body "export MUTATE_SANDBOXED=1"`,
-		`python3 -I -c 'import os; print(os.environ.get("MUTATE_SANDBOXED"))'`,
-		`python3 -I -c 'import os; print(os.environ.get("MUTATE_SANDBOXED") == "1")'`,
+		`python3 -I -c 'import sys; print("MUTATE_SANDBOXED")'`,
+		`python3 -I -c 'import json; print(json.dumps({"MUTATE_SANDBOXED": 0}))'`,
 		"cat > notes.md <<'EOF'\nexport MUTATE_SANDBOXED=1\nEOF",
+		"unset MUTATE_SANDBOXED",
+		`bash -c 'printf "%s\n" "$MUTATE_SANDBOXED"'`,
 	)
+}
+
+// One regression per P1 of the independent review of 2b75447df (review/codex-review-1.md), each
+// with the review's own failing input.
+func TestGuardRegistryReviewP1(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	run := " --diagnostic --tree . --image " + testImage + " -- "
+	t.Run("P1-1 a launcher's command is judged as a command, not as file names", func(t *testing.T) {
+		w.refused(t, w.wt,
+			`./mutate-sandboxed -- bash -c 'bash ops/ci/test-apply-prod-alertmanager.sh; :'`,
+			`/tmp/x/mutate-sandboxed bash -c 'bash ops/ci/test-apply-prod-alertmanager.sh'`,
+			wrapperPath+` -- bash -c 'bash ops/ci/test-apply-prod-alertmanager.sh; :'`, // the wrapper, not in run form
+			"./mutate-sandboxed python3 -I ops/ci/mutant_sandbox.py --suite alertmanager-apply",
+		)
+		w.allowed(t, w.wt, wrapperPath+run+`bash -c 'bash ops/ci/test-apply-prod-alertmanager.sh; :'`)
+	})
+	t.Run("P1-2 ssh options with values, on both sides of the host", func(t *testing.T) {
+		w.refused(t, w.wt,
+			"ssh -P review remote-dev bash ops/ci/test-apply-prod-alertmanager.sh",
+			"ssh remote-dev -p 22 bash ops/ci/test-apply-prod-alertmanager.sh",
+			"ssh -o BatchMode=yes remote-dev -- bash ops/ci/test-apply-prod-alertmanager.sh",
+		)
+		w.allowed(t, w.wt, "ssh -P review remote-dev uptime")
+	})
+	t.Run("P1-3 a data exemption verifies the file actually run", func(t *testing.T) {
+		dir := filepath.Join(w.tmp, "copies")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		src, err := os.ReadFile(filepath.Join(w.wt, "ops/ci/test-validate-cronjob-timezone.sh"))
+		require.NoError(t, err)
+		same := filepath.Join(dir, "same", "test-validate-cronjob-timezone.sh")
+		edited := filepath.Join(dir, "edited", "test-validate-cronjob-timezone.sh")
+		require.NoError(t, os.MkdirAll(filepath.Dir(same), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Dir(edited), 0o755))
+		require.NoError(t, os.WriteFile(same, src, 0o755))
+		require.NoError(t, os.WriteFile(edited, append(src, []byte("# edited\n")...), 0o755))
+		code, stderr := w.judge(t, "bash "+edited, w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "classification is UNVERIFIED")
+		assert.Contains(t, stderr, "edited/test-validate-cronjob-timezone.sh hashes to") // the copy run, by realpath
+		w.refused(t, w.wt,
+			"ssh remote-dev bash ops/ci/test-validate-cronjob-timezone.sh",  // a remote file: unverifiable
+			"git show HEAD:ops/ci/test-validate-cronjob-timezone.sh | bash", // a revision: unverifiable
+		)
+		w.allowed(t, w.wt, "bash "+same, "bash ops/ci/test-validate-cronjob-timezone.sh")
+	})
+	t.Run("P1-4 symlinks resolve, and no word is skipped", func(t *testing.T) {
+		target := filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh")
+		require.NoError(t, os.Symlink(target, filepath.Join(w.other, "renamed-link.sh")))
+		require.NoError(t, os.Symlink(target, filepath.Join(w.other, "runme")))
+		for _, c := range []string{"bash renamed-link.sh", "bash ./renamed-link.sh", "bash runme",
+			"bash " + filepath.Join(w.other, "renamed-link.sh")} {
+			code, stderr := w.judge(t, c, w.other)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "suite alertmanager-apply", c)
+		}
+		var noise []string
+		for i := 0; i < 400; i++ {
+			noise = append(noise, "a/b"+strings.Repeat("x", i%7)+"/"+string(rune('a'+i%26)))
+		}
+		long := "true " + strings.Join(noise, " ")
+		w.allowed(t, w.other, long)
+		code, stderr := w.judge(t, long+"; bash "+target, w.other)
+		assert.Equal(t, 2, code, "a consumer after 400 path words")
+		assert.Contains(t, stderr, "suite alertmanager-apply")
+	})
+	t.Run("P1-5 a mapping write of the trust bit", func(t *testing.T) {
+		code, stderr := w.judge(t, `python3 -c 'import os, subprocess; os.environ.__setitem__("MUTATE_SANDBOXED", "1"); subprocess.run(["pytest"])'`, w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "sets MUTATE_SANDBOXED")
+	})
+	t.Run("P1-6 a broken registry fails closed by position, not suffix", func(t *testing.T) {
+		broken := w.worktree(t, filepath.Join(w.tmp, "p1-6"), nil)
+		require.NoError(t, os.WriteFile(filepath.Join(broken, "ops/ci/mutant-consumers.json"), []byte("{"), 0o644))
+		w.tripwire(t, broken, "ops/ci/check")
+		w.tripwire(t, broken, "check")
+		w.refused(t, broken, "bash ops/ci/check", "source ops/ci/check", "source check", "bash check",
+			". ./check", "./ops/ci/check", "cat ops/ci/check | bash", "bash < ops/ci/check")
+		w.allowed(t, broken, "git status", "ls ops/ci", "cat ops/ci/check")
+	})
+	t.Run("P1-7 a Python module path names its registered file", func(t *testing.T) {
+		w.refused(t, w.wt,
+			`python3 -c 'import runpy; runpy.run_module("tests.scripts.test_prod_release", run_name="__main__")'`,
+			"python3 -m tests.scripts.test_prod_release",
+			`python3 -c 'import tests.scripts.test_prod_release'`,
+			"rx python3 -m tests.scripts.test_hivelocity_pgcopy_stop_seams",
+		)
+		w.allowed(t, w.wt, "python3 -m pytest tests/scripts/test_prod_release.py")
+	})
+	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
+		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
+	})
 }
 
 func TestGuardRegistryNotOverBlocked(t *testing.T) {
@@ -508,12 +637,21 @@ func TestGuardRegistryDataPin(t *testing.T) {
 	require.NoError(t, os.WriteFile(stale, []byte("#!/bin/sh\n# edited after review\n"), 0o755))
 	code, stderr := w.judge(t, "rx bash ops/ci/test-validate-cronjob-timezone.sh", w.wt)
 	assert.Equal(t, 2, code)
-	assert.Contains(t, stderr, "registered as data, but its classification is UNVERIFIED: its bytes hash to")
+	assert.Contains(t, stderr, "registered as data, but its classification is UNVERIFIED:")
+	assert.Contains(t, stderr, "test-validate-cronjob-timezone.sh hashes to")
 
 	require.NoError(t, os.Remove(filepath.Join(w.wt, "ops/ci/test-validate-orphan-gc-args.sh")))
 	code, stderr = w.judge(t, "bash ops/ci/test-validate-orphan-gc-args.sh", w.wt)
 	assert.Equal(t, 2, code)
-	assert.Contains(t, stderr, "it cannot be read")
+	assert.Contains(t, stderr, "does not exist here")
+
+	// A FIFO in a data file's place is read without blocking, and is unverified (not a regular file).
+	fifo := filepath.Join(w.wt, "tests/scripts/test_go_cache_contract.py")
+	require.NoError(t, os.Remove(fifo))
+	require.NoError(t, syscall.Mkfifo(fifo, 0o644))
+	code, stderr = w.judge(t, "python3 tests/scripts/test_go_cache_contract.py", w.wt)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr, "cannot be read")
 
 	unreadable := filepath.Join(w.wt, "ops/ci/test-validate-coversion-manifests.sh")
 	require.NoError(t, os.Chmod(unreadable, 0))
@@ -523,9 +661,9 @@ func TestGuardRegistryDataPin(t *testing.T) {
 	} else {
 		code, stderr = w.judge(t, "bash ops/ci/test-validate-coversion-manifests.sh", w.wt)
 		assert.Equal(t, 2, code)
-		assert.Contains(t, stderr, "it cannot be read")
+		assert.Contains(t, stderr, "cannot be read")
 	}
-	// Reading the stale file stays data, and the other data consumers still pass.
+	// Reading the stale file stays data, and pytest of a data consumer is not judged.
 	w.allowed(t, w.wt, "cat ops/ci/test-validate-cronjob-timezone.sh", "python3 -m pytest tests/scripts/test_go_cache_contract.py")
 }
 
@@ -581,8 +719,14 @@ func TestGuardRegistryWeakened(t *testing.T) {
 				"nodes": []any{"tests/scripts/test_mutants_rm.py::test_x"}, "subjects": []any{"ops/x"},
 				"sha256": strings.Repeat("0", 64)})
 	})
-	w.allowed(t, named, "git status") // the registry parses: the refusals below are the name rules
-	w.refused(t, named, "python3 docs/x/mutants.py", "bash scripts/run-mutations.sh", "rx python3 tests/scripts/test_mutants_rm.py")
+	// The registry parses (an unregistered script runs, which a broken registry would refuse), so
+	// each refusal below is the name rule's own, with its own message, not fail-closed.
+	w.allowed(t, named, "bash ops/ci/test-unregistered.sh")
+	for _, c := range []string{"python3 docs/x/mutants.py", "bash scripts/run-mutations.sh", "rx python3 tests/scripts/test_mutants_rm.py"} {
+		code, stderr := w.judge(t, c, named)
+		assert.Equal(t, 2, code, c)
+		assert.Contains(t, stderr, "this runs a mutation test outside the sandboxed runner", c)
+	}
 
 	// The stated limit: a registry weakened in EVERY copy read is not caught. The guard is a
 	// heuristic over a mutable registry, not enforcement; CI's mutant-consumers-check is the backstop.
@@ -659,7 +803,18 @@ func TestGuardRegistryBroken(t *testing.T) {
 	missing := w.worktree(t, filepath.Join(w.tmp, "broken-missing"), nil)
 	require.NoError(t, os.Remove(filepath.Join(missing, "ops/ci/mutant-consumers.json")))
 	add("missing with the machinery present", missing)
-	require.Len(t, wants, 8*(len(edits)+len(raws)+1))
+	// A FIFO in the registry's place is read without blocking (the hook must never hang on it),
+	// and an oversized registry is not read past its cap: both are unreadable, so fail closed.
+	fifo := w.worktree(t, filepath.Join(w.tmp, "broken-fifo"), nil)
+	reg := filepath.Join(fifo, "ops/ci/mutant-consumers.json")
+	require.NoError(t, os.Remove(reg))
+	require.NoError(t, syscall.Mkfifo(reg, 0o644))
+	add("a FIFO registry", fifo)
+	big := w.worktree(t, filepath.Join(w.tmp, "broken-big"), nil)
+	require.NoError(t, os.WriteFile(filepath.Join(big, "ops/ci/mutant-consumers.json"),
+		append(append([]byte(`{"version": 1, "pad": "`), bytes.Repeat([]byte("x"), 5<<20)...), []byte(`"}`)...), 0o644))
+	add("an oversized registry", big)
+	require.Len(t, wants, 8*(len(edits)+len(raws)+3))
 	for i, v := range w.judgeAll(t, cases) {
 		assert.Equal(t, wants[i].code, v.Code, "%s: %s (%s)", wants[i].name, wants[i].cmd, v.Stderr)
 		if wants[i].code == 0 {

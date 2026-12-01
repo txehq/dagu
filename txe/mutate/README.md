@@ -682,17 +682,33 @@ and process substitution, redirections, here-documents) and judges only what wou
       (also through `rx`, which is read the way rx parses its arguments, and through `ssh`, whose
       command words are read as shell code). A `pytest` consumer is not judged under pytest: that
       is CI's ordinary run, where txe's conftest and builders fence the mutant tests;
-    - **a data consumer whose file no longer hashes to its reviewed `sha256`**, or cannot be read;
-    - **a command that assigns `MUTATE_SANDBOXED` at execution time**, whether by a shell
-      assignment or by interpreter code that sets it. Reads, quotes and messages stay data.
+    - **a data consumer whose run file does not verify.** The file the word actually runs (resolved
+      from the hook's cwd, through symlinks) must hash to its reviewed `sha256`. A missing,
+      unreadable, revision (`rev:path`) or remote (inside `ssh`) file is unverified;
+    - **a symlink to a consumer** under another name, from any repository, and a Python module path
+      whose last component is a consumer's `<name>.py` (`python3 -m`, `runpy`, an import);
+    - **a command that may set `MUTATE_SANDBOXED` at execution time.** That covers a shell
+      assignment, `export`/`declare`/`readonly`/`local`/`read`/`getopts`/`mapfile`/`printf -v` naming
+      it, and a `${MUTATE_SANDBOXED:=...}` expansion. It also covers interpreter code that names it
+      at all, unless `python3 -I`'s read-only grammar clears it; that is a known false positive for
+      code that only prints it. Shell reads, quotes and messages stay data.
   - **TXE-9233's `runner-mutated` kind** is validated and authorizes nothing: such a file is judged as
     if unregistered.
-  - **A registry that cannot be read** (missing with the machinery present, unreadable, not JSON, a
-    duplicate key, an unknown kind, a failed shape check) refuses every script execution. Commands
-    that run no script still pass, so it can be restored.
+  - **A registry that cannot be read** refuses every command that runs a script, judged by position
+    (an interpreter's operand, `source`, a shell's stdin, a program given as a path), not by file
+    suffix. That covers a registry that is:
+    - missing with the machinery present;
+    - unreadable, a FIFO or over 4 MiB (it is read without blocking or following a symlink);
+    - not JSON, or with a duplicate key or an unknown kind;
+    - failing the shape check.
+
+    Commands that run no script still pass, so the registry can be restored. Every word of the
+    command is resolved, with no cap. The whole judgement runs under the hook's own 7 s deadline,
+    and a judgement that does not finish is refused.
   - **The only local entry point** is the installed wrapper written as its path
     (`~/.coding_global/bin/mutate-sandboxed`, `$HOME/...` or `${HOME}/...`), with `--tree`,
-    `--image sha256:<id>` and the consumer only after `--`. Neither of these authorizes anything:
+    `--image sha256:<id>` and the consumer only after `--`. A launcher's command is judged as a
+    command (`-- bash -c '...'` included), not as file names. Neither of these authorizes anything:
     - the bare name on PATH, another file of that name, or a launcher name elsewhere in the command;
     - CI's `ops/ci/mutant_sandbox.py`, which is CI's own entry and still refused here by its name.
   - **Limits:** a name built at run time, an alias, a renamed copy, a consumer run from inside
