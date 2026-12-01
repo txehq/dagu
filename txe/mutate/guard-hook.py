@@ -48,7 +48,14 @@ anywhere in its text (TXE-8351).
 Words that are only data are never judged: a grep or sed pattern, an echo/printf argument, a
 `--body` or `--text` message, a path given to cat or shasum, the body of a here-document written
 to a file, a comment, and code that only mentions the names (prints them, edits text containing
-them). A command whose program is mutate-sandboxed itself is allowed, whatever it names.
+them). A command whose program is mutate-sandboxed itself is allowed, whatever it names, except
+that a registered mutant consumer may be named only through the reviewed launcher in its run form.
+
+TXE-9350: a file txe's ops/ci/mutant-consumers.json lists as a code or seam consumer (or as data
+whose reviewed sha256 no longer matches) is judged as a mutant script whatever it is called; rx and
+ssh run their command words, so those are judged too; a registry that cannot be read refuses every
+script execution; and a command that sets MUTATE_SANDBOXED is refused. The registry only adds
+refusals and is a heuristic input, not authentication. See "Registered mutant consumers" below.
 
 It is a heuristic, and a determined agent can get past it: a renamed script, a program or file
 name assembled at run time, a mutation run inside a script the command calls, or one started by a
@@ -57,6 +64,7 @@ AGENTS.md rule is the policy.
 """
 import ast
 import builtins
+import hashlib
 import io
 import json
 import os
@@ -166,6 +174,309 @@ REASON = ("Refused: this runs a mutation test outside the sandboxed runner. A mu
           "reviewed txehq/dagu txe/mutate/mutate-sandboxed.py its launcher pins by commit and sha256). "
           "If this is not a mutation run, do not rename anything to get past this check: ask your "
           "coordinator, since this hook is a heuristic over command text.")
+
+
+# ------------------------------------------- Registered mutant consumers (TXE-9350)
+# txe keeps ops/ci/mutant-consumers.json: every test that builds and runs an executable mutant,
+# whatever its file is called. On 2026-12-01 `rx bash ops/ci/test-apply-prod-alertmanager.sh`
+# (suite alertmanager-apply) ran on remote-dev outside the sandbox: its name says nothing about
+# mutants, and rx was not a wrapper this guard knew. So a file the registry lists as a code or seam
+# consumer is judged exactly like a mutant-named script, in every place this guard judges a script
+# that EXECUTES (a program, an interpreter's script operand, `source`, a shell's stdin, a process
+# substitution, code that may run a file). Reading one (cat, grep, git diff, shasum) stays data.
+#
+# THE REGISTRY IS A HEURISTIC INPUT, NOT AUTHENTICATED ENFORCEMENT. It is a mutable file in the
+# worktree being judged, and consumers are matched by basename. A branch can drop or reclassify an
+# entry; a renamed copy matches nothing. It only ever ADDS refusals: nothing in it can allow a
+# command that the name rules above refuse, so a weakened registry leaves those rules as they were.
+#
+# Which registries: the one in the git worktree that holds the command's working directory (the
+# hook input's `cwd`); the worktree of every path-like word in the command (another worktree's
+# script named by its absolute path, a `cd` target); and, whenever any of those is a txe worktree
+# or the working directory is in no git worktree at all, the canonical clone's ($HOME/Projects/txe),
+# so a branch that drops an entry is still judged by the clone's copy. Their union is used: an
+# entry that refuses in any of them refuses. A repository without the registry machinery (the
+# registry, ops/ci/mutant_sandbox.py or ops/ci/mutant-consumers-check.py) is never judged by it.
+# A consumer is matched by its file's BASENAME, so `cd ops/ci && bash test-x.sh`, a `rev:path` and
+# a same-named copy are caught.
+#
+# Fail closed: a worktree with the machinery whose registry is missing, unreadable, not JSON, has a
+# duplicate key, has a kind this guard does not know, or fails the shape check below refuses every
+# command that EXECUTES a script file (.sh, .py, ...). Commands that run no script (git, cat, ls)
+# still pass, so the registry can be restored.
+#
+# Kinds (ops/ci/mutant-consumers-check.py's docstring is their definition):
+# - "code" and "seam" build and run an executable mutant. Executing one is refused, whatever its
+#   runner ("suite", "pytest" or "none"), unless the command is the local entry point below. A
+#   "pytest" consumer is not judged under pytest (`pytest x.py`, `python3 -m pytest x.py`): that
+#   is CI's ordinary python-tests run, where the root conftest deselects its mutant tests and each
+#   builder refuses without MUTATE_SANDBOXED=1. Running the file as a script is refused.
+# - "data" feeds the real, unedited validator inert copies of data, and its entry pins the file's
+#   reviewed sha256. Before that classification is used, the file's current bytes are hashed and
+#   compared: a stale, missing or unreadable file is UNVERIFIED and refused like a code consumer.
+# - "runner-mutated" (TXE-9233) names exact pytest nodes that build no mutant: the sandbox runner
+#   mutates their `subjects`. It is read and validated so that its arrival does not fail every
+#   script closed, and it authorizes nothing: such a file is judged as if it were not registered
+#   (its name, and every other rule). Whether a host run of it is allowed is not this guard's call.
+#
+# The local entry point: the installed, pinned wrapper ~/.coding_global/bin/mutate-sandboxed,
+# written as that path (`~/`, `$HOME/` or `${HOME}/`, or the absolute path under HOME), as the
+# program or as bash's script operand, with --tree, --image sha256:<64 hex> and the consumer only
+# after `--`. The bare name on PATH, any other file of that name (./mutate-sandboxed,
+# /tmp/x/mutate-sandboxed.py) and a launcher name anywhere else (`echo mutate-sandboxed; rx bash
+# ...`, a comment, an argument) authorize nothing: each simple command is judged on its own
+# program. CI's repository launcher (`python3 -I ops/ci/mutant_sandbox.py --suite <id>`) is CI's
+# own entry and is not an entry point here, on any host or through rx or ssh; its file name keeps
+# it refused by the name rule, as before. Nothing in the environment (GITHUB_ACTIONS, CI) is read
+# as proof of CI.
+#
+# MUTATE_SANDBOXED is the pinned runner's trust bit, set inside its container. A command that
+# assigns it at execution time is refused: a shell assignment (`VAR=`, `env`, `export`, `declare`,
+# also inside bash -c, rx or ssh) or interpreter code that sets it (`os.environ[...] =`, `putenv`,
+# `setdefault`, `update`, an env dict literal, `process.env.X =`, `$ENV{X} =`). Reading, quoting or
+# mentioning it (`grep`, `echo`, a commit or message body, `os.environ.get(...)`) stays data.
+#
+# Limits, stated: a script name built at run time ("ops/ci/test-$X.sh"), an alias or shell
+# function, a renamed or copied-and-renamed script, a consumer run from inside another script or
+# Makefile, an unknown program that runs its arguments (`mytool bash ops/ci/x.sh`), a registry
+# that is wrong in every copy read, `orca terminal send`, `tmux send-keys`, docker exec and kubectl
+# exec are not seen. `bash -n x.sh` (a syntax check) is refused: a known false positive, as
+# `bash -n mutants.sh` already is.
+REGISTRY_REL = "ops/ci/mutant-consumers.json"
+REGISTRY_MARKERS = (REGISTRY_REL, "ops/ci/mutant_sandbox.py", "ops/ci/mutant-consumers-check.py")
+EXEC_KINDS = frozenset({"code", "seam"})
+# Each known kind and the runners its entries may name.
+KIND_RUNNERS = {"code": {"suite", "pytest", "none"}, "seam": {"suite", "pytest", "none"},
+                "data": {"suite", "pytest", "none"}, "runner-mutated": {"mutate-sandboxed"}}
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+SANDBOX_FLAG = "MUTATE_SANDBOXED"
+# Interpreter code that sets the flag (not code that reads or compares it).
+SANDBOX_CODE_SET = re.compile(r"""MUTATE_SANDBOXED['"]?\s*[\]}]?\s*=(?!=)|['"]MUTATE_SANDBOXED['"]\s*:"""
+                              r"""|(?:putenv|setdefault|setenv|update)\s*\(\s*(?:\{\s*)?['"]?MUTATE_SANDBOXED""")
+RX_NO_RUN = {"-h", "--help", "where", "sync", "status", "stop", "gc"}  # rx's own subcommands
+SSH_VALUE_OPTS = set("bcDEeFIiJLlmOopQRSWwB")
+SUITE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+SHA256_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
+LOCAL_FORM = ("~/.coding_global/bin/mutate-sandboxed [--mutants <list.json> | --diagnostic] --tree <dir> "
+              "--image sha256:<local image id> -- <command>")
+
+
+class RegistryError(Exception):
+    pass
+
+
+def _no_duplicates(pairs):
+    seen = {}
+    for k, v in pairs:
+        if k in seen:
+            raise RegistryError(f"duplicate key {k!r}")
+        seen[k] = v
+    return seen
+
+
+def load_registry(path: str) -> dict:
+    """The registry's suites and consumers, or RegistryError. It is read, never executed."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f, object_pairs_hook=_no_duplicates)
+    except RegistryError:
+        raise
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        raise RegistryError(f"{type(e).__name__}: {e}") from None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise RegistryError("not an object with version 1")
+    suites, consumers = data.get("suites"), data.get("consumers")
+    if not isinstance(suites, dict) or not suites:
+        raise RegistryError("no suites")
+    for sid, s in suites.items():
+        cmd = s.get("command") if isinstance(s, dict) else None
+        if not SUITE_ID.match(sid) or not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd):
+            raise RegistryError(f"suite {sid!r} is malformed")
+    if not isinstance(consumers, list) or not consumers:
+        raise RegistryError("no consumers")
+    files = set()
+    for c in consumers:
+        f = c.get("file") if isinstance(c, dict) else None
+        if not isinstance(f, str) or not f or f.startswith("/") or ".." in f.split("/") or f in files:
+            raise RegistryError(f"consumer {f!r}: missing, absolute, escaping or repeated file")
+        files.add(f)
+        kind = c.get("kind")
+        if kind not in KIND_RUNNERS or c.get("runner") not in KIND_RUNNERS[kind]:
+            raise RegistryError(f"consumer {f}: kind {kind!r} with runner {c.get('runner')!r} is not one this guard knows")
+        if kind in EXEC_KINDS and c["runner"] in ("suite", "pytest") and c.get("suite") not in suites:
+            raise RegistryError(f"consumer {f}: suite {c.get('suite')!r} is not in suites")
+        if kind in ("data", "runner-mutated") and not SHA256_HEX.match(str(c.get("sha256", ""))):
+            raise RegistryError(f"consumer {f}: a {kind} entry without its reviewed sha256")
+        if kind == "runner-mutated":
+            nodes, subjects = c.get("nodes"), c.get("subjects")
+            if (not isinstance(nodes, list) or not nodes or len(set(map(str, nodes))) != len(nodes)
+                    or not all(isinstance(n, str) and n.startswith(f + "::") and len(n) > len(f) + 2 for n in nodes)):
+                raise RegistryError(f"consumer {f}: runner-mutated nodes must be distinct `{f}::<test>` ids")
+            if (not isinstance(subjects, list) or not subjects
+                    or not all(isinstance(s, str) and s and not s.startswith("/") and ".." not in s.split("/")
+                               for s in subjects)):
+                raise RegistryError(f"consumer {f}: runner-mutated subjects must be relative paths")
+    return {"path": path, "suites": dict(suites), "consumers": consumers}
+
+
+def worktree_root(path: str):
+    """The nearest directory at or above `path` that holds a .git entry, or None. Reads the file
+    system only; runs no git."""
+    p = os.path.abspath(path)
+    for _ in range(128):
+        if os.path.lexists(os.path.join(p, ".git")):
+            return p
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+    return None
+
+
+class Registries:
+    """The registries a command is judged against, and what the judging found (for the message)."""
+
+    PATHLIKE = re.compile(r"[^\s'\"`;&|()<>]+")
+
+    def __init__(self, cwd: str, command: str):
+        self.cwd = cwd
+        self.loaded = {}  # worktree root -> registry
+        self.errors = []  # (registry path, reason)
+        self.hits = []  # (word, consumer entry, registry path)
+        self.launcher_problems = []
+        self.flag_set = False
+        self.note = ""
+        home = os.path.expanduser("~")
+        cwd_root = worktree_root(cwd)
+        roots = [cwd_root] if cwd_root else []
+        for tok in self.PATHLIKE.findall(command)[:256]:
+            if "/" not in tok:
+                continue
+            tok = tok.rsplit(":", 1)[-1] if re.match(r"^[\w.^~-]+:", tok) else tok  # rev:path
+            tok = home + tok[1:] if tok.startswith("~/") else tok
+            tok = re.sub(r"^\$\{?HOME\}?/", home + "/", tok)
+            cand = os.path.normpath(tok if os.path.isabs(tok) else os.path.join(cwd, tok))
+            while cand and not os.path.isdir(cand):
+                nxt = os.path.dirname(cand)
+                if nxt == cand:
+                    break
+                cand = nxt
+            r = worktree_root(cand) if cand else None
+            if r and r not in roots:
+                roots.append(r)
+        canonical = os.path.join(home, "Projects", "txe")
+        has_txe = any(any(os.path.lexists(os.path.join(r, m)) for m in REGISTRY_MARKERS) for r in roots)
+        if (cwd_root is None or has_txe) and canonical not in roots:
+            roots.append(canonical)
+        if cwd_root is None:
+            self.note = (f" The working directory {cwd} is in no git worktree, so the canonical clone's "
+                         f"registry ({os.path.join(canonical, REGISTRY_REL)}) was read as well.")
+        for r in roots:
+            if not any(os.path.lexists(os.path.join(r, m)) for m in REGISTRY_MARKERS):
+                continue  # not a repository with the registry machinery
+            reg_path = os.path.join(r, REGISTRY_REL)
+            try:
+                self.loaded[r] = load_registry(reg_path)
+            except RegistryError as e:
+                self.errors.append((reg_path, str(e)))
+        # basename -> [(entry, worktree root, registry path)]
+        self.exec_index, self.data_index = {}, {}
+        for root, reg in self.loaded.items():
+            for c in reg["consumers"]:
+                name = os.path.basename(c["file"])
+                if c["kind"] in EXEC_KINDS:
+                    self.exec_index.setdefault(name, []).append((c, root, reg["path"]))
+                elif c["kind"] == "data":
+                    self.data_index.setdefault(name, []).append((c, root, reg["path"]))
+                # runner-mutated: validated above, authorizes and refuses nothing here
+        self._verified = {}
+
+    def data_unverified(self, name: str) -> list:
+        """The data entries of this basename whose file does not hash to the entry's reviewed sha256:
+        [(entry, registry path, why)]. A stale, missing or unreadable file is unverified."""
+        out = []
+        for c, root, reg_path in self.data_index.get(name, []):
+            path = os.path.join(root, c["file"])
+            if path not in self._verified:
+                try:
+                    with open(path, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                    self._verified[path] = None if digest == c["sha256"] else f"its bytes hash to {digest[:12]}..."
+                except OSError as e:
+                    self._verified[path] = f"it cannot be read ({type(e).__name__})"
+            if self._verified[path]:
+                out.append((c, reg_path, self._verified[path]))
+        return out
+
+    def executable(self, text: str, record: bool = True) -> bool:
+        """Whether a word names a registered code or seam consumer (by basename), a data consumer whose
+        reviewed hash does not verify, or a script file while a registry this command depends on
+        cannot be read (fail closed)."""
+        name = base(text)
+        if name in self.exec_index:
+            if record:
+                self.hits.extend((text, c, p, None) for c, _, p in self.exec_index[name])
+            return True
+        unverified = self.data_unverified(name) if name in self.data_index else []
+        if unverified:
+            if record:
+                self.hits.extend((text, c, p, why) for c, p, why in unverified)
+            return True
+        if self.errors and SCRIPT_EXT.search(name):
+            if record:
+                self.hits.append((text, None, None, None))
+            return True
+        return False
+
+    def message(self) -> str:
+        tail = (" This check is a heuristic over command text and a mutable registry, not enforcement; do "
+                "not rename, copy or reroute anything to get past it: ask your coordinator." + self.note)
+        if self.launcher_problems:
+            return ("Refused (TXE-9350): this command names a registered mutant consumer, but not through the "
+                    "installed pinned wrapper in its run form: " + "; ".join(dict.fromkeys(self.launcher_problems))
+                    + f". On this host the only approved entry is `{LOCAL_FORM}`." + tail)
+        if self.flag_set:
+            return ("Refused (TXE-9350): this command sets MUTATE_SANDBOXED. Only the pinned sandbox runner "
+                    "sets it, inside its container, and the mutant tests and builders believe it. On this host "
+                    f"run mutant tests only through `{LOCAL_FORM}`." + tail)
+        named = [(c, p, why) for _, c, p, why in self.hits if c is not None]
+        if named:
+            parts = []
+            for c, p, why in named:
+                if why is not None:
+                    parts.append(f"{c['file']} (registered as data, but its classification is UNVERIFIED: {why}, "
+                                 f"not the reviewed sha256 {c['sha256'][:12]}...; registry {p}). Have the "
+                                 "classification reviewed again and its sha256 updated")
+                    continue
+                suite = c.get("suite")
+                how = f"{c['kind']} consumer, runner {c['runner']}"
+                if c["runner"] != "none" and suite:
+                    cmd = " ".join(shlex.quote(x) for x in self._suite_cmd(p, suite))
+                    how += (f", suite {suite}, which CI runs through its own launcher, in CI; here only "
+                            f"`~/.coding_global/bin/mutate-sandboxed --diagnostic --tree <worktree> "
+                            f"--image sha256:<local image id> -- {cmd}`")
+                else:
+                    how += f", a hand-run tool: here only `{LOCAL_FORM}`"
+                parts.append(f"{c['file']} ({how}; registry {p})")
+            return ("Refused (TXE-9350): this runs a registered mutant consumer outside the sandbox: "
+                    + " | ".join(dict.fromkeys(parts)) + ". Its mutants are executable code broken on purpose; "
+                    "a plain run (also through rx, bash -c or ssh) runs them against this host or remote-dev, "
+                    "outside the boundary." + tail)
+        if self.errors:
+            return ("Refused (TXE-9350): the mutant-consumer registry this command depends on cannot be read, "
+                    "so no script it runs can be judged: " + "; ".join(f"{p}: {e}" for p, e in self.errors)
+                    + ". Commands that run no script (git, cat) still pass: restore the registry first (git "
+                    "restore, or git show origin/main:" + REGISTRY_REL + "), then run again." + tail)
+        return ""
+
+    def _suite_cmd(self, reg_path: str, suite: str) -> list:
+        for reg in self.loaded.values():
+            if reg["path"] == reg_path and suite in reg["suites"]:
+                return reg["suites"][suite]["command"]
+        return ["<suite command>"]
+
+
+REG: "Registries | None" = None  # set by main() for one hook call
 
 
 class Word:
@@ -515,8 +826,14 @@ def base(text: str) -> str:
 
 
 def mutant_named(text: str, need_ext: bool = False) -> bool:
+    """A file named for mutation testing, or (TXE-9350) a code or seam consumer the registry lists,
+    whatever it is called."""
     name = base(text)
-    if not MUTANT_FILE.search(name) or ALLOWED.match(name) or name in GUARD_FILES:
+    if ALLOWED.match(name) or name in GUARD_FILES:
+        return False
+    if REG is not None and REG.executable(text):
+        return True
+    if not MUTANT_FILE.search(name):
         return False
     return bool(SCRIPT_EXT.search(name)) or not need_ext
 
@@ -621,9 +938,14 @@ def code_runs_mutant(code: str, lang: str = "other") -> bool:
     """Whether code for a non-shell interpreter runs a mutant: it imports one, or it names a
     mutant script or a mutation tool and calls something that runs a file or a process. Code that
     only mentions the names (prints them, edits text that contains them) is data. Python code that
-    python_reads_only() proves non-executing is data, whatever it names."""
+    python_reads_only() proves non-executing is data, whatever it names. Code that sets
+    MUTATE_SANDBOXED is refused (TXE-9350); python_reads_only() code cannot assign anything."""
     if lang == "python" and python_reads_only(code):
         return False
+    if SANDBOX_CODE_SET.search(code):
+        if REG is not None:
+            REG.flag_set = True
+        return True
     if imports_mutant(code, lang):
         return True
     if not runs_evidence(code, lang):
@@ -1015,13 +1337,26 @@ class Judge:
                 if ASSIGN.match(w.text) and w.procsub is None:
                     k, _, v = w.text.partition("=")
                     self.vars[k.rstrip("+")] = v
+                    if self.sets_sandbox_flag(w.text):
+                        return True
         for w in words:  # a simple VAR=value before the command names a program later
             if ASSIGN.match(w.text) and w.procsub is None:
                 k, _, v = w.text.partition("=")
                 self.vars[k.rstrip("+")] = v
+                if self.sets_sandbox_flag(w.text):
+                    return True
             else:
                 break
         return self.program(words, cmd)
+
+    @staticmethod
+    def sets_sandbox_flag(assignment: str) -> bool:
+        """TXE-9350: only the pinned runner sets MUTATE_SANDBOXED, inside its container."""
+        if assignment.partition("=")[0].rstrip("+") != SANDBOX_FLAG:
+            return False
+        if REG is not None:
+            REG.flag_set = True
+        return True
 
     def program(self, words: list, cmd) -> bool:
         """Runners and find -exec recurse here; past MAX_DEPTH levels the command is refused, so
@@ -1037,6 +1372,8 @@ class Judge:
         while i < len(words):
             t = words[i].text
             if ASSIGN.match(t) or t in KEYWORDS:
+                if ASSIGN.match(t) and self.sets_sandbox_flag(t):
+                    return True
                 i += 1
                 continue
             if t == "function":  # function NAME [()] { body }: the body is judged as commands
@@ -1048,6 +1385,12 @@ class Judge:
             var = VARIABLE.match(t)
             if var and (var.group(1) or var.group(2)) in self.vars:
                 prog = base(self.vars[var.group(1) or var.group(2)].split(" ")[0])
+            if prog == "rx" and words[i].procsub is None:
+                self.via.append("rx")
+                return self.rx(words[i + 1:])
+            if prog == "ssh" and words[i].procsub is None:
+                self.via.append("ssh")
+                return self.ssh(words[i + 1:])
             if prog in WRAPPERS:
                 self.via.append(prog)
                 nxt = self.past_wrapper(prog, words, i + 1)
@@ -1068,6 +1411,8 @@ class Judge:
                 i += 1
                 # `env -- NAME=value cmd` still assigns NAME (TXE-8351 review): record them too.
                 while prog == "env" and i < len(words) and ASSIGN.match(words[i].text):
+                    if self.sets_sandbox_flag(words[i].text):
+                        return True
                     self.env_assigned.append(words[i].text.partition("=")[2])
                     self.env_assigned_names.append(words[i].text)
                     i += 1
@@ -1085,6 +1430,8 @@ class Judge:
             if t.startswith("-") and len(t) > 1:
                 i += 2 if t in value_opts else 1
             elif prog == "env" and ASSIGN.match(t):
+                if self.sets_sandbox_flag(t):
+                    return True
                 self.env_assigned.append(t.partition("=")[2])  # env NAME=value cmd: this command sees it
                 self.env_assigned_names.append(t)
                 i += 1
@@ -1094,7 +1441,17 @@ class Judge:
 
     def judge(self, prog: str, w0: Word, args: list, cmd) -> bool:
         if ALLOWED.match(prog):
-            return False
+            # The launcher is allowed whatever it names, unless it names a registered consumer:
+            # then it must be the reviewed launcher, in its reviewed form (TXE-9350).
+            return self.launcher_refuses(w0, args)
+        if SHELLS.match(prog) or PYTHONS.match(prog) or prog in OTHER_INTERPRETERS:
+            # `python3 /tmp/x/mutate-sandboxed.py bash ops/ci/x.sh`: a file named like the launcher,
+            # run by an interpreter, authorizes nothing (mutant_named() skips launcher names).
+            for k, a in enumerate(args):
+                if a.procsub is None and ALLOWED.match(base(a.text)):
+                    if self.launcher_refuses(a, args[k + 1:]):
+                        return True
+                    break
         if TOOLS.match(prog):
             return True
         if prog in ("source", "."):
@@ -1121,6 +1478,83 @@ class Judge:
             ops = [a for a in args if not a.text.startswith("-")]
             return bool(ops) and mutant_named(ops[0].text, need_ext=True)
         return False
+
+    def launcher_refuses(self, w0: Word, args: list) -> bool:
+        """TXE-9350. A command whose launcher-named program (or interpreter operand) is given
+        arguments naming a registered consumer is refused unless the launcher is the installed
+        pinned wrapper, written as its path, in its run form. The bare name on PATH is not that
+        wrapper's proof. With no consumer named, a launcher keeps its old allowance."""
+        if REG is None or not any(REG.executable(a.text, record=False) for a in args if a.procsub is None):
+            return False
+        home = os.path.expanduser("~")
+        approved = {"~/.coding_global/bin/mutate-sandboxed", "$HOME/.coding_global/bin/mutate-sandboxed",
+                    "${HOME}/.coding_global/bin/mutate-sandboxed", home + "/.coding_global/bin/mutate-sandboxed"}
+        problems = []
+        if w0.procsub is not None or w0.text not in approved:
+            problems.append(f"`{w0.text or '<(...)'}` is not the installed wrapper written as its path, "
+                            "~/.coding_global/bin/mutate-sandboxed")
+        texts = [a.text for a in args]
+        if "--" not in texts:
+            problems.append("no `--` before the command the launcher runs")
+        else:
+            dd = texts.index("--")
+            opts = texts[:dd]
+            if any(REG.executable(t, record=False) for t in opts):
+                problems.append("a registered consumer is passed as a launcher option, not after `--`")
+            tree = any(t == "--tree" or t.startswith("--tree=") for t in opts)
+            image = [opts[n + 1] for n, t in enumerate(opts[:-1]) if t == "--image"]
+            image += [t.split("=", 1)[1] for t in opts if t.startswith("--image=")]
+            if not tree or not image or not all(SHA256_IMAGE.match(v) for v in image):
+                problems.append("the run form needs --tree <dir> and --image sha256:<64-hex local image id>")
+        if not problems:
+            return False
+        REG.launcher_problems.extend(problems)
+        for a in args:
+            REG.executable(a.text)  # record which consumers the refusal is about
+        return True
+
+    def rx(self, args: list) -> bool:
+        """~/.coding_global/bin/rx: `rx [-i|-n]... [--] cmd args` runs cmd args on remote-dev in
+        this worktree's synced copy (same subdirectory); with exactly one word left it runs that
+        word with bash -c. Its own subcommands run nothing. It forwards no stdin (it refuses, exit
+        123, when stdin holds data), so the remote command's stdin is not judged."""
+        if not args or args[0].text in RX_NO_RUN or args[0].text == "":
+            return False
+        j = 0
+        while j < len(args) and args[j].text in ("-i", "-n"):
+            j += 1
+        if j < len(args) and args[j].text == "--":
+            j += 1
+        rest = args[j:]
+        if not rest:
+            return False
+        if len(rest) == 1 and rest[0].procsub is None:
+            return refuses(rest[0].text, self.depth + 1, self.context())
+        return self.program(rest, None)
+
+    def ssh(self, args: list) -> bool:
+        """`ssh [options] host [command...]`: the remote shell runs the command words joined by
+        spaces, so they are judged as shell code. Paths there are remote paths; consumers are
+        matched by basename."""
+        j = 0
+        while j < len(args):
+            t = args[j].text
+            if t == "--":
+                j += 1
+                break
+            if t.startswith("-") and len(t) > 1:
+                took_next = False
+                for k in range(1, len(t)):
+                    if t[k] in SSH_VALUE_OPTS:
+                        took_next = k == len(t) - 1
+                        break
+                j += 2 if took_next else 1
+                continue
+            break
+        rest = args[j + 1:]
+        if not rest:
+            return False
+        return refuses(" ".join(a.text for a in rest), self.depth + 1, self.context())
 
     def shell(self, args: list, cmd) -> bool:
         j, code, from_stdin = 0, False, False
@@ -1647,14 +2081,21 @@ def main() -> int:
     command = command_of(data)
     if command is None:
         return 0
+    global REG
     try:
+        # The session's working directory, from the hook input (Claude Code and Codex send `cwd`);
+        # the hook process's own directory when the input has none.
+        cwd = data.get("cwd")
+        if not (isinstance(cwd, str) and os.path.isabs(cwd)):
+            cwd = os.getcwd()
+        REG = Registries(cwd, command)
         refused = refuses(command)
     except Exception as e:  # noqa: BLE001 - fail closed: a command the guard cannot judge is refused
         print(f"Refused: the mutant-run guard (TXE-7549) could not read this command ({type(e).__name__}). "
               "Ask your coordinator; do not rephrase or rename anything to get past this check.", file=sys.stderr)
         return 2
     if refused:
-        print(REASON, file=sys.stderr)
+        print(REG.message() or REASON, file=sys.stderr)
         return 2
     return 0
 

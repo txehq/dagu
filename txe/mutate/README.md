@@ -648,7 +648,8 @@ and process substitution, redirections, here-documents) and judges only what wou
   arguments, `--body`/`--text`/`-m` messages, paths given to cat, ls or shasum, a here-document
   written to a file, comments, and interpreter code that only mentions the names (prints them,
   counts them, edits text that contains them). `mutate-sandboxed` itself, and the guard's own
-  files (`mutant-run-guard`, `guard-hook.py`), are never refused.
+  files (`mutant-run-guard`, `guard-hook.py`), are never refused, except that a launcher naming a
+  registered txe consumer must be the installed wrapper in its run form (TXE-9350, below).
 - **File-edit tools (TXE-8344).** Codex sends a patch to its hooks as
   `{"tool_name": "apply_patch", "tool_input": {"command": "<patch>"}}`. That is the canonical name
   in openai/codex rust-v0.171.0 `core/src/tools/hook_names.rs`, where `Write` and `Edit` are
@@ -662,6 +663,42 @@ and process substitution, redirections, here-documents) and judges only what wou
     can begin with `*** Begin Patch`), and the hook registration's matcher is unchanged.
   - **Limit:** a patch that writes a mutant script is allowed, because writing runs nothing.
     Running that script afterwards is judged like any other command.
+- **txe's mutant-consumer registry (TXE-9350).** On 2026-12-01
+  `rx bash ops/ci/test-apply-prod-alertmanager.sh` ran a registered code consumer (suite
+  `alertmanager-apply`, whose arms write and run executable mutants) on remote-dev, outside the
+  sandbox. Its name says nothing about mutants, and `rx` was not a wrapper the guard read. The guard
+  now reads txe's `ops/ci/mutant-consumers.json` as a **heuristic input, not authentication**. The
+  file is mutable and consumers are matched by basename, so it only ever adds refusals: nothing in it
+  can allow what the name rules refuse.
+  - **Which registries:**
+    - the worktree that holds the hook input's `cwd`;
+    - the worktree of every path-like word in the command;
+    - the canonical clone `$HOME/Projects/txe`, whenever any of those is a txe worktree or `cwd`
+      is in no worktree at all, so a branch that drops an entry is still judged.
+    An entry that refuses in any of them refuses. A repository without the registry machinery is
+    never judged by it.
+  - **Refused:**
+    - **code and seam consumers**, in every position where the guard judges a script that executes
+      (also through `rx`, which is read the way rx parses its arguments, and through `ssh`, whose
+      command words are read as shell code). A `pytest` consumer is not judged under pytest: that
+      is CI's ordinary run, where txe's conftest and builders fence the mutant tests;
+    - **a data consumer whose file no longer hashes to its reviewed `sha256`**, or cannot be read;
+    - **a command that assigns `MUTATE_SANDBOXED` at execution time**, whether by a shell
+      assignment or by interpreter code that sets it. Reads, quotes and messages stay data.
+  - **TXE-9233's `runner-mutated` kind** is validated and authorizes nothing: such a file is judged as
+    if unregistered.
+  - **A registry that cannot be read** (missing with the machinery present, unreadable, not JSON, a
+    duplicate key, an unknown kind, a failed shape check) refuses every script execution. Commands
+    that run no script still pass, so it can be restored.
+  - **The only local entry point** is the installed wrapper written as its path
+    (`~/.coding_global/bin/mutate-sandboxed`, `$HOME/...` or `${HOME}/...`), with `--tree`,
+    `--image sha256:<id>` and the consumer only after `--`. Neither of these authorizes anything:
+    - the bare name on PATH, another file of that name, or a launcher name elsewhere in the command;
+    - CI's `ops/ci/mutant_sandbox.py`, which is CI's own entry and still refused here by its name.
+  - **Limits:** a name built at run time, an alias, a renamed copy, a consumer run from inside
+    another script, an unknown program that runs its arguments, and a registry weakened in every
+    copy read (`TestGuardRegistryWeakened` pins that last one). CI's `mutant-consumers-check.py`
+    remains the backstop. The tests are in `guard_registry_test.go`.
 
 The case lists in `mutate_test.go` (`guardRefused`, `guardAllowed`) hold the v3 rollout's
 acceptance cases and every false positive observed since, in their observed shape. The reader

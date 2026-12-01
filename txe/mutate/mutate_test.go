@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -690,6 +691,8 @@ func hook(t *testing.T, input string) (int, string, string) {
 	t.Helper()
 	cmd := exec.Command(python(t), "-I", "-B", script(t, "guard-hook.py"))
 	cmd.Stdin = strings.NewReader(input)
+	// TXE-9350: a HOME of the test's own, so the guard never reads a real ~/Projects/txe registry.
+	cmd.Env = []string{"HOME=" + hookHome(t), "PATH=" + os.Getenv("PATH"), "LC_ALL=C"}
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -698,6 +701,20 @@ func hook(t *testing.T, input string) (int, string, string) {
 	}
 	require.NoError(t, err)
 	return 0, out.String(), errb.String()
+}
+
+// hookHomes holds one empty HOME per test for hook(), made once per test, not once per call.
+var hookHomes sync.Map // *testing.T -> string
+
+func hookHome(t *testing.T) string {
+	t.Helper()
+	if h, ok := hookHomes.Load(t); ok {
+		return h.(string)
+	}
+	h := t.TempDir()
+	hookHomes.Store(t, h)
+	t.Cleanup(func() { hookHomes.Delete(t) })
+	return h
 }
 
 func bashInput(t *testing.T, command string) string {
