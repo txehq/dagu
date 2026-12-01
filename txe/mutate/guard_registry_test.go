@@ -961,6 +961,13 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		require.NoError(t, os.Symlink(filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh"), filepath.Join(bin, "runme")))
 		w.refused(t, w.wt, "PATH="+bin+":$PATH; env PATH=/nonexistent:$PATH runme")
 	})
+	// The connector's review of PR 322 (head 0aea2a651), P2: a cd target with a space.
+	t.Run("C1 cd into a spaced worktree path finds its registry", func(t *testing.T) {
+		spaced := w.worktree(t, filepath.Join(w.tmp, "space dir", "txe"), nil)
+		code, stderr := w.judge(t, "cd '"+spaced+"' && bash ops/ci/test-apply-prod-alertmanager.sh", w.other)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "suite alertmanager-apply")
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})

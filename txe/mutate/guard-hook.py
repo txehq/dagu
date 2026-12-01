@@ -1732,6 +1732,12 @@ class Judge:
                 return True
             if prog in ("cd", "pushd", "popd") and REG is not None:
                 REG.cwd_changes = True  # a relative data path after this cannot be identified
+                # The target, quote-removed (`cd '/tmp/a b/txe'`), names a worktree whose registry
+                # judges what runs next (connector P2 on PR 322).
+                target = next((w.text for w in words[i + 1:] if not w.text.startswith("-")), "")
+                path = REG.resolve(target) if target else None
+                if path and os.path.isdir(path):
+                    REG.discover(os.path.join(os.path.realpath(path), "."))
             if prog == "let" and any(ARITH_SET.search(a.text) for a in words[i + 1:]):
                 if REG is not None:
                     REG.flag_set = True  # let evaluates its words as arithmetic
