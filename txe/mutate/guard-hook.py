@@ -301,7 +301,22 @@ SANDBOX_EXPANSION_SET = re.compile(r"\$\{\s*MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s
 # Arithmetic that assigns the flag: `X = 1`, `X += 1`, `X <<= 1`, `X[i] = 1`, `X++`, `--X`; not a
 # comparison (==, !=, <=, >=). Read in arithmetic the shell performs ((( )), $(( )), let, a
 # subscript, declare -i's value), never in raw text.
-PARAM_SUBSCRIPT = re.compile(r"\$\{[!#]?[A-Za-z_][A-Za-z0-9_]*\[([^\]]*)\]")
+PARAM_HEAD = re.compile(r"\$\{[!#]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[([^\]]*)\])?")
+
+
+def param_arithmetic(span: str) -> list:
+    """The parts of a ${...} expansion bash evaluates as ARITHMETIC: its subscript, and a substring
+    offset and length (`${x:OFFSET:LENGTH}`). Not the word of `:-`, `:=`, `:?`, `:+` (or without
+    the colon), which is text (`${note:-MUTATE_SANDBOXED=1}` is a literal; review 5), nor a
+    `#`/`%`/`/`/`^`/`,` pattern. A nested `$((...))` or `${...}` in any part is recorded on its own."""
+    m = PARAM_HEAD.match(span)
+    if not m:
+        return [span]  # not understood: all of it counts (fail closed)
+    out = [m.group(1)] if m.group(1) else []
+    rest = span[m.end():-1] if span.endswith("}") else span[m.end():]
+    if rest.startswith(":") and rest[1:2] not in ("-", "=", "?", "+"):
+        out.append(rest[1:])  # :OFFSET or :OFFSET:LENGTH
+    return out
 ARITH_SET = re.compile(r"MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
                        r"|MUTATE_SANDBOXED\s*(?:\+\+|--)|(?:\+\+|--)\s*MUTATE_SANDBOXED")
 SUITE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -2063,8 +2078,10 @@ class Judge:
         if cmd is not None and "n" not in flags and (cmd.source("0") is not None or cmd.piped_from is not None):
             lang = remote_reads_stdin(remote)
             # Judged in the language that reads it: a Python here-document as Python (review 5).
+            # Python from ssh's stdin is judged on its full text ("python-expanded"): the remote
+            # interpreter's flags and environment are not known here, so no view or clearance.
             if lang is not None and stdin_is_mutant(cmd, lang == "shell", self.depth,
-                                                    "python-strict" if lang == "python" else "other"):
+                                                    "python-expanded" if lang == "python" else "other"):
                 return True
         if not rest:
             return False
@@ -2591,24 +2608,27 @@ def remote_reads_stdin(remote: str):
         shell, py = bool(SHELLS.match(prog)), bool(PYTHONS.match(prog))
         if not (shell or py or prog in OTHER_INTERPRETERS):
             continue
-        value_opts = "WX" if py else ("" if shell else "rI")
+        # Letters taking a value (attached, or the next word), and letters whose value is code.
+        value_opts = "WX" if py else ("oO" if shell else "rI")
+        code_opts = "c" if shell else ("cm" if py else ("ep" if prog in ("node", "nodejs", "deno", "bun") else "eE"))
+        long_value = {"--rcfile", "--init-file", "--check-hash-based-pycs", "--require", "--import"}
         j, code, from_stdin = 0, False, False
         while j < len(args):
             a = args[j]
             if a == "--":
                 j += 1
                 break
-            if shell and a in ("-o", "+o", "-O", "+O"):
+            if shell and a in ("+o", "+O"):
                 j += 2
                 continue
-            if a == "-" or not a.startswith("-") or a.startswith("--"):
+            if a == "-" or not a.startswith(("-", "+")) or a.startswith("--"):
                 if a.startswith("--"):
-                    j += 1
+                    j += 2 if a in long_value else 1  # --rcfile FILE takes the next word
                     continue
                 break
             for n in range(1, len(a)):
                 ch = a[n]
-                if (shell and ch == "c") or (py and ch in "cm") or (not shell and not py and ch in "ep"):
+                if ch in code_opts:
                     code = True
                     break
                 if shell and ch == "s":
@@ -2655,8 +2675,7 @@ def sets_flag_in_expansions(parser: "Parser", judge: "Judge", indirect: bool = F
       command can see names the flag."""
     # Arithmetic is only an arithmetic body or a parameter's own subscript (`${a[i]}`), never a
     # parameter's operator or fallback text: `${note:-MUTATE_SANDBOXED=1}` is a literal (review 5).
-    subscripts = [m.group(1) for m in (PARAM_SUBSCRIPT.match(p) for p in parser.params) if m]
-    arithmetic = parser.ariths + subscripts
+    arithmetic = parser.ariths + [part for p in parser.params for part in param_arithmetic(p)]
     hit = any(SANDBOX_EXPANSION_SET.search(p) for p in parser.params) or any(ARITH_SET.search(s) for s in arithmetic)
     if not hit and indirect:
         hit = any("$" in s for s in arithmetic) and any(SANDBOX_FLAG in str(v) for v in judge.env_values())

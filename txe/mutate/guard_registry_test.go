@@ -866,6 +866,14 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		w.allowed(t, w.wt, `echo "${note:-MUTATE_SANDBOXED=1}"`, `echo "${note:+MUTATE_SANDBOXED++}"`)
 		w.refused(t, w.wt, `: "${a[MUTATE_SANDBOXED=1]}"`, `echo "${x:-$((MUTATE_SANDBOXED=1))}"`)
 	})
+	// The automated security review of 3e7141325, one regression each.
+	t.Run("S6 a substring offset is arithmetic; shell option values; long options with values", func(t *testing.T) {
+		w.refused(t, w.wt, `: "${x:MUTATE_SANDBOXED=1}"`, `: "${x:0:MUTATE_SANDBOXED=1}"`,
+			"ssh remote-dev bash -eo pipefail < ops/ci/test-apply-prod-alertmanager.sh",
+			"ssh remote-dev bash --rcfile /dev/null < ops/ci/test-apply-prod-alertmanager.sh",
+		)
+		w.allowed(t, w.wt, `echo "${note-MUTATE_SANDBOXED=1}"`, `echo "${#note}"`)
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})
