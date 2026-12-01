@@ -301,6 +301,7 @@ SANDBOX_EXPANSION_SET = re.compile(r"\$\{\s*MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s
 # Arithmetic that assigns the flag: `X = 1`, `X += 1`, `X <<= 1`, `X[i] = 1`, `X++`, `--X`; not a
 # comparison (==, !=, <=, >=). Read in arithmetic the shell performs ((( )), $(( )), let, a
 # subscript, declare -i's value), never in raw text.
+PARAM_SUBSCRIPT = re.compile(r"\$\{[!#]?[A-Za-z_][A-Za-z0-9_]*\[([^\]]*)\]")
 ARITH_SET = re.compile(r"MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
                        r"|MUTATE_SANDBOXED\s*(?:\+\+|--)|(?:\+\+|--)\s*MUTATE_SANDBOXED")
 SUITE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -1749,12 +1750,16 @@ class Judge:
             if prog == "env" and REG is not None and (t == "--chdir" or t.startswith("--chdir=") or (
                     t.startswith("-") and not t.startswith("--") and "C" in t[1:])):  # -C, -iC DIR
                 REG.cwd_changes = True  # env -C DIR: the wrapped command runs elsewhere (parsed form)
-            if prog == "env" and (t in ("-S", "--split-string") or t.startswith(("-S", "--split-string="))):
-                # -S STRING, -SSTRING or --split-string=STRING: STRING is split into the command
-                if t in ("-S", "--split-string"):
+            # env's short options, clustered or not, through one decoder (review 5): the first
+            # value-taking letter (u, C, P, S) takes the rest of the cluster, or the next word.
+            k = next((n for n in range(1, len(t)) if t[n] in "uCPS"), None) \
+                if prog == "env" and t.startswith("-") and not t.startswith("--") else None
+            if prog == "env" and (t == "--split-string" or t.startswith("--split-string=") or (k is not None and t[k] == "S")):
+                # -S STRING, -SSTRING, -iS STRING or --split-string=STRING: STRING is split into the command
+                if t == "--split-string" or (k is not None and k == len(t) - 1):
                     payload, after = (words[i + 1].text if i + 1 < len(words) else ""), i + 2
                 else:
-                    payload, after = t.split("=", 1)[1] if t.startswith("--") else t[2:], i + 1
+                    payload, after = t.split("=", 1)[1] if t.startswith("--") else t[k + 1:], i + 1
                 rest = " ".join(shlex.quote(w.text) for w in words[after:])
                 return refuses(payload + " " + rest, self.depth + 1, self.context())
             if prog == "env" and t.startswith("-") and not t.startswith("--") and len(t) > 2:
@@ -2056,7 +2061,10 @@ class Judge:
         remote = " ".join(a.text for a in rest)
         # The forwarded stdin is a LOCAL file or pipe: judged before paths turn remote.
         if cmd is not None and "n" not in flags and (cmd.source("0") is not None or cmd.piped_from is not None):
-            if remote_reads_stdin(remote) and stdin_is_mutant(cmd, True, self.depth):
+            lang = remote_reads_stdin(remote)
+            # Judged in the language that reads it: a Python here-document as Python (review 5).
+            if lang is not None and stdin_is_mutant(cmd, lang == "shell", self.depth,
+                                                    "python-strict" if lang == "python" else "other"):
                 return True
         if not rest:
             return False
@@ -2562,33 +2570,61 @@ def hand_mutation_run(command: str, cmds: list, writes: list) -> bool:
     return any(writes_source(c, names_source) for c in cmds)
 
 
-def remote_reads_stdin(remote: str) -> bool:
-    """Whether a remote command (ssh's) reads its PROGRAM from stdin: none at all (a login shell),
-    or any of its commands an interpreter with no script operand, `-`, or `-s` (not -c/-e/-m code).
-    A command this reader cannot follow counts as reading it (fail closed)."""
+def remote_reads_stdin(remote: str):
+    """The language in which a remote command (ssh's) reads its PROGRAM from stdin: "shell" for
+    none at all (a login shell) or a shell with no script operand or -s; "python" or "other" for
+    such an interpreter; None when no command reads a program from stdin (code from -c/-e/-m, or a
+    script operand). Each interpreter's options are read with their values (python -W ignore,
+    -X opt; a shell's -o opt), so a value is never taken for the script (review 5). A command this
+    reader cannot follow counts as a shell reading it (fail closed)."""
     if not remote.strip():
-        return True
+        return "shell"
     try:
         cmds = Parser(remote, 1).parse()
-    except Exception:  # noqa: BLE001 - not readable: assume it reads stdin
-        return True
+    except Exception:  # noqa: BLE001 - not readable: assume a shell reads stdin
+        return "shell"
     for c in cmds:
         ws = program_words([w.text for w in c.words])
         if not ws:
             continue
         prog, args = base(ws[0]), ws[1:]
-        if not (SHELLS.match(prog) or PYTHONS.match(prog) or prog in OTHER_INTERPRETERS):
+        shell, py = bool(SHELLS.match(prog)), bool(PYTHONS.match(prog))
+        if not (shell or py or prog in OTHER_INTERPRETERS):
             continue
-        flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
-        if SHELLS.match(prog) and "s" in flags:
-            return True
-        if (SHELLS.match(prog) and "c" in flags) or (PYTHONS.match(prog) and ("c" in flags or "m" in flags)) or \
-                (not SHELLS.match(prog) and not PYTHONS.match(prog) and "e" in flags):
+        value_opts = "WX" if py else ("" if shell else "rI")
+        j, code, from_stdin = 0, False, False
+        while j < len(args):
+            a = args[j]
+            if a == "--":
+                j += 1
+                break
+            if shell and a in ("-o", "+o", "-O", "+O"):
+                j += 2
+                continue
+            if a == "-" or not a.startswith("-") or a.startswith("--"):
+                if a.startswith("--"):
+                    j += 1
+                    continue
+                break
+            for n in range(1, len(a)):
+                ch = a[n]
+                if (shell and ch == "c") or (py and ch in "cm") or (not shell and not py and ch in "ep"):
+                    code = True
+                    break
+                if shell and ch == "s":
+                    from_stdin = True
+                if ch in value_opts:
+                    j += 0 if a[n + 1:] else 1  # its value is attached, or the next word
+                    break
+            j += 1
+            if code:
+                break
+        if code:
             continue
-        operands = [a for a in args if not a.startswith("-") or a == "-"]
-        if not operands or operands[0] in ("-", "/dev/stdin"):
-            return True
-    return False
+        lang = "shell" if shell else ("python" if py else "other")
+        if from_stdin or j >= len(args) or args[j] in ("-", "/dev/stdin"):
+            return lang
+    return None
 
 
 def refuses(command: str, depth: int = 0, outer=None) -> bool:
@@ -2617,10 +2653,12 @@ def sets_flag_in_expansions(parser: "Parser", judge: "Judge", indirect: bool = F
     - an assignment, compound assignment, ++ or -- of it inside (( )), $(( )) or a ${...} subscript;
     - with `indirect`, an arithmetic body or subscript expanding a variable while a value the
       command can see names the flag."""
-    spans = parser.params + parser.ariths
-    hit = any(SANDBOX_EXPANSION_SET.search(p) for p in parser.params) or any(ARITH_SET.search(s) for s in spans)
+    # Arithmetic is only an arithmetic body or a parameter's own subscript (`${a[i]}`), never a
+    # parameter's operator or fallback text: `${note:-MUTATE_SANDBOXED=1}` is a literal (review 5).
+    subscripts = [m.group(1) for m in (PARAM_SUBSCRIPT.match(p) for p in parser.params) if m]
+    arithmetic = parser.ariths + subscripts
+    hit = any(SANDBOX_EXPANSION_SET.search(p) for p in parser.params) or any(ARITH_SET.search(s) for s in arithmetic)
     if not hit and indirect:
-        arithmetic = parser.ariths + [p for p in parser.params if "[" in p]  # bodies and subscripts
         hit = any("$" in s for s in arithmetic) and any(SANDBOX_FLAG in str(v) for v in judge.env_values())
     if hit and REG is not None:
         REG.flag_set = True

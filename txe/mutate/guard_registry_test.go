@@ -848,6 +848,24 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 			assert.Contains(t, stderr, "changes directory before it", c)
 		}
 	})
+	// The independent review of 7edfd27e7 (review/codex-review-5.md), one regression each.
+	t.Run("R5-1 ssh stdin read by an interpreter with option values, in its own language", func(t *testing.T) {
+		w.refused(t, w.wt,
+			"ssh remote-dev python3 -W ignore - < tests/scripts/test_prod_release.py",
+			"ssh remote-dev python3 - <<'PY'\nimport tests.scripts.test_prod_release\nPY",
+			"ssh remote-dev bash -o errexit < ops/ci/test-apply-prod-alertmanager.sh",
+		)
+		w.allowed(t, w.wt, "ssh remote-dev python3 -W ignore tool.py < ops/ci/test-apply-prod-alertmanager.sh")
+	})
+	t.Run("R5-2 env's clustered -S splits its payload into the command", func(t *testing.T) {
+		w.refused(t, w.wt, "env -iS 'bash ops/ci/test-merge-pr.sh --groups 12'",
+			"env -iS'bash ops/ci/test-merge-pr.sh'")
+		w.allowed(t, w.wt, "env -iS 'git status'")
+	})
+	t.Run("R5-3 a parameter's fallback text is not arithmetic", func(t *testing.T) {
+		w.allowed(t, w.wt, `echo "${note:-MUTATE_SANDBOXED=1}"`, `echo "${note:+MUTATE_SANDBOXED++}"`)
+		w.refused(t, w.wt, `: "${a[MUTATE_SANDBOXED=1]}"`, `echo "${x:-$((MUTATE_SANDBOXED=1))}"`)
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})
