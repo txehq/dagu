@@ -682,9 +682,15 @@ and process substitution, redirections, here-documents) and judges only what wou
       (also through `rx`, which is read the way rx parses its arguments, and through `ssh`, whose
       command words are read as shell code). A `pytest` consumer is not judged under pytest: that
       is CI's ordinary run, where txe's conftest and builders fence the mutant tests;
-    - **a data consumer whose run file does not verify.** The file the word actually runs (resolved
-      from the hook's cwd, through symlinks) must hash to its reviewed `sha256`. A missing,
-      unreadable, revision (`rev:path`) or remote (inside `ssh`) file is unverified;
+    - **a data consumer whose run file does not verify.** The file the word actually runs is
+      resolved from the hook's cwd, following symlinks before `..` as the kernel does. It must be a
+      registered entry's own file, and its bytes must match the pin of every data entry of that
+      name in every registry read. These are unverified:
+      - a copy elsewhere;
+      - a missing or unreadable file;
+      - a revision (`rev:path`);
+      - a remote file (inside `ssh` or `rx`);
+      - a relative path after a directory change (`cd`, `pushd`, `-C`);
     - **a symlink to a consumer** under another name, from any repository, and a Python module path
       whose last component is a consumer's `<name>.py` (`python3 -m`, `runpy`, an import);
     - **a command that may set `MUTATE_SANDBOXED` at execution time.** That covers a shell

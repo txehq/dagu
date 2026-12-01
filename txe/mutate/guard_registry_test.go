@@ -475,8 +475,9 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		`node -e 'console.log("MUTATE_SANDBOXED=1")'`,
 		`python3 -c 'print("MUTATE_SANDBOXED=1")'`,
 		`python3 -I -c 'import os; print(os.environ.get("MUTATE_SANDBOXED"))'`,
-		`echo '${MUTATE_SANDBOXED:=1}'`,
+		"cat <<'EOF'\n${MUTATE_SANDBOXED:=1}\nEOF", // a quoted here-document body is not expanded
 	}
+	set = append(set, `echo "x'y" ${MUTATE_SANDBOXED:=1}`) // a ' inside double quotes is not a quote
 	all := append(append([]string{}, set...), knownFalsePositives...)
 	cases := make([]judgeCase, len(all))
 	for i, c := range all {
@@ -500,6 +501,9 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		"cat > notes.md <<'EOF'\nexport MUTATE_SANDBOXED=1\nEOF",
 		"unset MUTATE_SANDBOXED",
 		`bash -c 'printf "%s\n" "$MUTATE_SANDBOXED"'`,
+		// single-quoted text is not expanded, so an expansion form there assigns nothing
+		`echo '${MUTATE_SANDBOXED:=1}'`,
+		`git commit -m 'Document ${MUTATE_SANDBOXED:=1}'`,
 	)
 }
 
@@ -537,15 +541,45 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(edited), 0o755))
 		require.NoError(t, os.WriteFile(same, src, 0o755))
 		require.NoError(t, os.WriteFile(edited, append(src, []byte("# edited\n")...), 0o755))
-		code, stderr := w.judge(t, "bash "+edited, w.wt)
-		assert.Equal(t, 2, code)
-		assert.Contains(t, stderr, "classification is UNVERIFIED")
-		assert.Contains(t, stderr, "edited/test-validate-cronjob-timezone.sh hashes to") // the copy run, by realpath
+		// A copy elsewhere, edited or byte-identical, is not the registered file: it runs beside
+		// other files, so the classification does not carry to it.
+		for _, c := range []string{"bash " + edited, "bash " + same} {
+			code, stderr := w.judge(t, c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "classification is UNVERIFIED", c)
+			assert.Contains(t, stderr, "is not a registered data consumer's own file", c)
+		}
 		w.refused(t, w.wt,
 			"ssh remote-dev bash ops/ci/test-validate-cronjob-timezone.sh",  // a remote file: unverifiable
 			"git show HEAD:ops/ci/test-validate-cronjob-timezone.sh | bash", // a revision: unverifiable
 		)
-		w.allowed(t, w.wt, "bash "+same, "bash ops/ci/test-validate-cronjob-timezone.sh")
+		w.allowed(t, w.wt, "bash ops/ci/test-validate-cronjob-timezone.sh",
+			"bash "+filepath.Join(w.wt, "ops/ci/test-validate-cronjob-timezone.sh"))
+	})
+	t.Run("security review of 81b31786e: a directory change, and the union of pins", func(t *testing.T) {
+		// After a cd, a relative path names another directory's file: unverifiable.
+		other := filepath.Join(w.tmp, "elsewhere")
+		w.tripwire(t, other, "ops/ci/test-validate-cronjob-timezone.sh")
+		code, stderr := w.judge(t, "cd "+other+" && bash ops/ci/test-validate-cronjob-timezone.sh", w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "changes directory before it")
+		w.refused(t, w.wt, "pushd "+other+"; bash ops/ci/test-validate-cronjob-timezone.sh",
+			"env -C "+other+" bash ops/ci/test-validate-cronjob-timezone.sh")
+		// A branch that edits a data file and re-pins it in its own registry still has the canonical
+		// clone's older pin read too: every registry read must accept the bytes.
+		repinned := filepath.Join(w.tmp, "repinned")
+		w.worktree(t, repinned, func(reg map[string]any) {
+			p := filepath.Join(repinned, "ops/ci/test-validate-cronjob-timezone.sh")
+			require.NoError(t, os.WriteFile(p, []byte("#!/bin/sh\n# changed and re-pinned\n"), 0o755))
+			for _, c := range consumers(reg) {
+				if c["file"] == "ops/ci/test-validate-cronjob-timezone.sh" {
+					c["sha256"] = fileSHA(t, p)
+				}
+			}
+		})
+		code, stderr = w.judge(t, "bash ops/ci/test-validate-cronjob-timezone.sh", repinned)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "which not every registry read pins")
 	})
 	t.Run("P1-4 symlinks resolve, and no word is skipped", func(t *testing.T) {
 		target := filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh")
@@ -590,6 +624,49 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		)
 		w.allowed(t, w.wt, "python3 -m pytest tests/scripts/test_prod_release.py")
 	})
+	// The independent review of 81b31786e (review/codex-review-2.md), one regression each.
+	t.Run("R2-1 a reserved name that is a symlink to a consumer", func(t *testing.T) {
+		target := filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh")
+		dir := filepath.Join(w.tmp, "reserved")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, "guard-hook.py")))
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, "mutate-sandboxed")))
+		w.refused(t, w.other,
+			"bash "+filepath.Join(dir, "guard-hook.py"),
+			filepath.Join(dir, "mutate-sandboxed"),
+			"bash "+filepath.Join(dir, "mutate-sandboxed"),
+		)
+	})
+	t.Run("R2-2 `..` after a symlink is resolved as the kernel does", func(t *testing.T) {
+		// ops/ci/jump -> <elsewhere>/sub, so ops/ci/jump/../x is <elsewhere>/x, not ops/ci/x.
+		elsewhere := filepath.Join(w.tmp, "jump-target")
+		require.NoError(t, os.MkdirAll(filepath.Join(elsewhere, "sub"), 0o755))
+		w.tripwire(t, elsewhere, "test-validate-cronjob-timezone.sh")
+		require.NoError(t, os.Symlink(filepath.Join(elsewhere, "sub"), filepath.Join(w.wt, "ops/ci/jump")))
+		code, stderr := w.judge(t, "bash ops/ci/jump/../test-validate-cronjob-timezone.sh", w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "is not a registered data consumer's own file")
+	})
+	t.Run("R2-3 rx runs on another host: its data files are unverifiable", func(t *testing.T) {
+		code, stderr := w.judge(t, "rx -n bash "+filepath.Join(w.wt, "ops/ci/test-validate-cronjob-timezone.sh"), w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "not a local file this check can read")
+		w.refused(t, w.wt, "rx bash ops/ci/test-validate-cronjob-timezone.sh",
+			"rx 'bash ops/ci/test-validate-orphan-gc-args.sh'")
+	})
+	t.Run("R2-4 a broken registry: process substitution and python -m", func(t *testing.T) {
+		broken := w.worktree(t, filepath.Join(w.tmp, "r2-4"), nil)
+		require.NoError(t, os.WriteFile(filepath.Join(broken, "ops/ci/mutant-consumers.json"), []byte("{"), 0o644))
+		w.tripwire(t, broken, "ops/ci/check")
+		w.refused(t, broken, "bash <(cat ops/ci/check)", "bash < <(cat ops/ci/check)",
+			"python3 -m tests.scripts.check", "python3 -c 'import tests.scripts.check'")
+		w.allowed(t, broken, "git status", "cat ops/ci/check")
+	})
+	t.Run("R2-8 a printed module name is data; an imported one is not", func(t *testing.T) {
+		w.allowed(t, w.wt, `python3 -c 'import json; print("tests.scripts.test_prod_release")'`)
+		w.refused(t, w.wt, `python3 -c 'from tests.scripts import test_prod_release'`,
+			"python3 -c 'import os\nimport tests.scripts.test_prod_release as t'")
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})
@@ -599,10 +676,11 @@ func TestGuardRegistryNotOverBlocked(t *testing.T) {
 	t.Parallel()
 	w := newRegWorld(t)
 	w.allowed(t, w.wt,
-		// data consumers whose bytes match their reviewed sha256
+		// data consumers whose registered file's bytes match their reviewed sha256, run here (through
+		// rx or ssh their bytes are on another host and unverifiable: see TestGuardRegistryReviewP1)
 		"bash ops/ci/test-validate-coversion-manifests.sh",
-		"rx bash ops/ci/test-validate-cronjob-timezone.sh",
-		"rx 'bash ops/ci/test-validate-orphan-gc-args.sh'",
+		"bash ops/ci/test-validate-cronjob-timezone.sh",
+		"./ops/ci/test-validate-orphan-gc-args.sh",
 		"rx python3 -m pytest -q tests/scripts/test_go_cache_contract.py",
 		// pytest consumers under pytest: the conftest and builder fences hold there
 		"rx python3 -m pytest tests/scripts/test_prod_release.py",
@@ -635,7 +713,7 @@ func TestGuardRegistryDataPin(t *testing.T) {
 	w := newRegWorld(t)
 	stale := filepath.Join(w.wt, "ops/ci/test-validate-cronjob-timezone.sh")
 	require.NoError(t, os.WriteFile(stale, []byte("#!/bin/sh\n# edited after review\n"), 0o755))
-	code, stderr := w.judge(t, "rx bash ops/ci/test-validate-cronjob-timezone.sh", w.wt)
+	code, stderr := w.judge(t, "bash ops/ci/test-validate-cronjob-timezone.sh", w.wt)
 	assert.Equal(t, 2, code)
 	assert.Contains(t, stderr, "registered as data, but its classification is UNVERIFIED:")
 	assert.Contains(t, stderr, "test-validate-cronjob-timezone.sh hashes to")
@@ -836,6 +914,41 @@ func last(reg map[string]any) map[string]any {
 		}
 	}
 	panic("the fixture has no runner-mutated entry")
+}
+
+// The guard's own deadline (review 2, finding 6): a DeadlineReached raised inside the Python
+// grammar check, whose broad `except Exception` fallback once could swallow it, still refuses;
+// and a judgement that finished past the deadline refuses. Neither needs a slow file system: the
+// deadline is set to 0 and the grammar check is replaced, in a process of the test's own.
+func TestGuardRegistryDeadline(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	prog := `
+import contextlib, importlib.util, io, json, sys
+spec = importlib.util.spec_from_file_location("guard", sys.argv[1])
+g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
+def run(cmd):
+    g.REG = None
+    err = io.StringIO()
+    sys.stdin = io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": sys.argv[2]}))
+    with contextlib.redirect_stderr(err):
+        code = g.main()
+    return code, err.getvalue()
+def raise_deadline(code):
+    raise g.DeadlineReached("injected")
+g._python_reads_only = raise_deadline
+code, err = run("python3 -I -c 'import json; print(1)'")
+print(code, "did not judge this command in time" in err)
+g._python_reads_only = lambda code: True
+g.HOOK_DEADLINE_S = 0
+code, err = run("git status")
+print(code, "did not judge this command in time" in err)
+`
+	cmd := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "guard-hook.py"), w.wt)
+	cmd.Env = w.env()
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, "2 True\n2 True\n", string(out))
 }
 
 // Inside a txe worktree the guard is never laxer than before: every case the pinned guard's tables
