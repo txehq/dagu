@@ -1756,8 +1756,12 @@ class Judge:
         """The file `name` runs as on PATH: the command's own PATH (a `PATH=...` assignment, its
         $PATH expanded from the environment) or the hook's, searched in order; None if none."""
         env_path = os.environ.get("PATH", "")
-        value = {**self.outer, **self.vars}.get("PATH", env_path)
+        # The effective PATH: an `env PATH=...` wrapper assignment wins over the shell's (review 8).
+        assigned = dict(n.partition("=")[::2] for n in self.env_assigned_names)
+        value = assigned.get("PATH", {**self.outer, **self.vars}.get("PATH", env_path))
         value = re.sub(r"\$\{?PATH\}?", lambda _: env_path, value)
+        home = os.path.expanduser("~")
+        value = re.sub(r"\$\{?HOME\}?", lambda _: home, value)
         for d in value.split(":"):
             d = os.path.expanduser(d) if d else "."
             if not os.path.isabs(d) and REG is not None:
@@ -1884,9 +1888,11 @@ class Judge:
 
         if prog in ("export", "declare", "typeset", "readonly", "local"):
             opts = [a.text for a in args if a.text[:1] in "-+" and not a.text.startswith("--")]
-            if any(set(o[1:]) & set("pfF") for o in opts if o.startswith("-")):
-                # -p displays, -f/-F name functions: a query or a function, not a variable
-                # assignment (`declare -p MUTATE_SANDBOXED` is a read; review 7).
+            if prog in ("declare", "typeset", "local") and any("p" in o[1:] for o in opts if o.startswith("-")) \
+                    and not any("=" in a.text for a in args if a.text[:1] not in "-+"):
+                # declare/typeset/local -p with no assignment only displays (`declare -p
+                # MUTATE_SANDBOXED` is a read; review 7). export/readonly -p, -f and -F keep their
+                # destinations (security review of 0aea2a651).
                 return []
             dests = [a for a in args if a.text[:1] not in "-+"]
             values = [a.text.partition("=")[2] for a in dests if "=" in a.text]
@@ -2633,7 +2639,8 @@ def remote_reads_stdin(remote: str):
         for n, word in enumerate(raw):
             if base(word) != "env":
                 continue
-            for m in range(n + 1, len(raw)):
+            m = n + 1
+            while m < len(raw):
                 t = raw[m]
                 if not t.startswith("-") or t == "-":
                     break
@@ -2646,6 +2653,9 @@ def remote_reads_stdin(remote: str):
                 elif k is not None and t[k] == "S":
                     payload, rest = t[k + 1:], raw[m + 1:]
                 else:
+                    # -u NAME, -C DIR, -P PATH with the value in the next word: skip it, so a later
+                    # -S is still found (security review of 0aea2a651).
+                    m += 2 if (k is not None and k == len(t) - 1) or t in ("--unset", "--chdir") else 1
                     continue
                 inner = remote_reads_stdin(" ".join([payload] + [shlex.quote(x) for x in rest]))
                 if inner is not None:
@@ -2683,17 +2693,31 @@ def remote_reads_stdin(remote: str):
                     if shell and ch == "c":
                         # `bash -c 'python3 -'`: the code itself may start an interpreter that reads
                         # ssh's forwarded stdin (review 6). Judge the payload the same way.
-                        # Which word is the code depends on option values (-o, clustered -co, `-`,
-                        # `--`), so EVERY operand after -c is judged as code, and any that reads
-                        # stdin counts; none at all means a shell reads stdin (fail closed;
-                        # security review of 7bd3f4f89).
-                        operands = [b for b in args[j + 1:] if b and not (b[:1] in "-+" and len(b) > 1)]
-                        if not operands:
+                        # bash's grammar for the code: options continue after -c; every o/O letter
+                        # (in the -c cluster too: -co) takes the next word in turn; `-` or `--`
+                        # ends the options; the FIRST other word is the code, and $0 and the rest
+                        # after it are data (review 8: `bash -c 'cat' bash` only reads). No code
+                        # word at all: a shell reads stdin (fail closed).
+                        pending = sum(1 for ch in a[n + 1:] if ch in "oO")
+                        payload, q = None, j + 1
+                        while q < len(args):
+                            b = args[q]
+                            if pending:
+                                pending -= 1
+                            elif b in ("-", "--"):
+                                payload = args[q + 1] if q + 1 < len(args) else None
+                                break
+                            elif b[:1] in "-+" and len(b) > 1:
+                                pending += sum(1 for ch in b[1:] if ch in "oO")
+                            else:
+                                payload = b
+                                break
+                            q += 1
+                        if payload is None:
                             return "shell"
-                        for payload in operands:
-                            inner = remote_reads_stdin(payload)
-                            if inner is not None:
-                                return inner
+                        inner = remote_reads_stdin(payload) if payload else None
+                        if inner is not None:
+                            return inner
                     break
                 if shell and ch == "s":
                     from_stdin = True

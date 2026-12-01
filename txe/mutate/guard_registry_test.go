@@ -920,6 +920,29 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 			`ssh remote-dev "bash -co pipefail 'python3 -'" < tests/scripts/test_prod_release.py`,
 		)
 	})
+	// The independent review of 0aea2a651 (review/codex-review-8.md, the PR's first head) and the
+	// automated review of it, one regression each.
+	t.Run("R8-1 env PATH= decides the bare name's lookup", func(t *testing.T) {
+		bin := filepath.Join(w.tmp, "review8-bin")
+		require.NoError(t, os.MkdirAll(bin, 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh"), filepath.Join(bin, "runme")))
+		code, stderr := w.judge(t, "env PATH="+bin+":$PATH runme", w.wt)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "suite alertmanager-apply")
+	})
+	t.Run("R8-2 ssh stdin through env -u NAME -S", func(t *testing.T) {
+		w.refused(t, w.wt, `ssh remote-dev "env -u FOO -S 'python3 -'" < tests/scripts/test_prod_release.py`)
+	})
+	t.Run("R8-3 bash -c's code is its first operand; $0 and later words are data", func(t *testing.T) {
+		w.allowed(t, w.wt, `ssh remote-dev "bash -c 'cat' bash" < ops/ci/test-apply-prod-alertmanager.sh`)
+		w.refused(t, w.wt,
+			`ssh remote-dev "bash -c 'bash -s' cat" < ops/ci/test-apply-prod-alertmanager.sh`,
+			`ssh remote-dev "bash -c -- 'python3 -'" < tests/scripts/test_prod_release.py`,
+		)
+	})
+	t.Run("S8 export -p still assigns; declare -p with an assignment still assigns", func(t *testing.T) {
+		w.refused(t, w.wt, "export -p MUTATE_SANDBOXED=1", "declare -p MUTATE_SANDBOXED=1")
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})
