@@ -693,6 +693,12 @@ and process substitution, redirections, here-documents) and judges only what wou
       - a relative path after a directory change (`cd`, `pushd`, `-C`);
     - **a symlink to a consumer** under another name, from any repository, and a Python module path
       whose last component is a consumer's `<name>.py` (`python3 -m`, `runpy`, an import);
+    - **a relative word after a directory change** (TXE-9363). After `cd DIR`, `pushd DIR` or
+      `env -C DIR` (`--chdir`, `-iC`), a relative word is resolved from DIR as well as from the
+      hook's cwd, so `cd ops/ci && bash runme` sees the symlink `runme`'s consumer. DIR is read
+      quote-removed, from the cwd and from every directory changed into before it (`cd ops && cd ci`).
+      Its worktree's registry is read too (`env -C '/tmp/a b/txe' bash ops/ci/<consumer>` from
+      another repository). The record over-approximates: a `cd` inside a subshell still counts;
     - **a command that may set `MUTATE_SANDBOXED` at execution time.** That covers a shell
       assignment, `export`/`declare`/`readonly`/`local`/`read`/`getopts`/`mapfile`/`printf -v` naming
       it, and a `${MUTATE_SANDBOXED:=...}` expansion or arithmetic assignment (`(( ))`, `$(( ))`,
@@ -708,7 +714,9 @@ and process substitution, redirections, here-documents) and judges only what wou
     - missing with the machinery present;
     - unreadable, a FIFO or over 4 MiB (it is read without blocking or following a symlink);
     - not JSON, or with a duplicate key or an unknown kind;
-    - failing the shape check.
+    - failing the shape check, including a value of the wrong JSON type (an array or object where a
+      string belongs). Any malformed value is this case, never an error that refuses every command
+      (TXE-9363).
 
     Commands that run no script still pass, so the registry can be restored. Every word of the
     command is resolved, with no cap. The whole judgement runs under the hook's own 7 s deadline,
@@ -729,6 +737,10 @@ and process substitution, redirections, here-documents) and judges only what wou
     - a brace expansion that yields it: `bash ops/ci/test-apply-prod-{alertmanager,x}.sh`;
     - a function or alias defined in an EARLIER call: `t() { bash ops/ci/test-apply-prod-alertmanager.sh; }` in one call, then `t` in the next. Each call is judged alone;
     - a renamed copy: `cp ops/ci/test-apply-prod-alertmanager.sh /tmp/t.sh && bash /tmp/t.sh`;
+    - a directory change by any other program's option (`sudo -D ops/ci bash runme`,
+      `git -C`, `make -C`), or into a directory made or named at run time (`cd "$d"`), then a
+      differently named symlink run by a relative path. The consumer's own name is still refused
+      there, by basename;
     - a consumer run from inside another script, a Makefile target or a git hook: `make check`;
     - a program the guard does not know that runs its arguments: `mytool bash <consumer>`,
       `orca terminal send --text '...'`, `tmux send-keys '...'`, `docker exec`, `kubectl exec`;
