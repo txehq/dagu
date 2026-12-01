@@ -757,6 +757,10 @@ and process substitution, redirections, here-documents) and judges only what wou
     - interpreter code that names `MUTATE_SANDBOXED` outside `python3 -I`'s read-only grammar
       (`node -e 'console.log("MUTATE_SANDBOXED")'`);
     - `bash -n <consumer>`;
+    - an arithmetic body that STARTS with a word containing `MUTATE_` (`(( MUTATE_SANDBOXED == 1 ))`,
+      `$(( ++MUTATE_SANDBOXED_COUNT ))`). This is pre-existing, not from this change: the reader
+      also reads the body as commands, and the name rule refuses `MUTATE...` as a program, as the
+      guard did before TXE-9350;
     - a registered DATA consumer run through `rx` or `ssh` (its bytes are remote);
     - a data consumer run by a relative path in a command that mentions `cd`, `pushd` or `-C`
       anywhere;

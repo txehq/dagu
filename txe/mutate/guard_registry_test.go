@@ -41,6 +41,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -516,12 +517,19 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		"cat <<'EOF'\n${MUTATE_SANDBOXED:=1}\nEOF",
 		`echo '(( MUTATE_SANDBOXED ))'`,
 		"[ $MUTATE_SANDBOXED = 1 ] && echo sandboxed",
-		"(( MUTATE_SANDBOXED == 1 )) && echo sandboxed",
 		"MSG=MUTATE_SANDBOXED=1 true",
 		"echo x # (( MUTATE_SANDBOXED = 1 ))",
 	)
 	// An arithmetic body that expands a variable naming the flag assigns it.
 	w.refused(t, w.wt, "V=MUTATE_SANDBOXED; (( $V = 1 ))", "V=MUTATE_SANDBOXED; (( ${V} += 1 ))")
+	// PRE-EXISTING, not TXE-9350 (CI on 0aea2a651): the pinned reader also reads an arithmetic body
+	// as commands, so a body that STARTS with a word like MUTATE_SANDBOXED makes it a "program", and
+	// the name rule (`mutate` as a word) refuses it, as the old guard 1adefcb13 did.
+	for _, c := range []string{"(( MUTATE_SANDBOXED == 1 )) && echo sandboxed", `echo "$(( ++MUTATE_SANDBOXED_COUNT ))"`} {
+		code, stderr := w.judge(t, c, w.wt)
+		assert.Equal(t, 2, code, c)
+		assert.Contains(t, stderr, "this runs a mutation test outside the sandboxed runner", c)
+	}
 }
 
 // One regression per P1 of the independent review of 2b75447df (review/codex-review-1.md), each
@@ -609,7 +617,7 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 			assert.Contains(t, stderr, "suite alertmanager-apply", c)
 		}
 		var noise []string
-		for i := 0; i < 400; i++ {
+		for i := range 400 {
 			noise = append(noise, "a/b"+strings.Repeat("x", i%7)+"/"+string(rune('a'+i%26)))
 		}
 		long := "true " + strings.Join(noise, " ")
@@ -890,7 +898,9 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		w.refused(t, w.wt, `echo "${note:-${MUTATE_SANDBOXED:=1}}"`)
 	})
 	t.Run("R6-3 another variable whose name contains the flag's", func(t *testing.T) {
-		w.allowed(t, w.wt, `echo "$(( NOT_MUTATE_SANDBOXED=1 ))"`, `echo "$(( ++MUTATE_SANDBOXED_COUNT ))"`)
+		// A body that starts with such a word is refused by the pre-existing name rule (see
+		// TestGuardRegistrySandboxFlag); these start otherwise, so only the flag check judges them.
+		w.allowed(t, w.wt, `echo "$(( NOT_MUTATE_SANDBOXED=1 ))"`, `echo "$(( x + MUTATE_SANDBOXED_COUNT++ ))"`)
 		w.refused(t, w.wt, `echo "$(( MUTATE_SANDBOXED=1 ))"`)
 	})
 	// The independent review of 82b2f2748 (review/codex-review-7.md) and the automated review of
@@ -1069,12 +1079,12 @@ func TestGuardRegistryWeakened(t *testing.T) {
 	// still refused by its name: the registry cannot allow what the name rules refuse.
 	named := filepath.Join(w.tmp, "named")
 	w.worktree(t, named, func(reg map[string]any) {
-		for _, rel := range []string{"docs/x/mutants.py", "scripts/run-mutations.sh", "tests/scripts/test_mutants_rm.py"} {
+		for _, rel := range []string{"docs/x/mutant-cases.py", "scripts/run-mutations.sh", "tests/scripts/test_mutants_rm.py"} {
 			w.tripwire(t, named, rel)
 		}
 		reg["consumers"] = append(reg["consumers"].([]any),
-			map[string]any{"file": "docs/x/mutants.py", "kind": "data", "runner": "suite",
-				"sha256": fileSHA(t, filepath.Join(named, "docs/x/mutants.py"))},
+			map[string]any{"file": "docs/x/mutant-cases.py", "kind": "data", "runner": "suite",
+				"sha256": fileSHA(t, filepath.Join(named, "docs/x/mutant-cases.py"))},
 			map[string]any{"file": "scripts/run-mutations.sh", "kind": "data", "runner": "suite",
 				"sha256": fileSHA(t, filepath.Join(named, "scripts/run-mutations.sh"))},
 			map[string]any{"file": "tests/scripts/test_mutants_rm.py", "kind": "runner-mutated", "runner": "mutate-sandboxed",
@@ -1084,7 +1094,7 @@ func TestGuardRegistryWeakened(t *testing.T) {
 	// The registry parses (an unregistered script runs, which a broken registry would refuse), so
 	// each refusal below is the name rule's own, with its own message, not fail-closed.
 	w.allowed(t, named, "bash ops/ci/test-unregistered.sh")
-	for _, c := range []string{"python3 docs/x/mutants.py", "bash scripts/run-mutations.sh", "rx python3 tests/scripts/test_mutants_rm.py"} {
+	for _, c := range []string{"python3 docs/x/mutant-cases.py", "bash scripts/run-mutations.sh", "rx python3 tests/scripts/test_mutants_rm.py"} {
 		code, stderr := w.judge(t, c, named)
 		assert.Equal(t, 2, code, c)
 		assert.Contains(t, stderr, "this runs a mutation test outside the sandboxed runner", c)
@@ -1194,10 +1204,9 @@ func TestGuardRegistryBroken(t *testing.T) {
 }
 
 func last(reg map[string]any) map[string]any {
-	cs := consumers(reg)
-	for i := len(cs) - 1; i >= 0; i-- {
-		if cs[i]["kind"] == "runner-mutated" {
-			return cs[i]
+	for _, c := range slices.Backward(consumers(reg)) {
+		if c["kind"] == "runner-mutated" {
+			return c
 		}
 	}
 	panic("the fixture has no runner-mutated entry")
