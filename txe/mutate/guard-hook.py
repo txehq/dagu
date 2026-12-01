@@ -380,6 +380,16 @@ def load_registry(path: str) -> dict:
         raise
     except (OSError, ValueError, UnicodeDecodeError) as e:
         raise RegistryError(f"{type(e).__name__}: {e}") from None
+    try:
+        return _validated(path, data)
+    except (TypeError, AttributeError, KeyError, ValueError) as e:
+        # TXE-9363 (connector P2 on PR 322): a malformed value that a check below did not foresee is
+        # a registry that cannot be read, judged as one (script runs refused, `git status` allowed),
+        # never an exception that reaches main() and refuses every command in the worktree.
+        raise RegistryError(f"malformed ({type(e).__name__}: {e})") from None
+
+
+def _validated(path: str, data) -> dict:
     if not isinstance(data, dict) or data.get("version") != 1:
         raise RegistryError("not an object with version 1")
     suites, consumers = data.get("suites"), data.get("consumers")
@@ -397,11 +407,13 @@ def load_registry(path: str) -> dict:
         if not isinstance(f, str) or not f or f.startswith("/") or ".." in f.split("/") or f in files:
             raise RegistryError(f"consumer {f!r}: missing, absolute, escaping or repeated file")
         files.add(f)
-        kind = c.get("kind")
-        if kind not in KIND_RUNNERS or c.get("runner") not in KIND_RUNNERS[kind]:
-            raise RegistryError(f"consumer {f}: kind {kind!r} with runner {c.get('runner')!r} is not one this guard knows")
-        if kind in EXEC_KINDS and c["runner"] in ("suite", "pytest") and c.get("suite") not in suites:
-            raise RegistryError(f"consumer {f}: suite {c.get('suite')!r} is not in suites")
+        # Strings first: an array or object is unhashable, and a membership test on it would raise.
+        kind, runner, suite = c.get("kind"), c.get("runner"), c.get("suite")
+        if (not isinstance(kind, str) or not isinstance(runner, str)
+                or kind not in KIND_RUNNERS or runner not in KIND_RUNNERS[kind]):
+            raise RegistryError(f"consumer {f}: kind {kind!r} with runner {runner!r} is not one this guard knows")
+        if kind in EXEC_KINDS and runner in ("suite", "pytest") and (not isinstance(suite, str) or suite not in suites):
+            raise RegistryError(f"consumer {f}: suite {suite!r} is not in suites")
         if kind in ("data", "runner-mutated") and not SHA256_HEX.match(str(c.get("sha256", ""))):
             raise RegistryError(f"consumer {f}: a {kind} entry without its reviewed sha256")
         if kind == "runner-mutated":
@@ -414,6 +426,24 @@ def load_registry(path: str) -> dict:
                                for s in subjects)):
                 raise RegistryError(f"consumer {f}: runner-mutated subjects must be relative paths")
     return {"path": path, "suites": dict(suites), "consumers": consumers}
+
+
+def env_chdir_value(t: str, words: list, i: int) -> str:
+    """The DIR an env option word words[i] (text t) changes into: `--chdir DIR`, `--chdir=DIR`,
+    `-C DIR`, `-CDIR`, or a cluster whose first value-taking letter is C (`-iC DIR`, `-iCDIR`);
+    "" when it sets none (`-uC` takes C as -u's NAME)."""
+    def following() -> str:
+        return words[i + 1].text if i + 1 < len(words) else ""
+    if t == "--chdir":
+        return following()
+    if t.startswith("--chdir="):
+        return t.split("=", 1)[1]
+    if not t.startswith("-") or t.startswith("--"):
+        return ""
+    k = next((n for n in range(1, len(t)) if t[n] in "uCPS"), None)
+    if k is None or t[k] != "C":
+        return ""
+    return following() if k == len(t) - 1 else t[k + 1:]
 
 
 def worktree_root(path: str):
@@ -443,6 +473,7 @@ class Registries:
         self.launcher_problems = []
         self.flag_set = False
         self.note = ""
+        self.dirs = []  # directories the command changes into (cd, pushd, env -C), as parsed: chdir()
         home = os.path.expanduser("~")
         cwd_root = worktree_root(cwd)
         roots = [cwd_root] if cwd_root else []
@@ -524,9 +555,10 @@ class Registries:
         if r:
             self.add_root(r)
 
-    def resolve(self, text: str):
-        """The local path a word names, or None when its bytes are not a local file this hook can
-        read: a `rev:path`, or any word judged inside an ssh command (a remote path)."""
+    def resolve(self, text: str, within: str = ""):
+        """The local path a word names (a relative one from `within`, by default the hook's cwd), or
+        None when its bytes are not a local file this hook can read: a `rev:path`, or any word judged
+        inside an ssh command (a remote path)."""
         if REMOTE_DEPTH[0] > 0 or not text:
             return None
         if re.match(r"^[\w.^~/-]*[^/]:", text) and not text.startswith(("/", "./", "../", "~/")):
@@ -535,17 +567,49 @@ class Registries:
         t = re.sub(r"^\$\{?HOME\}?/", self.home + "/", t)
         # NOT normpath: `jump/../x` must follow the symlink `jump` before `..`, as the kernel does.
         # os.path.realpath (in target()) resolves component by component.
-        return t if os.path.isabs(t) else os.path.join(self.cwd, t)
+        return t if os.path.isabs(t) else os.path.join(within or self.cwd, t)
+
+    def elsewhere(self, text: str) -> list:
+        """The other paths a relative word may name once the command has changed directory: the
+        word resolved from each directory chdir() recorded. Empty for an absolute word."""
+        path = self.resolve(text)
+        if path is None:
+            return []
+        return [p for p in dict.fromkeys(self.resolve(text, d) for d in self.dirs) if p and p != path]
+
+    def chdir(self, target: str):
+        """The command changes into `target` (a quote-removed `cd`/`pushd` operand or `env -C`
+        value). A relative data path after this cannot be identified; the directory's worktree
+        registry is read; and later relative words are also resolved from it (TXE-9363, connector
+        P2s on PR 322: `cd ops/ci && bash runme`, `env -C '/tmp/a b/txe' bash ops/ci/t.sh`). The
+        directory is judged as named, from the hook's cwd and from every directory recorded before
+        it (`cd ops && cd ci`), so the record over-approximates and never narrows."""
+        self.cwd_changes = True
+        if not target or target == "-":
+            return
+        path = self.resolve(target)
+        for p in ([path] if path else []) + self.elsewhere(target):
+            if os.path.isdir(p):
+                real = os.path.realpath(p)
+                if real not in self.dirs:
+                    self.dirs.append(real)
+                self.discover(os.path.join(real, "."))
 
     def target(self, text: str):
         """(names, path, real): the basenames a word may run under (its own, and its symlink
-        target's), its resolved local path (None when unknown) and that path's realpath (None when
-        no such local file)."""
+        target's, from the hook's cwd and from every directory the command changed into), its
+        resolved local path from the hook's cwd (None when unknown) and that path's realpath (None
+        when no such local file)."""
         names, path = {base(text)}, self.resolve(text)
         real = os.path.realpath(path) if path and os.path.lexists(path) else None
         if real:
             names.add(os.path.basename(real))
             self.discover(real)
+        for alt in self.elsewhere(text):
+            if os.path.lexists(alt):
+                alt_real = os.path.realpath(alt)
+                names.add(os.path.basename(alt_real))
+                self.discover(alt_real)
         return names, path, real
 
     def data_unverified(self, name: str, text: str, path, real) -> list:
@@ -1731,13 +1795,9 @@ class Judge:
             if self.names_flag_target(prog, words[i + 1:]):
                 return True
             if prog in ("cd", "pushd", "popd") and REG is not None:
-                REG.cwd_changes = True  # a relative data path after this cannot be identified
                 # The target, quote-removed (`cd '/tmp/a b/txe'`), names a worktree whose registry
-                # judges what runs next (connector P2 on PR 322).
-                target = next((w.text for w in words[i + 1:] if not w.text.startswith("-")), "")
-                path = REG.resolve(target) if target else None
-                if path and os.path.isdir(path):
-                    REG.discover(os.path.join(os.path.realpath(path), "."))
+                # judges what runs next, and the directory relative words run from (Registries.chdir).
+                REG.chdir(next((w.text for w in words[i + 1:] if not w.text.startswith("-")), ""))
             if prog == "let" and any(ARITH_SET.search(a.text) for a in words[i + 1:]):
                 if REG is not None:
                     REG.flag_set = True  # let evaluates its words as arithmetic
@@ -1800,6 +1860,7 @@ class Judge:
             if prog == "env" and REG is not None and (t == "--chdir" or t.startswith("--chdir=") or (
                     t.startswith("-") and not t.startswith("--") and "C" in t[1:])):  # -C, -iC DIR
                 REG.cwd_changes = True  # env -C DIR: the wrapped command runs elsewhere (parsed form)
+                REG.chdir(env_chdir_value(t, words, i))  # TXE-9363: its decoded DIR, as cd's
             # env's short options, clustered or not, through one decoder (review 5): the first
             # value-taking letter (u, C, P, S) takes the rest of the cluster, or the next word.
             k = next((n for n in range(1, len(t)) if t[n] in "uCPS"), None) \

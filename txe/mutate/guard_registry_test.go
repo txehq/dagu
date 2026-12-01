@@ -979,6 +979,46 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 	})
 }
 
+// TXE-9363: the connector's P2s on PR 322 at 7667dbe15. A directory the command changes into is
+// where its later relative words run from, and its worktree's registry judges them.
+func TestGuardRegistryDirectoryChanges(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	// A differently named symlink to a registered consumer, beside it.
+	require.NoError(t, os.Symlink("test-apply-prod-alertmanager.sh", filepath.Join(w.wt, "ops/ci/runme")))
+	require.NoError(t, os.MkdirAll(filepath.Join(w.wt, "docs"), 0o755))
+	t.Run("P2-a a relative symlink operand after a directory change", func(t *testing.T) {
+		w.refused(t, w.wt,
+			"bash ops/ci/runme", // no directory change: refused before TXE-9363 too
+			"cd ops/ci && bash runme",
+			"cd ops/ci && ./runme",
+			"cd ops/ci; sh runme",
+			"pushd ops/ci >/dev/null && bash runme",
+			"cd ops && cd ci && bash runme",
+			"cd 'ops/ci' && bash ./runme",
+			"env -C ops/ci bash runme",
+			"env --chdir=ops/ci ./runme",
+		)
+		// The directory change alone, or a read of the link, runs nothing.
+		w.allowed(t, w.wt, "cd ops/ci && ls -l runme", "cd ops/ci && git status", "cd docs && ls")
+	})
+	t.Run("P2-c env -C into a spaced worktree path finds its registry", func(t *testing.T) {
+		spaced := w.worktree(t, filepath.Join(w.tmp, "space dir", "txe"), nil)
+		for _, c := range []string{
+			"env -C '" + spaced + "' bash ops/ci/test-apply-prod-alertmanager.sh",
+			"env -C'" + spaced + "' bash ops/ci/test-apply-prod-alertmanager.sh",
+			"env --chdir '" + spaced + "' bash ops/ci/test-apply-prod-alertmanager.sh",
+			"env --chdir='" + spaced + "' bash ops/ci/test-apply-prod-alertmanager.sh",
+			"env -iC '" + spaced + "' bash ops/ci/test-apply-prod-alertmanager.sh",
+		} {
+			code, stderr := w.judge(t, c, w.other)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "suite alertmanager-apply", c)
+		}
+		w.allowed(t, w.other, "env -C '"+spaced+"' git status", "env -C '"+spaced+"' ls ops/ci")
+	})
+}
+
 func TestGuardRegistryNotOverBlocked(t *testing.T) {
 	t.Parallel()
 	w := newRegWorld(t)
@@ -1128,10 +1168,24 @@ func TestGuardRegistryBroken(t *testing.T) {
 	original, err := os.ReadFile(filepath.Join("testdata", "registry", "mutant-consumers.json"))
 	require.NoError(t, err)
 	edits := map[string]func(map[string]any){
-		"version 2":                 func(r map[string]any) { r["version"] = 2 },
-		"no consumers":              func(r map[string]any) { r["consumers"] = []any{} },
-		"no suites":                 func(r map[string]any) { r["suites"] = map[string]any{} },
-		"unknown kind":              func(r map[string]any) { consumers(r)[0]["kind"] = "future-kind" },
+		"version 2":    func(r map[string]any) { r["version"] = 2 },
+		"no consumers": func(r map[string]any) { r["consumers"] = []any{} },
+		"no suites":    func(r map[string]any) { r["suites"] = map[string]any{} },
+		"unknown kind": func(r map[string]any) { consumers(r)[0]["kind"] = "future-kind" },
+		// TXE-9363 (connector P2 on PR 322): an unhashable value once raised TypeError past
+		// add_root(), and main() then refused every command, `git status` included.
+		"kind is an array":   func(r map[string]any) { consumers(r)[0]["kind"] = []any{} },
+		"kind is an object":  func(r map[string]any) { consumers(r)[0]["kind"] = map[string]any{"code": true} },
+		"runner is an array": func(r map[string]any) { consumers(r)[0]["runner"] = []any{"suite"} },
+		"suite is an array": func(r map[string]any) {
+			for _, c := range consumers(r) {
+				if c["runner"] == "suite" {
+					c["suite"] = []any{c["suite"]}
+					return
+				}
+			}
+			panic("the fixture has no suite-run consumer")
+		},
 		"runner-mutated bad runner": func(r map[string]any) { last(r)["runner"] = "suite" },
 		"runner-mutated bad node":   func(r map[string]any) { last(r)["nodes"] = []any{"other.py::test_x"} },
 		"runner-mutated dup node": func(r map[string]any) {
