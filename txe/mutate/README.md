@@ -736,7 +736,13 @@ and process substitution, redirections, here-documents) and judges only what wou
       data-pin exemption depends on seeing the directory change);
     - a registry weakened in every copy read (`TestGuardRegistryWeakened` pins this);
     - the trust bit set by code the guard cannot read: a script file that sets it, or a variable
-      name built at run time.
+      name built at run time;
+    - the trust bit set through an arithmetic context the parser does not record, all deliberate
+      constructions rather than ordinary use: `echo $[MUTATE_SANDBOXED=1]` (deprecated syntax),
+      `for ((MUTATE_SANDBOXED=1; 0; )); do :; done`, `[[ MUTATE_SANDBOXED=1 -eq 1 ]]`, an
+      indirect `V=MUTATE_SANDBOXED; : ${!V:=1}`, and `unset 'a[MUTATE_SANDBOXED=1]'`.
+      Consequence: a later command in the same call sees the flag set. The sandbox's other fixed
+      facts (cwd `/work/src`, TMPDIR `/work/sandbox/`) are still required by txe's conftest.
 
     CI's `mutant-consumers-check.py` remains the backstop for what runs in CI.
   - **Refused although harmless (known false positives):**
