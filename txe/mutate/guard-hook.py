@@ -188,6 +188,11 @@ REASON = ("Refused: this runs a mutation test outside the sandboxed runner. A mu
 # that EXECUTES (a program, an interpreter's script operand, `source`, a shell's stdin, a process
 # substitution, code that may run a file). Reading one (cat, grep, git diff, shasum) stays data.
 #
+# SCOPE (root's ruling, 2026-12-01): prevent ACCIDENTAL plain execution of a registered consumer
+# through the ordinary shell, wrapper and path forms agents type, including the quoting tools
+# generate ('\'' and $'...'). This is NOT an adversarial security boundary: dynamic or
+# obfuscated forms are documented limits in README.md ("txe's mutant-consumer registry").
+#
 # THE REGISTRY IS A HEURISTIC INPUT, NOT AUTHENTICATED ENFORCEMENT. It is a mutable file in the
 # worktree being judged, and consumers are matched by basename. A branch can drop or reclassify an
 # entry; a renamed copy matches nothing. It only ever ADDS refusals: nothing in it can allow a
@@ -246,9 +251,12 @@ REASON = ("Refused: this runs a mutation test outside the sandboxed runner. A mu
 #
 # MUTATE_SANDBOXED is the pinned runner's trust bit, set inside its container. A command that may
 # set it at execution time is refused (root's ruling D3):
-# - shell: an assignment (`VAR=`, `env`, `sudo`), any of export, declare, typeset, readonly, local,
-#   read, getopts, mapfile or `printf -v` naming it (with or without `=`), and a
-#   `${MUTATE_SANDBOXED=...}` or `:=` expansion anywhere, also inside bash -c, eval, rx or ssh;
+# - shell: an assignment (`VAR=`, `NAME[i]=`, `env`, `sudo`); any of export, declare, typeset,
+#   readonly, local, read, getopts, mapfile or `printf -v` whose DESTINATION is it (a nameref value,
+#   a declare -i value or a subscript naming it too); a `${MUTATE_SANDBOXED=...}`/`:=` expansion or
+#   an arithmetic assignment ((( )), $(( )), let, a subscript) in text the shell EXPANDS, as the
+#   parser reads it (not single quotes, a comment or a quoted here-document); also inside bash -c,
+#   eval, a backtick body, rx or ssh;
 # - interpreter code (python -c, node -e, perl -e, a here-document on stdin) that names it at all,
 #   or is given its name as an argument or variable value, unless python3 -I's read-only grammar
 #   clears the code. Enumerating mapping writes (`__setitem__`, `update`, ...) failed open, so
@@ -272,7 +280,12 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 SANDBOX_FLAG = "MUTATE_SANDBOXED"
 # Raw-text superset: also after a quote (`bash -c 'cd x && ...'`). The parser flags cd, pushd and
 # popd as programs at every nesting depth as well (Judge._program).
-CWD_CHANGE = re.compile(r"(?:^|[\s;&|(`{=])(?:cd|pushd|popd)(?=$|[\s;&|)`}])|(?:^|\s)(?:-C|--chdir)(?=$|[\s=])")
+# `$` in the prefix: locale quoting `$"cd"` normalizes to `$cd`. env's clustered `-iC DIR` too.
+# Runner options that run the command elsewhere count too (review 4): uv/poetry/pnpm `--directory`,
+# `--dir`, `--cwd`, `--workdir`, and find's `-execdir`/`-okdir`.
+CWD_CHANGE = re.compile(r"(?:^|[\s;&|(`{=$])(?:cd|pushd|popd)(?=$|[\s;&|)`}])"
+                        r"|(?:^|\s)(?:-C|--chdir|--directory|--dir|--cwd|--workdir|--work-dir|-execdir|-okdir)(?=$|[\s=])"
+                        r"|\benv\b[^;&|\n]*\s-[A-Za-z]*C")
 # A Python name or dotted module path, as code may import or run one.
 PY_DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 RX_NO_RUN = {"-h", "--help", "where", "sync", "status", "stop", "gc"}  # rx's own subcommands
@@ -285,11 +298,11 @@ FLAG_SETTERS = {"export", "declare", "typeset", "readonly", "local", "read", "ge
 # ${MUTATE_SANDBOXED=x} and ${MUTATE_SANDBOXED:=x} (also with a subscript) assign at expansion time,
 # in any word.
 SANDBOX_EXPANSION_SET = re.compile(r"\$\{\s*MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s*:?=")
-# Arithmetic evaluates assignments: (( X = 1 )), $(( X=1 )), let X=1, an array subscript
-# (a[X=1]=v), and declare -i's value. Any mention of the flag there refuses (raw text, quoting
-# ignored: a known false positive for such text in a message).
-SANDBOX_ARITHMETIC = re.compile(r"\(\([^)]*MUTATE_SANDBOXED|\blet\b[^;&|\n]*MUTATE_SANDBOXED"
-                                r"|\[[^\]\n]*MUTATE_SANDBOXED\s*(?:\[[^\]\n]*\])?\s*[-+*/%&|^]?(?:<<|>>)?=(?!=)")
+# Arithmetic that assigns the flag: `X = 1`, `X += 1`, `X <<= 1`, `X[i] = 1`, `X++`, `--X`; not a
+# comparison (==, !=, <=, >=). Read in arithmetic the shell performs ((( )), $(( )), let, a
+# subscript, declare -i's value), never in raw text.
+ARITH_SET = re.compile(r"MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
+                       r"|MUTATE_SANDBOXED\s*(?:\+\+|--)|(?:\+\+|--)\s*MUTATE_SANDBOXED")
 SUITE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA256_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
 LOCAL_FORM = ("~/.coding_global/bin/mutate-sandboxed [--mutants <list.json> | --diagnostic] --tree <dir> "
@@ -455,25 +468,43 @@ class Registries:
         if cwd_root is None:
             self.note = (f" The working directory {cwd} is in no git worktree, so the canonical clone's "
                          f"registry ({os.path.join(canonical, REGISTRY_REL)}) was read as well.")
-        for r in roots:
-            if not any(os.path.lexists(os.path.join(r, m)) for m in REGISTRY_MARKERS):
-                continue  # not a repository with the registry machinery
-            reg_path = os.path.join(r, REGISTRY_REL)
-            try:
-                self.loaded[r] = load_registry(reg_path)
-            except RegistryError as e:
-                self.errors.append((reg_path, str(e)))
         # basename -> [(entry, worktree root, registry path)]
         self.exec_index, self.data_index = {}, {}
-        for root, reg in self.loaded.items():
-            for c in reg["consumers"]:
-                name = os.path.basename(c["file"])
-                if c["kind"] in EXEC_KINDS:
-                    self.exec_index.setdefault(name, []).append((c, root, reg["path"]))
-                elif c["kind"] == "data":
-                    self.data_index.setdefault(name, []).append((c, root, reg["path"]))
-                # runner-mutated: validated above, authorizes and refuses nothing here
         self._verified = {}
+        self.seen_roots = set()
+        self.canonical = canonical
+        for r in roots:
+            self.add_root(r)
+
+    def add_root(self, r: str):
+        """Read worktree r's registry, once, if it has the registry machinery, and index it."""
+        if r in self.seen_roots:
+            return
+        self.seen_roots.add(r)
+        if not any(os.path.lexists(os.path.join(r, m)) for m in REGISTRY_MARKERS):
+            return  # not a repository with the registry machinery
+        reg_path = os.path.join(r, REGISTRY_REL)
+        try:
+            reg = self.loaded[r] = load_registry(reg_path)
+        except RegistryError as e:
+            self.errors.append((reg_path, str(e)))
+            return
+        for c in reg["consumers"]:
+            name = os.path.basename(c["file"])
+            if c["kind"] in EXEC_KINDS:
+                self.exec_index.setdefault(name, []).append((c, r, reg["path"]))
+            elif c["kind"] == "data":
+                self.data_index.setdefault(name, []).append((c, r, reg["path"]))
+            # runner-mutated: validated above, authorizes and refuses nothing here
+        self.add_root(self.canonical)  # a txe worktree is involved: the clone's copy is read too
+
+    def discover(self, real: str):
+        """TXE-9350 review 4: the worktree of a file a JUDGED word resolves to (after quote removal,
+        through symlinks), read when the raw-text pass missed it (`bash '/tmp/a b/runme'`)."""
+        d = os.path.dirname(real)
+        r = worktree_root(d) if d else None
+        if r:
+            self.add_root(r)
 
     def resolve(self, text: str):
         """The local path a word names, or None when its bytes are not a local file this hook can
@@ -496,6 +527,7 @@ class Registries:
         real = os.path.realpath(path) if path and os.path.lexists(path) else None
         if real:
             names.add(os.path.basename(real))
+            self.discover(real)
         return names, path, real
 
     def data_unverified(self, name: str, text: str, path, real) -> list:
@@ -685,6 +717,33 @@ class Parser:
         self.braces = []  # where each open `{ ...` group starts in self.cmds
         self.expansions = 0  # how many expansions have been read (Word.expanded compares counts)
         self.writes = []  # files output redirections write (`> x.go`, `>> x.py`, `&> x.sh`)
+        # TXE-9350: the text of every ${...} parameter expansion and (( ))/$(( )) arithmetic body
+        # this reader reads where the shell expands it (unquoted, double-quoted, an unquoted
+        # here-document, a backtick body), never inside single quotes, a comment or a quoted
+        # here-document. The trust-bit check reads these, not the raw command text.
+        self.params = []
+        self.ariths = []
+
+    def record(self, src: str, i: int):
+        """At `${` in src: record the expansion's text up to its matching `}`."""
+        depth, j = 0, i + 1
+        while j < len(src):
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        self.params.append(src[i:j + 1])
+
+    def adopt(self, p: "Parser"):
+        """Take a nested reader's findings."""
+        self.cmds.extend(p.cmds)
+        self.writes.extend(p.writes)
+        self.params.extend(p.params)
+        self.ariths.extend(p.ariths)
+        self.too_deep = self.too_deep or p.too_deep
 
     def parse(self) -> list:
         self.seq(None)
@@ -703,9 +762,7 @@ class Parser:
             return []
         p = Parser(src, self.depth + 1)
         found = p.parse()
-        self.too_deep = self.too_deep or p.too_deep
-        self.cmds.extend(found)
-        self.writes.extend(p.writes)
+        self.adopt(p)
         return found
 
     def seq(self, end):
@@ -844,9 +901,7 @@ class Parser:
             if not quoted:  # an unquoted body expands $(...) and backticks: those commands run
                 p = Parser(body, self.depth)
                 p.dquote(None)
-                self.cmds.extend(p.cmds)
-                self.writes.extend(p.writes)
-                self.too_deep = self.too_deep or p.too_deep
+                self.adopt(p)
         self.heredocs = []
 
     def arithmetic(self, opener: str):
@@ -866,6 +921,7 @@ class Parser:
         for _ in range(2):
             inner = inner.rstrip(" \t\n")
             inner = inner[:-1] if inner.endswith(")") else inner
+        self.ariths.append(inner)
         self.sub(inner)
 
     def word(self) -> Word:
@@ -886,16 +942,20 @@ class Parser:
                 w.text += s[self.i + 1:end]
                 self.i = end + 1
             elif s.startswith("$'", self.i):
-                # ANSI-C quoting: its escapes (\n, \x3b, ...) are not decoded here, so the text
-                # differs from what the program receives; counted as an expansion.
+                # ANSI-C quoting, which tools generate (bash's printf %q, for a newline): its
+                # escapes are decoded as bash decodes them (TXE-9350), so `bash -c $'x.sh\n'` names
+                # x.sh. Still counted as an expansion, so Python code in it is never cleared.
                 self.expansions += 1
                 self.i += 2
+                raw = ""
                 while self.i < len(s) and s[self.i] != "'":
                     if s[self.i] == "\\" and self.i + 1 < len(s):
+                        raw += s[self.i]
                         self.i += 1
-                    w.text += s[self.i]
+                    raw += s[self.i]
                     self.i += 1
                 self.i += 1
+                w.text += ansi_c_decode(raw)
             elif c == '"':
                 self.i += 1
                 w.text += self.dquote('"')
@@ -940,6 +1000,8 @@ class Parser:
             self.i = j + 1
             self.sub(inner)
             return ""
+        if s.startswith("${", self.i):
+            self.record(s, self.i)
         self.i += 1
         return "$"
 
@@ -962,9 +1024,52 @@ class Parser:
                     # "$NAME", "${X}", "$1", "$@" are copied as text but the shell replaces them:
                     # every unescaped $ counts as an expansion (TXE-8183).
                     self.expansions += 1
+                    if s.startswith("${", self.i):
+                        self.record(s, self.i)
                 text += c
                 self.i += 1
         return text
+
+
+ANSI_C_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
+                 "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def ansi_c_decode(raw: str) -> str:
+    """The text bash makes of a $'...' body: \\n \\t ... \\\\ \\' \\", \\NNN octal, \\xHH, \\uHHHH,
+    \\UHHHHHHHH and \\cX. An unknown escape keeps its backslash, as bash does."""
+    out, i, n = [], 0, len(raw)
+    while i < n:
+        c = raw[i]
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        e = raw[i + 1]
+        if e in ANSI_C_SIMPLE:
+            out.append(ANSI_C_SIMPLE[e])
+            i += 2
+        elif e in "01234567":
+            m = re.match(r"[0-7]{1,3}", raw[i + 1:])
+            out.append(chr(int(m.group(0), 8) & 0xFF))
+            i += 1 + len(m.group(0))
+        elif e in "xuU":
+            width = {"x": 2, "u": 4, "U": 8}[e]
+            m = re.match(r"[0-9A-Fa-f]{1,%d}" % width, raw[i + 2:])
+            if m:
+                code = int(m.group(0), 16)
+                out.append(chr(code) if code <= 0x10FFFF else "�")
+                i += 2 + len(m.group(0))
+            else:
+                out.append(raw[i:i + 2])
+                i += 2
+        elif e == "c" and i + 2 < n:
+            out.append(chr(ord(raw[i + 2]) & 0x1F))
+            i += 3
+        else:
+            out.append(raw[i:i + 2])
+            i += 2
+    return "".join(out)
 
 
 def base(text: str) -> str:
@@ -1557,7 +1662,11 @@ class Judge:
     @staticmethod
     def sets_sandbox_flag(assignment: str) -> bool:
         """TXE-9350: only the pinned runner sets MUTATE_SANDBOXED, inside its container."""
-        if assignment.partition("=")[0].rstrip("+").split("[")[0] != SANDBOX_FLAG:  # also NAME[i]=
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]*)\])?", assignment)  # as ASSIGN reads it
+        name, subscript = (m.group(1), m.group(2) or "") if m else ("", "")
+        # NAME= and NAME[i]=, and an assignment inside another array's subscript (a[NAME=1]=x),
+        # which is arithmetic.
+        if name != SANDBOX_FLAG and not ARITH_SET.search(subscript):
             return False
         if REG is not None:
             REG.flag_set = True
@@ -1599,12 +1708,16 @@ class Judge:
                 return True
             if prog in ("cd", "pushd", "popd") and REG is not None:
                 REG.cwd_changes = True  # a relative data path after this cannot be identified
+            if prog == "let" and any(ARITH_SET.search(a.text) for a in words[i + 1:]):
+                if REG is not None:
+                    REG.flag_set = True  # let evaluates its words as arithmetic
+                return True
             if prog == "rx" and words[i].procsub is None:
                 self.via.append("rx")
                 return self.rx(words[i + 1:])
             if prog == "ssh" and words[i].procsub is None:
                 self.via.append("ssh")
-                return self.ssh(words[i + 1:])
+                return self.ssh(words[i + 1:], cmd)
             if prog in WRAPPERS:
                 self.via.append(prog)
                 nxt = self.past_wrapper(prog, words, i + 1)
@@ -1633,7 +1746,8 @@ class Judge:
                 break
             if prog == "command" and t in ("-v", "-V"):
                 return False
-            if prog == "env" and (t in ("-C", "--chdir") or t.startswith(("-C", "--chdir="))) and REG is not None:
+            if prog == "env" and REG is not None and (t == "--chdir" or t.startswith("--chdir=") or (
+                    t.startswith("-") and not t.startswith("--") and "C" in t[1:])):  # -C, -iC DIR
                 REG.cwd_changes = True  # env -C DIR: the wrapped command runs elsewhere (parsed form)
             if prog == "env" and (t in ("-S", "--split-string") or t.startswith(("-S", "--split-string="))):
                 # -S STRING, -SSTRING or --split-string=STRING: STRING is split into the command
@@ -1643,7 +1757,12 @@ class Judge:
                     payload, after = t.split("=", 1)[1] if t.startswith("--") else t[2:], i + 1
                 rest = " ".join(shlex.quote(w.text) for w in words[after:])
                 return refuses(payload + " " + rest, self.depth + 1, self.context())
-            if t.startswith("-") and len(t) > 1:
+            if prog == "env" and t.startswith("-") and not t.startswith("--") and len(t) > 2:
+                # A clustered short option (`-iC DIR`, `-iu NAME`): the first value-taking letter
+                # takes the rest of the word, or the next word when it ends the cluster.
+                k = next((n for n in range(1, len(t)) if t[n] in "uCP"), None)
+                i += 2 if k == len(t) - 1 else 1
+            elif t.startswith("-") and len(t) > 1:
                 i += 2 if t in value_opts else 1
             elif prog == "env" and ASSIGN.match(t):
                 if self.sets_sandbox_flag(t):
@@ -1662,9 +1781,24 @@ class Judge:
         too. Only destinations count: `printf -v msg '%s' MUTATE_SANDBOXED` is data (review 3). A
         destination the shell expands (`export "$V"`) counts when any value this command can see
         names the flag."""
+        if prog in ("mapfile", "readarray"):
+            # -C CALLBACK is shell code mapfile evaluates: it may not name the flag at all.
+            for j, a in enumerate(args):
+                if a.text.startswith("-") and not a.text.startswith("--") and "C" in a.text[1:]:
+                    rest = a.text[a.text.index("C", 1) + 1:]
+                    callback = rest if rest else (args[j + 1].text if j + 1 < len(args) else "")
+                    if SANDBOX_FLAG in callback:
+                        if REG is not None:
+                            REG.flag_set = True
+                        return True
+                    if callback and refuses(callback, self.depth + 1, self.context()):
+                        return True  # the callback is judged as the command it is
         for w in self.flag_destinations(prog, args):
-            name = w.text.partition("=")[0].rstrip("+").split("[")[0]
-            if name == SANDBOX_FLAG or (w.expanded and any(SANDBOX_FLAG in str(v) for v in self.env_values())):
+            target = w.text.partition("=")[0].rstrip("+")
+            name, _, subscript = target.partition("[")
+            # A subscript is arithmetic: `read 'a[MUTATE_SANDBOXED=1]'` assigns the flag too.
+            if name == SANDBOX_FLAG or SANDBOX_FLAG in subscript or \
+                    (w.expanded and any(SANDBOX_FLAG in str(v) for v in self.env_values())):
                 if REG is not None:
                     REG.flag_set = True
                 return True
@@ -1673,9 +1807,12 @@ class Judge:
     @staticmethod
     def flag_destinations(prog: str, args: list) -> list:
         """The words naming the variables a builtin assigns (see names_flag_target)."""
-        def word(text: str) -> Word:
+        def word(text: str, expanded: bool = False) -> Word:
+            """A value split out of a word keeps that word's `expanded` (security review of
+            e635bdaa5): `read -a"$V"` names whatever $V holds."""
             w = Word()
             w.text = text
+            w.expanded = expanded
             return w
 
         def clusters(value_opts: str, dest_opts: str = ""):
@@ -1689,9 +1826,11 @@ class Judge:
                 if t.startswith("-") and len(t) > 1:
                     for k in range(1, len(t)):
                         if t[k] in value_opts or t[k] in dest_opts:
-                            value = t[k + 1:] if t[k + 1:] else (args[j + 1].text if j + 1 < len(args) else "")
                             if t[k] in dest_opts:
-                                out.append(word(value))
+                                if t[k + 1:]:
+                                    out.append(word(t[k + 1:], args[j].expanded))
+                                elif j + 1 < len(args):
+                                    out.append(args[j + 1])  # the value's own word, flags intact
                             j += 0 if t[k + 1:] else 1
                             break
                     j += 1
@@ -1705,7 +1844,7 @@ class Judge:
             dests = [a for a in args if a.text[:1] not in "-+"]
             values = [a.text.partition("=")[2] for a in dests if "=" in a.text]
             if any("n" in o[1:] for o in opts):  # a nameref: its value is the variable assigned
-                dests += [word(v) for v in values]
+                dests += [word(a.text.partition("=")[2], a.expanded) for a in dests if "=" in a.text]
             if any("i" in o[1:] for o in opts) and any(SANDBOX_FLAG in v for v in values):
                 # An integer's value is evaluated as arithmetic, which can assign anywhere in it
                 # (`declare -i x='1 + (MUTATE_SANDBOXED=1)'`).
@@ -1724,7 +1863,7 @@ class Judge:
                 if a.text == "-v" and j + 1 < len(args):
                     out.append(args[j + 1])
                 elif a.text.startswith("-v") and len(a.text) > 2:
-                    out.append(word(a.text[2:]))
+                    out.append(word(a.text[2:], a.expanded))
                 elif not a.text.startswith("-"):
                     break
             return out
@@ -1883,11 +2022,16 @@ class Judge:
         finally:
             REMOTE_DEPTH[0] -= 1
 
-    def ssh(self, args: list) -> bool:
+    def ssh(self, args: list, cmd=None) -> bool:
         """`ssh [options] host [options] [command...]`: OpenSSH reads options on both sides of the
         host, up to `--` or the first other word. The remote shell runs the remaining words joined
         by spaces, so they are judged as shell code. Paths there are remote paths; consumers are
-        matched by basename."""
+        matched by basename. ssh forwards its stdin (unless -n): when the remote command reads its
+        program from stdin (`bash -s`, a bare `bash` or `python3 -`, or no command at all: a login
+        shell), this command's stdin (a file, a pipe, a here-document) is judged as that program
+        (TXE-9350 review 4)."""
+        flags = set()
+
         def options(j: int) -> int:
             while j < len(args):
                 t = args[j].text
@@ -1900,6 +2044,7 @@ class Judge:
                     if t[k] in SSH_VALUE_OPTS:
                         took_next = k == len(t) - 1
                         break
+                    flags.add(t[k])
                 j += 2 if took_next else 1
             return j
 
@@ -1908,11 +2053,16 @@ class Judge:
             return False
         j = options(j + 1)  # past the host
         rest = args[j:]
+        remote = " ".join(a.text for a in rest)
+        # The forwarded stdin is a LOCAL file or pipe: judged before paths turn remote.
+        if cmd is not None and "n" not in flags and (cmd.source("0") is not None or cmd.piped_from is not None):
+            if remote_reads_stdin(remote) and stdin_is_mutant(cmd, True, self.depth):
+                return True
         if not rest:
             return False
         REMOTE_DEPTH[0] += 1  # paths in the remote command are remote files (Registries.resolve)
         try:
-            return refuses(" ".join(a.text for a in rest), self.depth + 1, self.context())
+            return refuses(remote, self.depth + 1, self.context())
         finally:
             REMOTE_DEPTH[0] -= 1
 
@@ -2100,6 +2250,9 @@ class Judge:
             if t in PRELOAD_OPTS and j + 1 < len(args) and \
                     (mutant_named(args[j + 1].text) or runs_unjudgeable(args[j + 1].text)):
                 return True  # node -r ./mutants.js: a preloaded module runs
+            if t.startswith("-r") and len(t) > 2 and not t.startswith("--") and \
+                    (mutant_named(t[2:]) or runs_unjudgeable(t[2:])):
+                return True  # node -r./mutants.js: the attached short form (review 4)
             if opt in ("--eval", "--print") and eq:
                 if code_and_args_run_mutant(val, args[j + 1:], self.env_values()):
                     return True  # node --eval='...'
@@ -2409,34 +2562,69 @@ def hand_mutation_run(command: str, cmds: list, writes: list) -> bool:
     return any(writes_source(c, names_source) for c in cmds)
 
 
+def remote_reads_stdin(remote: str) -> bool:
+    """Whether a remote command (ssh's) reads its PROGRAM from stdin: none at all (a login shell),
+    or any of its commands an interpreter with no script operand, `-`, or `-s` (not -c/-e/-m code).
+    A command this reader cannot follow counts as reading it (fail closed)."""
+    if not remote.strip():
+        return True
+    try:
+        cmds = Parser(remote, 1).parse()
+    except Exception:  # noqa: BLE001 - not readable: assume it reads stdin
+        return True
+    for c in cmds:
+        ws = program_words([w.text for w in c.words])
+        if not ws:
+            continue
+        prog, args = base(ws[0]), ws[1:]
+        if not (SHELLS.match(prog) or PYTHONS.match(prog) or prog in OTHER_INTERPRETERS):
+            continue
+        flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+        if SHELLS.match(prog) and "s" in flags:
+            return True
+        if (SHELLS.match(prog) and "c" in flags) or (PYTHONS.match(prog) and ("c" in flags or "m" in flags)) or \
+                (not SHELLS.match(prog) and not PYTHONS.match(prog) and "e" in flags):
+            continue
+        operands = [a for a in args if not a.startswith("-") or a == "-"]
+        if not operands or operands[0] in ("-", "/dev/stdin"):
+            return True
+    return False
+
+
 def refuses(command: str, depth: int = 0, outer=None) -> bool:
     if depth > MAX_DEPTH:
         return True  # shell code nested this deep is not read: refused rather than let through
-    joined = command.replace("\\\n", "")  # a backslash-newline joins lines before the shell reads
-    if SANDBOX_ARITHMETIC.search(joined):
-        if REG is not None:
-            REG.flag_set = True
-        return True
-    for m in SANDBOX_EXPANSION_SET.finditer(joined):
-        # TXE-9350 D3: ${MUTATE_SANDBOXED=x} / ${MUTATE_SANDBOXED:=x} assigns while expanding. It is
-        # searched in the RAW text, quoting ignored: a quote-aware scan was fooled by an apostrophe
-        # in a comment or here-document hiding a real expansion after it (security review of
-        # 98fdeaec8). So a single-quoted or quoted-here-document mention (`git commit -m '...
-        # ${X:=1}'`) is refused too: a known false positive, accepted for failing closed. Only a `$`
-        # escaped by an ODD run of backslashes (`\${X:=1}`) is skipped: `\\${X:=1}` still expands.
-        k, backslashes = m.start(), 0
-        while k - 1 - backslashes >= 0 and joined[k - 1 - backslashes] == "\\":
-            backslashes += 1
-        if backslashes % 2 == 0:
-            if REG is not None:
-                REG.flag_set = True
-            return True
     judge = Judge(depth, outer)
     parser = Parser(command, depth)
     cmds = parser.parse()
     if parser.too_deep:
         return True
-    return any(judge.runs_mutation(cmd) for cmd in cmds) or hand_mutation_run(command, cmds, parser.writes)
+    if sets_flag_in_expansions(parser, judge):
+        return True
+    verdict = any(judge.runs_mutation(cmd) for cmd in cmds) or hand_mutation_run(command, cmds, parser.writes)
+    # An arithmetic body that expands a variable (`(( $V = 1 ))`) assigns whatever the variable
+    # names: judged once the command's assignments are known.
+    return verdict or sets_flag_in_expansions(parser, judge, indirect=True)
+
+
+def sets_flag_in_expansions(parser: "Parser", judge: "Judge", indirect: bool = False) -> bool:
+    """TXE-9350 D3: an expansion the shell performs assigns MUTATE_SANDBOXED. The spans come from
+    the reader, so only text the shell expands counts: not single-quoted text, a comment or a
+    quoted here-document (`git commit -m 'Document ${MUTATE_SANDBOXED:=1}'` is data), while an
+    apostrophe in a comment or here-document cannot hide a real expansion after it, and a backtick
+    body or eval'd text is read again where the shell reads it again.
+    - ${MUTATE_SANDBOXED=x} / ${MUTATE_SANDBOXED:=x}, with or without a subscript;
+    - an assignment, compound assignment, ++ or -- of it inside (( )), $(( )) or a ${...} subscript;
+    - with `indirect`, an arithmetic body or subscript expanding a variable while a value the
+      command can see names the flag."""
+    spans = parser.params + parser.ariths
+    hit = any(SANDBOX_EXPANSION_SET.search(p) for p in parser.params) or any(ARITH_SET.search(s) for s in spans)
+    if not hit and indirect:
+        arithmetic = parser.ariths + [p for p in parser.params if "[" in p]  # bodies and subscripts
+        hit = any("$" in s for s in arithmetic) and any(SANDBOX_FLAG in str(v) for v in judge.env_values())
+    if hit and REG is not None:
+        REG.flag_set = True
+    return hit
 
 
 def command_of(data: dict):

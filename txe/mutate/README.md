@@ -695,9 +695,11 @@ and process substitution, redirections, here-documents) and judges only what wou
       whose last component is a consumer's `<name>.py` (`python3 -m`, `runpy`, an import);
     - **a command that may set `MUTATE_SANDBOXED` at execution time.** That covers a shell
       assignment, `export`/`declare`/`readonly`/`local`/`read`/`getopts`/`mapfile`/`printf -v` naming
-      it, and a `${MUTATE_SANDBOXED:=...}` expansion. It also covers interpreter code that names it
-      at all, unless `python3 -I`'s read-only grammar clears it; that is a known false positive for
-      code that only prints it. Shell reads, quotes and messages stay data.
+      it, and a `${MUTATE_SANDBOXED:=...}` expansion or arithmetic assignment (`(( ))`, `$(( ))`,
+      `let`, a subscript). Those are read from the spans the parser actually expands, so the same
+      text in single quotes, a comment or a quoted here-document stays data. It also covers
+      interpreter code that names it at all, unless `python3 -I`'s read-only grammar clears it; that
+      is a known false positive for code that only prints it.
   - **TXE-9233's `runner-mutated` kind** is validated and authorizes nothing: such a file is judged as
     if unregistered.
   - **A registry that cannot be read** refuses every command that runs a script, judged by position
@@ -717,10 +719,35 @@ and process substitution, redirections, here-documents) and judges only what wou
     command (`-- bash -c '...'` included), not as file names. Neither of these authorizes anything:
     - the bare name on PATH, another file of that name, or a launcher name elsewhere in the command;
     - CI's `ops/ci/mutant_sandbox.py`, which is CI's own entry and still refused here by its name.
-  - **Limits:** a name built at run time, an alias, a renamed copy, a consumer run from inside
-    another script, an unknown program that runs its arguments, and a registry weakened in every
-    copy read (`TestGuardRegistryWeakened` pins that last one). CI's `mutant-consumers-check.py`
-    remains the backstop. The tests are in `guard_registry_test.go`.
+  - **Scope.** This check prevents ACCIDENTAL plain execution of a registered consumer through the
+    ordinary shell, wrapper and path forms agents type, including the quoting tools generate
+    (`'\''`, `$'...\n'`). It is a heuristic over command text, NOT an adversarial security
+    boundary. A determined agent can get past it.
+  - **Not seen, so the consumer runs unrefused.** Each example below runs
+    `ops/ci/test-apply-prod-alertmanager.sh` or sets the trust bit:
+    - a file name built at run time: `f=ops/ci/test-apply-prod-$X.sh; bash "$f"`;
+    - a brace expansion that yields it: `bash ops/ci/test-apply-prod-{alertmanager,x}.sh`;
+    - a function or alias defined in an EARLIER call: `t() { bash ops/ci/test-apply-prod-alertmanager.sh; }` in one call, then `t` in the next. Each call is judged alone;
+    - a renamed copy: `cp ops/ci/test-apply-prod-alertmanager.sh /tmp/t.sh && bash /tmp/t.sh`;
+    - a consumer run from inside another script, a Makefile target or a git hook: `make check`;
+    - a program the guard does not know that runs its arguments: `mytool bash <consumer>`,
+      `orca terminal send --text '...'`, `tmux send-keys '...'`, `docker exec`, `kubectl exec`;
+    - a command word built from an expansion: `${X}d /tmp && bash ops/ci/<data>.sh` (only the
+      data-pin exemption depends on seeing the directory change);
+    - a registry weakened in every copy read (`TestGuardRegistryWeakened` pins this);
+    - the trust bit set by code the guard cannot read: a script file that sets it, or a variable
+      name built at run time.
+
+    CI's `mutant-consumers-check.py` remains the backstop for what runs in CI.
+  - **Refused although harmless (known false positives):**
+    - interpreter code that names `MUTATE_SANDBOXED` outside `python3 -I`'s read-only grammar
+      (`node -e 'console.log("MUTATE_SANDBOXED")'`);
+    - `bash -n <consumer>`;
+    - a registered DATA consumer run through `rx` or `ssh` (its bytes are remote);
+    - a data consumer run by a relative path in a command that mentions `cd`, `pushd` or `-C`
+      anywhere;
+    - Python code with a coding declaration, in a txe worktree.
+  - The tests are in `guard_registry_test.go`.
 
 The case lists in `mutate_test.go` (`guardRefused`, `guardAllowed`) hold the v3 rollout's
 acceptance cases and every false positive observed since, in their observed shape. The reader

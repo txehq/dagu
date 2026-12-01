@@ -480,11 +480,6 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		`node -e 'console.log("MUTATE_SANDBOXED=1")'`,
 		`python3 -c 'print("MUTATE_SANDBOXED=1")'`,
 		`python3 -I -c 'import os; print(os.environ.get("MUTATE_SANDBOXED"))'`,
-		"cat <<'EOF'\n${MUTATE_SANDBOXED:=1}\nEOF", // a quoted here-document body is not expanded
-		// The expansion form is searched in the raw text, quoting ignored (security review of
-		// 98fdeaec8: a quote-aware scan was fooled by an apostrophe in a comment).
-		`echo '${MUTATE_SANDBOXED:=1}'`,
-		`git commit -m 'Document ${MUTATE_SANDBOXED:=1}'`,
 	}
 	set = append(set,
 		`echo "x'y" ${MUTATE_SANDBOXED:=1}`,              // a ' inside double quotes is not a quote
@@ -514,7 +509,19 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		"cat > notes.md <<'EOF'\nexport MUTATE_SANDBOXED=1\nEOF",
 		"unset MUTATE_SANDBOXED",
 		`bash -c 'printf "%s\n" "$MUTATE_SANDBOXED"'`,
+		// Text the shell does not expand assigns nothing (root's ruling: inert shell quotes and
+		// messages stay allowed; review 4 P2-5). Expansions are read from the parser's spans.
+		`echo '${MUTATE_SANDBOXED:=1}'`,
+		`git commit -m 'Document ${MUTATE_SANDBOXED:=1}'`,
+		"cat <<'EOF'\n${MUTATE_SANDBOXED:=1}\nEOF",
+		`echo '(( MUTATE_SANDBOXED ))'`,
+		"[ $MUTATE_SANDBOXED = 1 ] && echo sandboxed",
+		"(( MUTATE_SANDBOXED == 1 )) && echo sandboxed",
+		"MSG=MUTATE_SANDBOXED=1 true",
+		"echo x # (( MUTATE_SANDBOXED = 1 ))",
 	)
+	// An arithmetic body that expands a variable naming the flag assigns it.
+	w.refused(t, w.wt, "V=MUTATE_SANDBOXED; (( $V = 1 ))", "V=MUTATE_SANDBOXED; (( ${V} += 1 ))")
 }
 
 // One regression per P1 of the independent review of 2b75447df (review/codex-review-1.md), each
@@ -725,6 +732,7 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		w.tripwire(t, broken, "check")
 		w.refused(t, broken,
 			"node --require ./check -e ''", "node -r ./check -e ''", "node --import=./check -e ''",
+			"node -r./check -e ''", // the attached short form (review 4)
 			"ruby -r ./check -e ''", "perl -Mcheck -e 1",
 			"python3 -W ignore::tests.scripts.check.W -c 'print(1)'",
 		)
@@ -767,6 +775,78 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 			assert.Contains(t, stderr, "sets MUTATE_SANDBOXED", c)
 		}
 		w.allowed(t, w.wt, `[[ "$MUTATE_SANDBOXED" == 1 ]] && echo sandboxed`, `[ "$MUTATE_SANDBOXED" = 1 ]`)
+	})
+	// The automated security reviews of e635bdaa5, and ordinary generated quoting (root's scope
+	// ruling: `'\''` and tool-generated $'...' are in scope), one regression each.
+	t.Run("S5 generated quoting names the consumer it runs", func(t *testing.T) {
+		w.refused(t, w.wt,
+			`bash -c 'cd . && bash '\''ops/ci/test-apply-prod-alertmanager.sh'\'''`,
+			`bash -c $'bash ops/ci/test-apply-prod-alertmanager.sh\n'`,
+			`bash -c $'bash ops/ci/test-apply-prod-alertmanager\x2esh'`,
+			`rx $'bash ops/ci/test-apply-prod-alertmanager.sh\n'`,
+		)
+	})
+	t.Run("S5 backticks and eval undo an escape; mapfile's callback is code", func(t *testing.T) {
+		for _, c := range []string{
+			"echo `echo \\${MUTATE_SANDBOXED:=1}`",
+			"eval echo \\${MUTATE_SANDBOXED:=1}",
+			"mapfile -C 'MUTATE_SANDBOXED=1; :' -c 1 lines < /dev/null",
+			"read -a \"$V\" < /dev/null",
+			"read 'a[MUTATE_SANDBOXED=1]' < /dev/null",
+			"a[MUTATE_SANDBOXED++]=x",
+			"(( (a) + MUTATE_SANDBOXED=1 ))",
+		} {
+			code, stderr := w.judge(t, "V=MUTATE_SANDBOXED; "+c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "sets MUTATE_SANDBOXED", c)
+		}
+		w.refused(t, w.wt, "mapfile -C 'bash ops/ci/test-apply-prod-alertmanager.sh' -c 1 lines < /dev/null")
+	})
+	t.Run("S5 a clustered env -iC, and $\"cd\", are directory changes", func(t *testing.T) {
+		other := filepath.Join(w.tmp, "elsewhere-s5")
+		w.tripwire(t, other, "ops/ci/test-validate-cronjob-timezone.sh")
+		for _, c := range []string{
+			"env -iC " + other + " bash ops/ci/test-validate-cronjob-timezone.sh",
+			`$"cd" ` + other + " && bash ops/ci/test-validate-cronjob-timezone.sh",
+		} {
+			code, stderr := w.judge(t, c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "changes directory before it", c)
+		}
+		// The command env runs is still judged past a clustered value option.
+		w.refused(t, w.wt, "env -iC "+other+" bash ops/ci/test-apply-prod-alertmanager.sh")
+	})
+	// The independent review of e635bdaa5 (review/codex-review-4.md), one regression each.
+	t.Run("R4-1 ssh forwards a program on stdin", func(t *testing.T) {
+		w.refused(t, w.wt,
+			"ssh remote-dev bash -s < ops/ci/test-apply-prod-alertmanager.sh",
+			"cat ops/ci/test-apply-prod-alertmanager.sh | ssh remote-dev bash",
+			"ssh remote-dev < ops/ci/test-apply-prod-alertmanager.sh",
+		)
+		w.allowed(t, w.wt,
+			"ssh -n remote-dev uptime < ops/ci/test-apply-prod-alertmanager.sh",
+			"ssh remote-dev 'cat > /tmp/copy.sh' < ops/ci/test-apply-prod-alertmanager.sh",
+		)
+	})
+	t.Run("R4-2 a quoted path with spaces finds its registry", func(t *testing.T) {
+		dir := filepath.Join(w.tmp, "review links")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh"), filepath.Join(dir, "runme")))
+		code, stderr := w.judge(t, "bash '"+filepath.Join(dir, "runme")+"'", w.other)
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "suite alertmanager-apply")
+	})
+	t.Run("R4-3 runners that change directory", func(t *testing.T) {
+		other := filepath.Join(w.tmp, "elsewhere-r4")
+		w.tripwire(t, other, "ops/ci/test-validate-cronjob-timezone.sh")
+		for _, c := range []string{
+			"uv run --directory " + other + " bash ops/ci/test-validate-cronjob-timezone.sh",
+			"find " + other + " -maxdepth 0 -execdir bash ops/ci/test-validate-cronjob-timezone.sh \\;",
+		} {
+			code, stderr := w.judge(t, c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "changes directory before it", c)
+		}
 	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
