@@ -736,6 +736,38 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		w.refused(t, w.wt, `echo \\${MUTATE_SANDBOXED:=1}`, "read -a MUTATE_SANDBOXED < /dev/null",
 			"printf -vMUTATE_SANDBOXED %s 1", `V=MUTATE_SANDBOXED; export "$V"`)
 	})
+	// The automated security review of 794554551, one regression each.
+	t.Run("S4 order, escapes and quotes cannot hide a directory change", func(t *testing.T) {
+		other := filepath.Join(w.tmp, "elsewhere-s4")
+		w.tripwire(t, other, "ops/ci/test-validate-cronjob-timezone.sh")
+		for _, c := range []string{
+			"for i in 1 2; do bash ops/ci/test-validate-cronjob-timezone.sh; cd " + other + "; done",
+			`c\d ` + other + " && bash ops/ci/test-validate-cronjob-timezone.sh",
+			"c''d " + other + " && bash ops/ci/test-validate-cronjob-timezone.sh",
+			"$'\\x63d' " + other + " && bash ops/ci/test-validate-cronjob-timezone.sh",
+			"X=cd; $X " + other + " && bash ops/ci/test-validate-cronjob-timezone.sh",
+		} {
+			code, stderr := w.judge(t, c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "changes directory before it", c)
+		}
+	})
+	t.Run("S4 a coding declaration hides imports", func(t *testing.T) {
+		w.refused(t, w.wt, "python3 - <<'EOF'\n# -*- coding: utf-7 -*-\nprint(1)\nEOF")
+	})
+	t.Run("S4 arithmetic, subscripts and declare -i assign the trust bit", func(t *testing.T) {
+		for _, c := range []string{
+			"(( MUTATE_SANDBOXED = 1 ))", ": $(( MUTATE_SANDBOXED=1 ))", "let MUTATE_SANDBOXED=1",
+			"MUTATE_SANDBOXED[0]=1", "a[MUTATE_SANDBOXED=1]=x", ": ${MUTATE_SANDBOXED[0]:=1}",
+			"declare -i x='1 + (MUTATE_SANDBOXED=1)'", "MUTATE_\\\nSANDBOXED=1 pytest x.py",
+			"(( MUTATE_SANDBOXED += 1 ))",
+		} {
+			code, stderr := w.judge(t, c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "sets MUTATE_SANDBOXED", c)
+		}
+		w.allowed(t, w.wt, `[[ "$MUTATE_SANDBOXED" == 1 ]] && echo sandboxed`, `[ "$MUTATE_SANDBOXED" = 1 ]`)
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})

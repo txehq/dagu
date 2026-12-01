@@ -272,7 +272,7 @@ SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 SANDBOX_FLAG = "MUTATE_SANDBOXED"
 # Raw-text superset: also after a quote (`bash -c 'cd x && ...'`). The parser flags cd, pushd and
 # popd as programs at every nesting depth as well (Judge._program).
-CWD_CHANGE = re.compile(r"(?:^|[\s;&|(`{'\"])(?:cd|pushd|popd)(?=$|[\s;&|)`}'\"])|(?:^|[\s'\"])(?:-C|--chdir)(?=$|[\s='\"])")
+CWD_CHANGE = re.compile(r"(?:^|[\s;&|(`{=])(?:cd|pushd|popd)(?=$|[\s;&|)`}])|(?:^|\s)(?:-C|--chdir)(?=$|[\s=])")
 # A Python name or dotted module path, as code may import or run one.
 PY_DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 RX_NO_RUN = {"-h", "--help", "where", "sync", "status", "stop", "gc"}  # rx's own subcommands
@@ -282,8 +282,14 @@ SSH_VALUE_OPTS = set("BbcDEeFIiJLlmOoPpQRSWw")
 # Shell builtins that assign the variables they name (TXE-9350 D3): any of them naming the trust bit
 # sets it, with or without `=` (`export MUTATE_SANDBOXED` after an earlier plain assignment).
 FLAG_SETTERS = {"export", "declare", "typeset", "readonly", "local", "read", "getopts", "mapfile", "readarray"}
-# ${MUTATE_SANDBOXED=x} and ${MUTATE_SANDBOXED:=x} assign at expansion time, in any word.
-SANDBOX_EXPANSION_SET = re.compile(r"\$\{\s*MUTATE_SANDBOXED\s*:?=")
+# ${MUTATE_SANDBOXED=x} and ${MUTATE_SANDBOXED:=x} (also with a subscript) assign at expansion time,
+# in any word.
+SANDBOX_EXPANSION_SET = re.compile(r"\$\{\s*MUTATE_SANDBOXED\s*(?:\[[^\]]*\])?\s*:?=")
+# Arithmetic evaluates assignments: (( X = 1 )), $(( X=1 )), let X=1, an array subscript
+# (a[X=1]=v), and declare -i's value. Any mention of the flag there refuses (raw text, quoting
+# ignored: a known false positive for such text in a message).
+SANDBOX_ARITHMETIC = re.compile(r"\(\([^)]*MUTATE_SANDBOXED|\blet\b[^;&|\n]*MUTATE_SANDBOXED"
+                                r"|\[[^\]\n]*MUTATE_SANDBOXED\s*(?:\[[^\]\n]*\])?\s*[-+*/%&|^]?(?:<<|>>)?=(?!=)")
 SUITE_ID = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SHA256_IMAGE = re.compile(r"^sha256:[0-9a-f]{64}$")
 LOCAL_FORM = ("~/.coding_global/bin/mutate-sandboxed [--mutants <list.json> | --diagnostic] --tree <dir> "
@@ -413,7 +419,11 @@ class Registries:
         # A command that may change directory before a word runs (cd, pushd, popd, env -C, a -C or
         # --chdir option anywhere): a relative data path in it cannot be identified (over-broad on
         # purpose: `git -C` counts too, and only data exemptions depend on it).
-        self.cwd_changes = bool(CWD_CHANGE.search(command))
+        # Decided BEFORE judging, over the whole text, so order and loops cannot matter (security
+        # review of 794554551): quotes and backslashes are removed first (`'cd'`, `c\d`, `c''d`),
+        # and an ANSI-C quote ($'...'), whose escapes can spell anything, counts as a change.
+        normalized = re.sub(r"['\"\\]", "", command.replace("\\\n", ""))
+        self.cwd_changes = bool(CWD_CHANGE.search(normalized)) or "$'" in command
         # Every distinct word is resolved as a possible file, with no cap and no word skipped (a bare
         # name may be a symlink in cwd). The cost is a few stat calls a word; the hook's own deadline
         # (HOOK_DEADLINE_S) refuses a judgement that does not finish, so this cannot time out open.
@@ -1121,6 +1131,12 @@ def code_runs_mutant(code: str, lang: str = "other") -> bool:
     if imports_mutant(code, lang):
         return True
     may_run = runs_evidence(code, lang)
+    if lang.startswith("python") and REG is not None and (REG.loaded or REG.errors) and PY_CODING_COOKIE.search(code):
+        # A coding declaration (or \r, a BOM) makes Python decode a program read as bytes
+        # differently from the text read here: utf-7 can spell `import x` so that neither ast nor
+        # a regex sees it (security review of 794554551). In a txe worktree such code is refused.
+        REG.hits.append(("<Python code with a coding declaration>", None, None, None))
+        return True
     if lang.startswith("python") and REG is not None:
         # Modules the code imports (import syntax outside strings and comments), and, only when it
         # may run something, every dotted name it holds (`runpy.run_module("a.b")`): a printed
@@ -1541,7 +1557,7 @@ class Judge:
     @staticmethod
     def sets_sandbox_flag(assignment: str) -> bool:
         """TXE-9350: only the pinned runner sets MUTATE_SANDBOXED, inside its container."""
-        if assignment.partition("=")[0].rstrip("+") != SANDBOX_FLAG:
+        if assignment.partition("=")[0].rstrip("+").split("[")[0] != SANDBOX_FLAG:  # also NAME[i]=
             return False
         if REG is not None:
             REG.flag_set = True
@@ -1687,8 +1703,13 @@ class Judge:
         if prog in ("export", "declare", "typeset", "readonly", "local"):
             opts = [a.text for a in args if a.text[:1] in "-+" and not a.text.startswith("--")]
             dests = [a for a in args if a.text[:1] not in "-+"]
+            values = [a.text.partition("=")[2] for a in dests if "=" in a.text]
             if any("n" in o[1:] for o in opts):  # a nameref: its value is the variable assigned
-                dests += [word(a.text.partition("=")[2]) for a in dests if "=" in a.text]
+                dests += [word(v) for v in values]
+            if any("i" in o[1:] for o in opts) and any(SANDBOX_FLAG in v for v in values):
+                # An integer's value is evaluated as arithmetic, which can assign anywhere in it
+                # (`declare -i x='1 + (MUTATE_SANDBOXED=1)'`).
+                dests.append(word(SANDBOX_FLAG))
             return dests
         if prog == "read":
             return clusters("dinNptu", "a")
@@ -2391,7 +2412,12 @@ def hand_mutation_run(command: str, cmds: list, writes: list) -> bool:
 def refuses(command: str, depth: int = 0, outer=None) -> bool:
     if depth > MAX_DEPTH:
         return True  # shell code nested this deep is not read: refused rather than let through
-    for m in SANDBOX_EXPANSION_SET.finditer(command):
+    joined = command.replace("\\\n", "")  # a backslash-newline joins lines before the shell reads
+    if SANDBOX_ARITHMETIC.search(joined):
+        if REG is not None:
+            REG.flag_set = True
+        return True
+    for m in SANDBOX_EXPANSION_SET.finditer(joined):
         # TXE-9350 D3: ${MUTATE_SANDBOXED=x} / ${MUTATE_SANDBOXED:=x} assigns while expanding. It is
         # searched in the RAW text, quoting ignored: a quote-aware scan was fooled by an apostrophe
         # in a comment or here-document hiding a real expansion after it (security review of
@@ -2399,7 +2425,7 @@ def refuses(command: str, depth: int = 0, outer=None) -> bool:
         # ${X:=1}'`) is refused too: a known false positive, accepted for failing closed. Only a `$`
         # escaped by an ODD run of backslashes (`\${X:=1}`) is skipped: `\\${X:=1}` still expands.
         k, backslashes = m.start(), 0
-        while k - 1 - backslashes >= 0 and command[k - 1 - backslashes] == "\\":
+        while k - 1 - backslashes >= 0 and joined[k - 1 - backslashes] == "\\":
             backslashes += 1
         if backslashes % 2 == 0:
             if REG is not None:
