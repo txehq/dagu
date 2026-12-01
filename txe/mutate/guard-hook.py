@@ -270,7 +270,9 @@ KIND_RUNNERS = {"code": {"suite", "pytest", "none"}, "seam": {"suite", "pytest",
                 "data": {"suite", "pytest", "none"}, "runner-mutated": {"mutate-sandboxed"}}
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 SANDBOX_FLAG = "MUTATE_SANDBOXED"
-CWD_CHANGE = re.compile(r"(?:^|[\s;&|(`{])(?:cd|pushd|popd)(?=$|[\s;&|)`}])|(?:^|\s)(?:-C|--chdir)(?=$|[\s=])")
+# Raw-text superset: also after a quote (`bash -c 'cd x && ...'`). The parser flags cd, pushd and
+# popd as programs at every nesting depth as well (Judge._program).
+CWD_CHANGE = re.compile(r"(?:^|[\s;&|(`{'\"])(?:cd|pushd|popd)(?=$|[\s;&|)`}'\"])|(?:^|[\s'\"])(?:-C|--chdir)(?=$|[\s='\"])")
 # A Python name or dotted module path, as code may import or run one.
 PY_DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 RX_NO_RUN = {"-h", "--help", "where", "sync", "status", "stop", "gc"}  # rx's own subcommands
@@ -1079,21 +1081,24 @@ def mutant_in_path(text: str) -> bool:
     return any(mutant_named(p, registry=False) for p in text.rsplit(":", 1)[-1].split("/") if p)
 
 
-PY_IMPORT = re.compile(r"(?:^|[;\n])[ \t]*(?:from[ \t]+([\w.]+)[ \t]+import[ \t]+\(?([\w \t.,]+)\)?|import[ \t]+([\w \t.,]+))")
-
-
 def python_imported_modules(code: str, lang: str) -> list:
-    """The module paths Python import statements in this code name (`from a.b import c` gives
-    a.b and a.b.c), read from the code with string literals and comments blanked."""
-    view = python_code_view(code) if lang in ("python", "python-strict") else None
-    text = view if view is not None else CODE_STRING_OR_COMMENT.sub(" ", code)
+    """The module paths this code's import statements name, wherever they are (`try: import x`, in
+    a def, after `if 1:`): `from a.b import c` gives a.b and a.b.c. Read with ast.parse, which
+    builds a tree and runs nothing. Code that does not parse (shell-expanded text, a fragment)
+    falls back to every dotted name in it whenever the word `import` appears outside its strings
+    and comments: over-broad on purpose (security review of 98fdeaec8)."""
+    try:
+        tree = ast.parse(code)
+    except Exception:  # noqa: BLE001 - SyntaxError, ValueError, RecursionError: the fallback
+        stripped = CODE_STRING_OR_COMMENT.sub(" ", code)
+        return PY_DOTTED.findall(code) if re.search(r"\bimport\b", stripped) else []
     out = []
-    for m in PY_IMPORT.finditer(text):
-        if m.group(1):
-            out.append(m.group(1))
-            out += [m.group(1) + "." + n.split()[0] for n in m.group(2).split(",") if n.split()]
-        else:
-            out += [n.split()[0] for n in m.group(3).split(",") if n.split()]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            out.append(node.module)
+            out += [node.module + "." + a.name for a in node.names if a.name != "*"]
     return out
 
 
@@ -1571,6 +1576,8 @@ class Judge:
                 prog = base(self.vars[var.group(1) or var.group(2)].split(" ")[0])
             if self.names_flag_target(prog, words[i + 1:]):
                 return True
+            if prog in ("cd", "pushd", "popd") and REG is not None:
+                REG.cwd_changes = True  # a relative data path after this cannot be identified
             if prog == "rx" and words[i].procsub is None:
                 self.via.append("rx")
                 return self.rx(words[i + 1:])
@@ -2307,47 +2314,15 @@ def hand_mutation_run(command: str, cmds: list, writes: list) -> bool:
     return any(writes_source(c, names_source) for c in cmds)
 
 
-def expanded_text(command: str) -> str:
-    """The command's text with every single-quoted and $'...' span removed: what remains is where
-    the shell performs parameter expansion (unquoted text and double-quoted text). Backslash
-    escapes are honoured outside single quotes."""
-    out, i, n = [], 0, len(command)
-    in_double = False
-    while i < n:
-        c = command[i]
-        if c == "\\" and i + 1 < n:
-            out.append(command[i:i + 2])
-            i += 2
-        elif in_double:
-            if c == '"':
-                in_double = False
-            out.append(c)
-            i += 1
-        elif c == '"':
-            in_double = True
-            out.append(c)
-            i += 1
-        elif c == "'" or command.startswith("$'", i):
-            start = i + (2 if c == "$" else 1)
-            j = start
-            while j < n and command[j] != "'":
-                j += 2 if (c == "$" and command[j] == "\\") else 1
-            out.append(" ")
-            i = j + 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
 def refuses(command: str, depth: int = 0, outer=None) -> bool:
     if depth > MAX_DEPTH:
         return True  # shell code nested this deep is not read: refused rather than let through
-    if SANDBOX_EXPANSION_SET.search(expanded_text(command)):
-        # TXE-9350 D3: ${MUTATE_SANDBOXED=x} / ${MUTATE_SANDBOXED:=x} assigns while expanding, in
-        # any word the shell expands (unquoted or double-quoted; not single-quoted or $'...').
-        # A quoted here-document body is not expanded either, but is not told apart here: a known
-        # false positive.
+    if SANDBOX_EXPANSION_SET.search(command):
+        # TXE-9350 D3: ${MUTATE_SANDBOXED=x} / ${MUTATE_SANDBOXED:=x} assigns while expanding. It is
+        # searched in the RAW text, quoting ignored: a quote-aware scan was fooled by an apostrophe
+        # in a comment or here-document hiding a real expansion after it (security review of
+        # 98fdeaec8). So a single-quoted or here-document mention (`git commit -m '... ${X:=1}'`)
+        # is refused too: a known false positive, accepted for failing closed.
         if REG is not None:
             REG.flag_set = True
         return True

@@ -476,8 +476,16 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		`python3 -c 'print("MUTATE_SANDBOXED=1")'`,
 		`python3 -I -c 'import os; print(os.environ.get("MUTATE_SANDBOXED"))'`,
 		"cat <<'EOF'\n${MUTATE_SANDBOXED:=1}\nEOF", // a quoted here-document body is not expanded
+		// The expansion form is searched in the raw text, quoting ignored (security review of
+		// 98fdeaec8: a quote-aware scan was fooled by an apostrophe in a comment).
+		`echo '${MUTATE_SANDBOXED:=1}'`,
+		`git commit -m 'Document ${MUTATE_SANDBOXED:=1}'`,
 	}
-	set = append(set, `echo "x'y" ${MUTATE_SANDBOXED:=1}`) // a ' inside double quotes is not a quote
+	set = append(set,
+		`echo "x'y" ${MUTATE_SANDBOXED:=1}`,              // a ' inside double quotes is not a quote
+		"echo x # it's\n: ${MUTATE_SANDBOXED:=1}",        // an apostrophe in a comment
+		"cat <<EOF\nit's\nEOF\n: ${MUTATE_SANDBOXED:=1}", // an apostrophe in a here-document
+	)
 	all := append(append([]string{}, set...), knownFalsePositives...)
 	cases := make([]judgeCase, len(all))
 	for i, c := range all {
@@ -501,9 +509,6 @@ func TestGuardRegistrySandboxFlag(t *testing.T) {
 		"cat > notes.md <<'EOF'\nexport MUTATE_SANDBOXED=1\nEOF",
 		"unset MUTATE_SANDBOXED",
 		`bash -c 'printf "%s\n" "$MUTATE_SANDBOXED"'`,
-		// single-quoted text is not expanded, so an expansion form there assigns nothing
-		`echo '${MUTATE_SANDBOXED:=1}'`,
-		`git commit -m 'Document ${MUTATE_SANDBOXED:=1}'`,
 	)
 }
 
@@ -666,6 +671,21 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 		w.allowed(t, w.wt, `python3 -c 'import json; print("tests.scripts.test_prod_release")'`)
 		w.refused(t, w.wt, `python3 -c 'from tests.scripts import test_prod_release'`,
 			"python3 -c 'import os\nimport tests.scripts.test_prod_release as t'")
+	})
+	// The automated security review of 98fdeaec8, one regression each.
+	t.Run("S3 a directory change inside bash -c, and an import anywhere", func(t *testing.T) {
+		other := filepath.Join(w.tmp, "elsewhere-s3")
+		w.tripwire(t, other, "ops/ci/test-validate-cronjob-timezone.sh")
+		w.refused(t, w.wt,
+			"bash -c 'cd "+other+" && bash ops/ci/test-validate-cronjob-timezone.sh'",
+			`bash -c "cd `+other+`; bash ops/ci/test-validate-cronjob-timezone.sh"`,
+			"eval 'cd "+other+"'; bash ops/ci/test-validate-cronjob-timezone.sh",
+		)
+		w.refused(t, w.wt,
+			"python3 -c 'try: import tests.scripts.test_prod_release\nexcept Exception: pass'",
+			"python3 -c 'if 1: import tests.scripts.test_prod_release'",
+			"python3 -c 'def f():\n    from tests.scripts import test_prod_release\nf()'",
+		)
 	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
