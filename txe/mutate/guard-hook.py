@@ -1574,6 +1574,11 @@ class Judge:
             var = VARIABLE.match(t)
             if var and (var.group(1) or var.group(2)) in self.vars:
                 prog = base(self.vars[var.group(1) or var.group(2)].split(" ")[0])
+            if "/" in t and words[i].procsub is None and REG is not None and (REG.executable(t) or runs_unjudgeable(t)):
+                # A program given as a path is checked as a file BEFORE any wrapper or builtin
+                # dispatch: /tmp/env, /tmp/rx or /tmp/ssh may be a symlink to a registered consumer
+                # (TXE-9350 review 3). A bare name is looked up on PATH and judged by its name.
+                return True
             if self.names_flag_target(prog, words[i + 1:]):
                 return True
             if prog in ("cd", "pushd", "popd") and REG is not None:
@@ -1612,6 +1617,8 @@ class Judge:
                 break
             if prog == "command" and t in ("-v", "-V"):
                 return False
+            if prog == "env" and (t in ("-C", "--chdir") or t.startswith(("-C", "--chdir="))) and REG is not None:
+                REG.cwd_changes = True  # env -C DIR: the wrapped command runs elsewhere (parsed form)
             if prog == "env" and (t in ("-S", "--split-string") or t.startswith(("-S", "--split-string="))):
                 # -S STRING, -SSTRING or --split-string=STRING: STRING is split into the command
                 if t in ("-S", "--split-string"):
@@ -1633,15 +1640,74 @@ class Judge:
         return min(i + positionals, len(words))
 
     def names_flag_target(self, prog: str, args: list) -> bool:
-        """TXE-9350 D3: a builtin that assigns the variables it names (export, declare, readonly,
-        local, read, getopts, mapfile, ...) or `printf -v` naming MUTATE_SANDBOXED sets it, with or
-        without `=`."""
-        if prog in FLAG_SETTERS or (prog == "printf" and any(a.text.startswith("-v") for a in args)):
-            if any(SANDBOX_FLAG in a.text for a in args):
+        """TXE-9350 D3: a builtin that assigns the variables it names (export, declare, typeset,
+        readonly, local, read, getopts, mapfile, readarray) or `printf -v` whose DESTINATION is
+        MUTATE_SANDBOXED sets it, with or without `=`; a nameref (`declare -n r=MUTATE_SANDBOXED`)
+        too. Only destinations count: `printf -v msg '%s' MUTATE_SANDBOXED` is data (review 3). A
+        destination the shell expands (`export "$V"`) counts when any value this command can see
+        names the flag."""
+        for w in self.flag_destinations(prog, args):
+            name = w.text.partition("=")[0].rstrip("+").split("[")[0]
+            if name == SANDBOX_FLAG or (w.expanded and any(SANDBOX_FLAG in str(v) for v in self.env_values())):
                 if REG is not None:
                     REG.flag_set = True
                 return True
         return False
+
+    @staticmethod
+    def flag_destinations(prog: str, args: list) -> list:
+        """The words naming the variables a builtin assigns (see names_flag_target)."""
+        def word(text: str) -> Word:
+            w = Word()
+            w.text = text
+            return w
+
+        def clusters(value_opts: str, dest_opts: str = ""):
+            """Operands, and the values of `dest_opts`, of a short-option builtin."""
+            out, j = [], 0
+            while j < len(args):
+                t = args[j].text
+                if t == "--":
+                    out += args[j + 1:]
+                    break
+                if t.startswith("-") and len(t) > 1:
+                    for k in range(1, len(t)):
+                        if t[k] in value_opts or t[k] in dest_opts:
+                            value = t[k + 1:] if t[k + 1:] else (args[j + 1].text if j + 1 < len(args) else "")
+                            if t[k] in dest_opts:
+                                out.append(word(value))
+                            j += 0 if t[k + 1:] else 1
+                            break
+                    j += 1
+                    continue
+                out.append(args[j])
+                j += 1
+            return out
+
+        if prog in ("export", "declare", "typeset", "readonly", "local"):
+            opts = [a.text for a in args if a.text[:1] in "-+" and not a.text.startswith("--")]
+            dests = [a for a in args if a.text[:1] not in "-+"]
+            if any("n" in o[1:] for o in opts):  # a nameref: its value is the variable assigned
+                dests += [word(a.text.partition("=")[2]) for a in dests if "=" in a.text]
+            return dests
+        if prog == "read":
+            return clusters("dinNptu", "a")
+        if prog in ("mapfile", "readarray"):
+            return clusters("dnOsuCc")
+        if prog == "getopts":
+            operands = [a for a in args if not a.text.startswith("-")]
+            return operands[1:2]
+        if prog == "printf":
+            out = []
+            for j, a in enumerate(args):
+                if a.text == "-v" and j + 1 < len(args):
+                    out.append(args[j + 1])
+                elif a.text.startswith("-v") and len(a.text) > 2:
+                    out.append(word(a.text[2:]))
+                elif not a.text.startswith("-"):
+                    break
+            return out
+        return []
 
     @staticmethod
     def script_operand(prog: str, args: list):
@@ -1928,6 +1994,12 @@ class Judge:
             category = fields[2].strip() if len(fields) > 2 else ""
             if category and any(mutant_named(p) for p in category.split(".")):
                 return True
+            if "." in category and REG is not None:
+                # TXE-9350: the category's module is imported: a registered consumer, or anything
+                # while the registry cannot be read.
+                modpath = category.rsplit(".", 1)[0]
+                if REG.module(modpath) or runs_unjudgeable(modpath):
+                    return True
         return False
 
     def python(self, args: list, cmd) -> bool:
@@ -2002,9 +2074,10 @@ class Judge:
         while j < len(args):
             t = args[j].text
             opt, eq, val = t.partition("=")
-            if opt in PRELOAD_OPTS and t.startswith("--") and eq and mutant_named(val):
+            if opt in PRELOAD_OPTS and t.startswith("--") and eq and (mutant_named(val) or runs_unjudgeable(val)):
                 return True  # --require=./mutants.js, bun --preload=./mutants.js
-            if t in PRELOAD_OPTS and j + 1 < len(args) and mutant_named(args[j + 1].text):
+            if t in PRELOAD_OPTS and j + 1 < len(args) and \
+                    (mutant_named(args[j + 1].text) or runs_unjudgeable(args[j + 1].text)):
                 return True  # node -r ./mutants.js: a preloaded module runs
             if opt in ("--eval", "--print") and eq:
                 if code_and_args_run_mutant(val, args[j + 1:], self.env_values()):
@@ -2088,7 +2161,8 @@ class Judge:
                 if prog == "perl" and ch == "d":  # -d, -dt, -d:Module, -dt:Module=args
                     mod = rest[1:] if rest.startswith("t") else rest
                     if mod[:1] in (":", "="):
-                        if mutant_named(mod[1:].split("=")[0].split(",")[0]):
+                        dmod = mod[1:].split("=")[0].split(",")[0]
+                        if mutant_named(dmod) or runs_unjudgeable(dmod):
                             return True
                         break
                     k += 1 if rest.startswith("t") else 0
@@ -2101,8 +2175,8 @@ class Judge:
                         code = True
                         if code_runs_mutant(rest):  # attached code (`-esystem(...)`) has no word boundary above
                             return True
-                    elif ch in "Mmr" and mutant_named(rest.split("=")[0]):
-                        return True  # perl -Mmutants, ruby -r ./mutants.rb
+                    elif ch in "Mmr" and (mutant_named(rest.split("=")[0]) or runs_unjudgeable(rest.split("=")[0])):
+                        return True  # perl -Mmutants, ruby -r ./mutants.rb (any preload, registry unreadable)
                     break
                 if ch in attached_only:
                     break
@@ -2317,15 +2391,20 @@ def hand_mutation_run(command: str, cmds: list, writes: list) -> bool:
 def refuses(command: str, depth: int = 0, outer=None) -> bool:
     if depth > MAX_DEPTH:
         return True  # shell code nested this deep is not read: refused rather than let through
-    if SANDBOX_EXPANSION_SET.search(command):
+    for m in SANDBOX_EXPANSION_SET.finditer(command):
         # TXE-9350 D3: ${MUTATE_SANDBOXED=x} / ${MUTATE_SANDBOXED:=x} assigns while expanding. It is
         # searched in the RAW text, quoting ignored: a quote-aware scan was fooled by an apostrophe
         # in a comment or here-document hiding a real expansion after it (security review of
-        # 98fdeaec8). So a single-quoted or here-document mention (`git commit -m '... ${X:=1}'`)
-        # is refused too: a known false positive, accepted for failing closed.
-        if REG is not None:
-            REG.flag_set = True
-        return True
+        # 98fdeaec8). So a single-quoted or quoted-here-document mention (`git commit -m '...
+        # ${X:=1}'`) is refused too: a known false positive, accepted for failing closed. Only a `$`
+        # escaped by an ODD run of backslashes (`\${X:=1}`) is skipped: `\\${X:=1}` still expands.
+        k, backslashes = m.start(), 0
+        while k - 1 - backslashes >= 0 and command[k - 1 - backslashes] == "\\":
+            backslashes += 1
+        if backslashes % 2 == 0:
+            if REG is not None:
+                REG.flag_set = True
+            return True
     judge = Judge(depth, outer)
     parser = Parser(command, depth)
     cmds = parser.parse()

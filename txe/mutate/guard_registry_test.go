@@ -29,7 +29,9 @@ package mutate_test
 // case (the parse caches _read_only_cache and _view_cache persist across a batch, keyed by code
 // text); the process's own cwd (the package directory, not the case's: main() reads the input's
 // cwd, and its os.getcwd() fallback for input without one is tested nowhere); process termination.
-// TestGuardRegistryHookProcess covers the hook path end to end for three cases only.
+// TestGuardRegistryHookProcess covers the hook path end to end only for four hook invocations in
+// three worlds: the exact refusal, one allowed wrapper form, and a broken registry's refusal and
+// its allowed `git status`.
 
 import (
 	"bytes"
@@ -246,6 +248,9 @@ func (w *regWorld) expect(t *testing.T, cwd string, code int, cmds ...string) {
 		assert.Equal(t, code, v.Code, "%s (%s)", cmds[i], v.Stderr)
 		if code == 2 {
 			assert.Contains(t, v.Stderr, "Refused", cmds[i])
+			// An internal error or a deadline also refuses; neither is the intended refusal.
+			assert.NotContains(t, v.Stderr, "could not read this command", cmds[i])
+			assert.NotContains(t, v.Stderr, "did not judge this command in time", cmds[i])
 		} else {
 			assert.Empty(t, v.Stderr, cmds[i])
 		}
@@ -687,6 +692,50 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 			"python3 -c 'def f():\n    from tests.scripts import test_prod_release\nf()'",
 		)
 	})
+	// The independent review of 98fdeaec8 (review/codex-review-3.md), one regression each.
+	t.Run("R3-1 a wrapper-, rx- or ssh-named symlink to a consumer", func(t *testing.T) {
+		target := filepath.Join(w.wt, "ops/ci/test-apply-prod-alertmanager.sh")
+		dir := filepath.Join(w.tmp, "wrapper-names")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		for _, n := range []string{"env", "rx", "ssh", "timeout"} {
+			require.NoError(t, os.Symlink(target, filepath.Join(dir, n)))
+		}
+		w.refused(t, w.other, filepath.Join(dir, "env"), filepath.Join(dir, "rx"),
+			filepath.Join(dir, "ssh")+" host", filepath.Join(dir, "timeout")+" 5")
+	})
+	t.Run("R3-2 a quoted cd, and env -C, are directory changes", func(t *testing.T) {
+		other := filepath.Join(w.tmp, "elsewhere-r3")
+		w.tripwire(t, other, "ops/ci/test-validate-cronjob-timezone.sh")
+		for _, c := range []string{
+			"'cd' " + other + " && bash ops/ci/test-validate-cronjob-timezone.sh",
+			`"cd" ` + other + "; bash ops/ci/test-validate-cronjob-timezone.sh",
+			"env '-C' " + other + " bash ops/ci/test-validate-cronjob-timezone.sh",
+		} {
+			code, stderr := w.judge(t, c, w.wt)
+			assert.Equal(t, 2, code, c)
+			assert.Contains(t, stderr, "changes directory before it", c)
+		}
+	})
+	t.Run("R3-3 a one-line conditional import", func(t *testing.T) {
+		w.refused(t, w.wt, "python3 -c 'if True: import tests.scripts.test_prod_release'")
+	})
+	t.Run("R3-4 a broken registry: every preload position fails closed", func(t *testing.T) {
+		broken := w.worktree(t, filepath.Join(w.tmp, "r3-4"), nil)
+		require.NoError(t, os.WriteFile(filepath.Join(broken, "ops/ci/mutant-consumers.json"), []byte("{"), 0o644))
+		w.tripwire(t, broken, "check")
+		w.refused(t, broken,
+			"node --require ./check -e ''", "node -r ./check -e ''", "node --import=./check -e ''",
+			"ruby -r ./check -e ''", "perl -Mcheck -e 1",
+			"python3 -W ignore::tests.scripts.check.W -c 'print(1)'",
+		)
+		w.allowed(t, broken, "git status")
+	})
+	t.Run("R3-6 inert shell data naming the trust bit", func(t *testing.T) {
+		w.allowed(t, w.wt, "printf -v message '%s' MUTATE_SANDBOXED", `echo \${MUTATE_SANDBOXED:=1}`,
+			"read -p MUTATE_SANDBOXED answer < /dev/null")
+		w.refused(t, w.wt, `echo \\${MUTATE_SANDBOXED:=1}`, "read -a MUTATE_SANDBOXED < /dev/null",
+			"printf -vMUTATE_SANDBOXED %s 1", `V=MUTATE_SANDBOXED; export "$V"`)
+	})
 	t.Run("P2-9 a launcher name that is $0 data", func(t *testing.T) {
 		w.allowed(t, w.wt, `bash -c 'printf "%s\n" "$@"' mutate-sandboxed ops/ci/test-apply-prod-alertmanager.sh`)
 	})
@@ -922,8 +971,11 @@ func TestGuardRegistryBroken(t *testing.T) {
 		}
 	}
 
-	// TXE-9233's valid runner-mutated entry is in every fixture registry: it breaks nothing.
-	w.allowed(t, w.wt, "bash ops/ci/test-unregistered.sh", "rx bash ops/ci/test-validate-cronjob-timezone.sh")
+	// TXE-9233's valid runner-mutated entry is in every fixture registry: it breaks nothing (a
+	// broken registry would refuse both of these). A data file run through rx is refused instead:
+	// its bytes are on another host (review 3, finding 5).
+	w.allowed(t, w.wt, "bash ops/ci/test-unregistered.sh", "bash ops/ci/test-validate-cronjob-timezone.sh")
+	w.refused(t, w.wt, "rx bash ops/ci/test-validate-cronjob-timezone.sh")
 }
 
 func last(reg map[string]any) map[string]any {
