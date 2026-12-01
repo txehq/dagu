@@ -1,0 +1,356 @@
+{
+  "version": 1,
+  "about": "TXE-8034. Every test in this repository that builds and runs an executable mutant (operational code edited on purpose), and every 'Mutation-test' step whose mutations are only data. A code or seam consumer runs in CI only through `python3 -I ops/ci/mutant_sandbox.py --suite <id>`, which runs the suite inside the pinned mutate-sandboxed boundary. tests/scripts/test_mutant_consumers.py fails CI on an unregistered consumer, on a workflow that runs one any other way, and on a broken launcher contract. Its detector is a heuristic over source text, not a proof. Field meanings (kind; runner, where \"suite\" for a data file means a CI workflow runs it outside the sandbox, by path or in python-tests' ordinary pytest run; and each data entry's sha256, the bytes its classification was reviewed at, refused when the file differs) are in that check's docstring.",
+  "images": {
+    "actions-runner": "ghcr.io/actions/actions-runner@sha256:759a1d94a15b05941aba5196974ff43fe15b4cbba29b694b35cbc32a1166b232",
+    "ci-python": "ghcr.io/txehq/txe/ci-python@sha256:c971bdae00fcf61ac204341df239c98d089bef8c36d5124c50a2b94785005b68"
+  },
+  "suites": {
+    "merge-pr": {
+      "image": "actions-runner",
+      "reason": "actions/runner 2.338.2's image (ubuntu noble) has bash, git, jq and python3 in /usr/bin, the pinned PATH the suite probes; Go comes in as an owned copy.",
+      "command": [
+        "bash",
+        "ops/ci/test-merge-pr.sh",
+        "--groups",
+        "12"
+      ],
+      "go": {
+        "seed_packages": [
+          "./cmd/migrationcheck"
+        ]
+      },
+      "timeout_s": 1200,
+      "deadline_s": 1320,
+      "memory": "8g",
+      "cpus": "8",
+      "pids": 4096,
+      "max_output_mib": 64,
+      "max_disk_mib": 12288,
+      "artifacts": []
+    },
+    "protection-drift": {
+      "image": "actions-runner",
+      "reason": "jq and a working git on /usr/bin:/bin, both probed by the suite.",
+      "command": [
+        "bash",
+        "ops/ci/test-check-protection-drift.sh"
+      ],
+      "timeout_s": 420,
+      "deadline_s": 540,
+      "memory": "4g",
+      "cpus": "4",
+      "pids": 2048,
+      "max_output_mib": 32,
+      "max_disk_mib": 4096,
+      "artifacts": []
+    },
+    "ruleset-drift": {
+      "image": "actions-runner",
+      "reason": "jq on /usr/bin:/bin, probed by the suite.",
+      "command": [
+        "bash",
+        "ops/ci/test-check-ruleset-drift.sh"
+      ],
+      "timeout_s": 420,
+      "deadline_s": 540,
+      "memory": "4g",
+      "cpus": "4",
+      "pids": 2048,
+      "max_output_mib": 32,
+      "max_disk_mib": 4096,
+      "artifacts": []
+    },
+    "alertmanager-apply": {
+      "image": "ci-python",
+      "reason": "the renderer imports PyYAML (ci-python has it); jq comes in as an owned pinned release binary.",
+      "command": [
+        "bash",
+        "ops/ci/test-apply-prod-alertmanager.sh"
+      ],
+      "jq": true,
+      "timeout_s": 600,
+      "deadline_s": 720,
+      "memory": "4g",
+      "cpus": "4",
+      "pids": 2048,
+      "max_output_mib": 32,
+      "max_disk_mib": 4096,
+      "artifacts": []
+    },
+    "prod-delivery-coverage": {
+      "image": "ci-python",
+      "reason": "bash, python3 with PyYAML and git; the whole suite, because its baseline fixture patches the generator every case imports.",
+      "command": [
+        "bash",
+        "ops/ci/test-validate-prod-delivery-coverage.sh"
+      ],
+      "timeout_s": 1500,
+      "deadline_s": 1680,
+      "memory": "8g",
+      "cpus": "8",
+      "pids": 4096,
+      "max_output_mib": 32,
+      "max_disk_mib": 8192,
+      "artifacts": []
+    },
+    "pytest-mutants": {
+      "image": "ci-python",
+      "reason": "pytest 9.1.1, PyYAML and git; the root conftest keeps only the registered mutant tests when MUTATE_SANDBOXED=1. test_prod_release.py's base fixture needs xdist's testrun_uid and worker_id (owned pinned wheels, loaded by -p xdist.plugin) and renders with kustomize (owned pinned release binary); the other three consumers stub kubectl and need no cluster tool. test_prep_custody_stalls.py needs git and /proc (both in the image). test_hivelocity_pgcopy_stop_seams.py needs bash and a POSIX sh (both in the image) and no cluster tool. test_gh_sweep_budget_seams.py needs only python: its gh stubs run under the absolute sys.executable, and its /proc descriptor test runs where /proc exists. test_sandbox_walk_recorder.py (TXE-8825) needs python3 only. test_hivelocity_drift_follow_deadline.py (TXE-8860) needs bash, git, perl with POSIX, flock and coreutils on /usr/bin:/bin, and no cluster tool; its setUpClass fails closed on any that is missing.",
+      "kustomize": true,
+      "pytest_xdist": true,
+      "command": [
+        "python",
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "xdist.plugin",
+        "-v",
+        "tests/scripts/test_prod_release.py",
+        "deploy/gitops/tests/test_ceph_fstrim.py",
+        "tests/scripts/test_alert_remedies.py",
+        "tests/scripts/test_alert_execute.py",
+        "tests/scripts/test_prep_custody_stalls.py",
+        "tests/scripts/test_hivelocity_pgcopy_stop_seams.py",
+        "tests/scripts/test_gh_sweep_budget_seams.py",
+        "tests/scripts/test_sandbox_walk_recorder.py",
+        "tests/scripts/test_hivelocity_drift_follow_deadline.py"
+      ],
+      "timeout_s": 1500,
+      "deadline_s": 1680,
+      "memory": "8g",
+      "cpus": "4",
+      "pids": 4096,
+      "max_output_mib": 32,
+      "max_disk_mib": 8192,
+      "artifacts": []
+    }
+  },
+  "consumers": [
+    {
+      "file": "ops/ci/test-merge-pr.sh",
+      "kind": "code",
+      "runner": "suite",
+      "suite": "merge-pr",
+      "evidence": "mutant() writes an awk copy of ops/merge-pr.sh with guard blocks cut or replaced, and runs it; also roll_mutant, ttl_mutant, rs_mutant and mktemp -d \"$TMP/mutants/...\" copies"
+    },
+    {
+      "file": "ops/ci/test-check-protection-drift.sh",
+      "kind": "code",
+      "runner": "suite",
+      "suite": "protection-drift",
+      "evidence": "mutant() writes \"$TMP\"/mutant-<name>.sh from ops/check-protection-drift.sh and runs it"
+    },
+    {
+      "file": "ops/ci/test-check-ruleset-drift.sh",
+      "kind": "code",
+      "runner": "suite",
+      "suite": "ruleset-drift",
+      "evidence": "mutate() seds ops/check-ruleset-drift.sh or ops/ruleset-normalise.jq into $TMP/mutant.sh|mutant.jq and runs it"
+    },
+    {
+      "file": "ops/ci/test-apply-prod-alertmanager.sh",
+      "kind": "code",
+      "runner": "suite",
+      "suite": "alertmanager-apply",
+      "evidence": "ARM 3 writes ${REPO_ROOT}/ops/.txe1466-mutant.sh with the chmod defect restored and runs it (inside the sandbox, REPO_ROOT is the copy)"
+    },
+    {
+      "file": "ops/ci/test-validate-prod-delivery-coverage.sh",
+      "kind": "code",
+      "runner": "suite",
+      "suite": "prod-delivery-coverage",
+      "evidence": "reset_fixture copies ops/ci/gen-staging-overlay.py into the case tree and rewrites PRODUCTION_PRODUCTS; patch_file edits that copy further; the guard imports it"
+    },
+    {
+      "file": "tests/scripts/test_prod_release.py",
+      "kind": "code",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "builder": "mutant",
+        "edit_arg": [
+          1,
+          "old"
+        ]
+      },
+      "evidence": "mutant(tmp, old, new) writes prod-release.py with `old` replaced beside the files it loads; the World runs it. mutant(tmp, manifest=...) without `old` copies the script unedited and stays an ordinary test"
+    },
+    {
+      "file": "deploy/gitops/tests/test_ceph_fstrim.py",
+      "kind": "code",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "builder": "load",
+        "edit_arg": [
+          0,
+          "source"
+        ]
+      },
+      "evidence": "load(source.replace(check, \"\")) executes an edited copy of the trim script; load() with no argument, the module-level `trim`, is the shipped source"
+    },
+    {
+      "file": "tests/scripts/test_alert_remedies.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TheMutants"
+      },
+      "evidence": "TheMutants reassigns operational functions (build_allowlist, Journal.proposed_in_bucket) to broken ones"
+    },
+    {
+      "file": "tests/scripts/test_alert_execute.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TheMutants"
+      },
+      "evidence": "TheMutants reassigns operational functions (reapply_command, validate, executions_since) to broken ones"
+    },
+    {
+      "file": "tests/scripts/test_prep_custody_stalls.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TestNestedCustodyStalls"
+      },
+      "evidence": "TestNestedCustodyStalls starts real processes that stall (a nested git listing in prep_copy, run_in_group steps, an early-exit parent) and injects kill, wait and export_head failures (a reap timeout, a kill error, a second interruption, a nested custody failure), to show that each prep subtree's single owner kills and reaps it or reports failed custody (UNKNOWN); a stalled-subprocess test runs only in the sandbox"
+    },
+    {
+      "file": "tests/scripts/test_hivelocity_pgcopy_stop_seams.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TheMutants"
+      },
+      "evidence": "TheMutants (TXE-8826) replaces operational functions with stubs: grp_alive, kill and sleep in stream.sh's STOP_GRP_SH and job.sh's detached poll; the exec function passed to stop_detached; wait, kill, _kill_tree, sleep, date and the liveness function around bounded_stream; and, in two tests, cat or ls themselves, which inject an EIO or ESRCH error for one owned record, or a listing that fails partway. No stub signals anything, and no test reads a live /proc. Its only real child is bounded_stream's own `( : ) &`, which gets no signal"
+    },
+    {
+      "file": "tests/scripts/test_gh_sweep_budget_seams.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TheMutants"
+      },
+      "evidence": "TXE-8800: TheMutants starts real sweep processes against an owned gh stub, injects faults through gh_sweep_budget's _TEST_FAULT seam (interrupts, self-signals, exits without cleanup), leaves an orphan gh holding the host lock, and rebinds call_graphql and _now in-process; the file's only class, so every test in it runs only in the sandbox"
+    },
+    {
+      "file": "tests/scripts/test_sandbox_walk_recorder.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TheMutants"
+      },
+      "evidence": "TheMutants (TXE-8825) rebinds the sandbox boundary's own seams on private load_pinned modules: the pinned dir_usage (replaced by fakes before the launcher's walk recorder installs), the pinned module's clock, the recorder's clock and its record methods, and sys.stderr; and runs the real pinned dir_usage and room() over its own temporary directory"
+    },
+    {
+      "file": "tests/scripts/test_hivelocity_drift_follow_deadline.py",
+      "kind": "seam",
+      "runner": "pytest",
+      "suite": "pytest-mutants",
+      "select": {
+        "class": "TheMutants"
+      },
+      "evidence": "TXE-8860: TheMutants holds every test that executes the shipped drift-manifest-follow.sh, whose perl bounded() runs each fetch and install in its own process group and TERMs then KILLs that group at a deadline. Two tests set HV_FOLLOW_INSTALL_SECONDS=20 against a PATH-first fake ssh that hangs past it (one of them TERM-proof), so a REAL group signal is sent once ssh has started; the others run bounded() on its non-timeout path, which could also reach one (root's rulings, 2026-11-28). The tests themselves signal only their own direct child, through subprocess.run's timeout. It is the file's only class, so every test in it runs only in the sandbox"
+    },
+    {
+      "file": "ops/ci/test-validate-coversion-manifests.sh",
+      "kind": "data",
+      "runner": "suite",
+      "sha256": "962c260f24dbcd6650684bace93eaac3d9a8d8a794544052ba650554762c5f64",
+      "evidence": "copies the REAL guard unchanged and runs it over manifests edited with sed in a tree copy (AGENTS.md: an owned data copy fed to an offline validation test)"
+    },
+    {
+      "file": "ops/ci/test-validate-cronjob-timezone.sh",
+      "kind": "data",
+      "runner": "suite",
+      "sha256": "4d268a328fa6b2b58f36cbfccbd99033f75ec4ff36ae31953887008364c13664",
+      "evidence": "runs the real guard over CronJob manifests written into $WORK/tree"
+    },
+    {
+      "file": "ops/ci/test-validate-orphan-gc-args.sh",
+      "kind": "data",
+      "runner": "suite",
+      "sha256": "3d219fc8ef8fda0a9ce406de30b37557311f4213447828e2d6a49363e69f40b1",
+      "evidence": "feeds DAG text to a guard that parses it with ast and never imports it"
+    },
+    {
+      "file": "tests/scripts/test_go_cache_contract.py",
+      "kind": "data",
+      "runner": "suite",
+      "sha256": "b46ee49fcd021d7fdd327ed809cc1135017564f55072648d8d0c655f688d6f60",
+      "evidence": "an ordinary inert-data validator test, not code or seam mutation of an operational executable: it edits in-memory deep copies of the parsed workflows, the go-cache action.yml text (re-parsed with yaml.safe_load, never run) and the registry, monkeypatches only its own exemption tables, and feeds them to its own validator functions; no subprocess, exec, import of operational code or file write. CI collects it in python-tests' ordinary pytest run of tests/scripts/, outside the sandbox. Registered because the detector's def-name heuristic matches its accurately named helpers (load_mutant_registry, test_the_mutant_launcher_unlisted_is_refused): a false positive, pinned by test_mutant_consumers.py"
+    },
+    {
+      "file": "docs/specs/okr-authz-verification/33d1-mutants.sh",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "OKR-33d1 mutants applied to a migrated test database or to okr/internal/goals sources, then restored; run by hand against a database, never by a workflow"
+    },
+    {
+      "file": "docs/specs/okr-alert-zone/mutants.py",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "TXE-3304 mutants: each changes one line of OKR production code in place, runs its tests and restores the file; a spec-bundle tool run by hand, never by a workflow"
+    },
+    {
+      "file": "docs/specs/okr-authz-verification/33d2-mutants.py",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "OKR-33d2 mutants applied to the source against a migrated test database, then restored; run by hand, never by a workflow"
+    },
+    {
+      "file": "docs/specs/okr-failure-alerts/mutants.py",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "TXE-3310 mutants: each changes one line of OKR production code in place, runs its test and restores the file; run by hand, never by a workflow"
+    },
+    {
+      "file": "docs/specs/okr-home-own-review/mutants.py",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "TXE-3302 mutants on okr/internal/goals/access_requests.go, in place, then restored; run by hand, never by a workflow"
+    },
+    {
+      "file": "docs/specs/okr-release-acceptance/traceability-mutants.py",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "TXE-3292 mutants of the files traceability.py checks, each applied in place and restored; run by hand, never by a workflow"
+    },
+    {
+      "file": "docs/specs/tokun-rebrand/mutate-measure.sh",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "mutation evidence for verify-measure.sh: edited copies of measure.sh run under the suite; a spec-bundle tool run by hand, never by a workflow"
+    },
+    {
+      "file": "ops/ci/mutate-migrate-dropcolumn-barrier.py",
+      "kind": "code",
+      "runner": "none",
+      "evidence": "edits cmd/migrate/concurrentindex.go in place; a local tool no workflow may run (on a workstation it belongs to mutate-sandboxed)"
+    },
+    {
+      "file": "tests/scripts/test_hivelocity_pgcopy.py",
+      "kind": "runner-mutated",
+      "runner": "mutate-sandboxed",
+      "nodes": [
+        "tests/scripts/test_hivelocity_pgcopy.py::test_a_terminated_job_stops_its_detached_restore"
+      ],
+      "subjects": [
+        "ops/hivelocity/tenants/pgcopy"
+      ],
+      "sha256": "ddf4b75bef604f91191480d8813609f7102c65bc04807892fb71328ff1a6c269",
+      "evidence": "TXE-9223: the test runs the tree's own job.sh against stubs in its tmp_path and sends job.sh a real TERM, so the file stays HELD outside CI. It builds no mutant: a campaign's mutants edit job.sh in the sandbox runner's copy (M1: the step exit skips stop_detached; M2: job.sh ignores the TERM). It takes its source only from this tree (PGCOPY_SRC_DIR was removed with this entry)"
+    }
+  ],
+  "fixture": "TXE-9350 test fixture: txehq/txe ops/ci/mutant-consumers.json at main, plus the runner-mutated entry of txe PR 6251 (TXE-9233). The tests rewrite each data entry sha256 to the hash of the tripwire file they write."
+}

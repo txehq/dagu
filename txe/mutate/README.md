@@ -648,7 +648,8 @@ and process substitution, redirections, here-documents) and judges only what wou
   arguments, `--body`/`--text`/`-m` messages, paths given to cat, ls or shasum, a here-document
   written to a file, comments, and interpreter code that only mentions the names (prints them,
   counts them, edits text that contains them). `mutate-sandboxed` itself, and the guard's own
-  files (`mutant-run-guard`, `guard-hook.py`), are never refused.
+  files (`mutant-run-guard`, `guard-hook.py`), are never refused, except that a launcher naming a
+  registered txe consumer must be the installed wrapper in its run form (TXE-9350, below).
 - **File-edit tools (TXE-8344).** Codex sends a patch to its hooks as
   `{"tool_name": "apply_patch", "tool_input": {"command": "<patch>"}}`. That is the canonical name
   in openai/codex rust-v0.171.0 `core/src/tools/hook_names.rs`, where `Write` and `Edit` are
@@ -662,6 +663,109 @@ and process substitution, redirections, here-documents) and judges only what wou
     can begin with `*** Begin Patch`), and the hook registration's matcher is unchanged.
   - **Limit:** a patch that writes a mutant script is allowed, because writing runs nothing.
     Running that script afterwards is judged like any other command.
+- **txe's mutant-consumer registry (TXE-9350).** On 2026-12-01
+  `rx bash ops/ci/test-apply-prod-alertmanager.sh` ran a registered code consumer (suite
+  `alertmanager-apply`, whose arms write and run executable mutants) on remote-dev, outside the
+  sandbox. Its name says nothing about mutants, and `rx` was not a wrapper the guard read. The guard
+  now reads txe's `ops/ci/mutant-consumers.json` as a **heuristic input, not authentication**. The
+  file is mutable and consumers are matched by basename, so it only ever adds refusals: nothing in it
+  can allow what the name rules refuse.
+  - **Which registries:**
+    - the worktree that holds the hook input's `cwd`;
+    - the worktree of every path-like word in the command;
+    - the canonical clone `$HOME/Projects/txe`, whenever any of those is a txe worktree or `cwd`
+      is in no worktree at all, so a branch that drops an entry is still judged.
+    An entry that refuses in any of them refuses. A repository without the registry machinery is
+    never judged by it.
+  - **Refused:**
+    - **code and seam consumers**, in every position where the guard judges a script that executes
+      (also through `rx`, which is read the way rx parses its arguments, and through `ssh`, whose
+      command words are read as shell code). A `pytest` consumer is not judged under pytest: that
+      is CI's ordinary run, where txe's conftest and builders fence the mutant tests;
+    - **a data consumer whose run file does not verify.** The file the word actually runs is
+      resolved from the hook's cwd, following symlinks before `..` as the kernel does. It must be a
+      registered entry's own file, and its bytes must match the pin of every data entry of that
+      name in every registry read. These are unverified:
+      - a copy elsewhere;
+      - a missing or unreadable file;
+      - a revision (`rev:path`);
+      - a remote file (inside `ssh` or `rx`);
+      - a relative path after a directory change (`cd`, `pushd`, `-C`);
+    - **a symlink to a consumer** under another name, from any repository, and a Python module path
+      whose last component is a consumer's `<name>.py` (`python3 -m`, `runpy`, an import);
+    - **a command that may set `MUTATE_SANDBOXED` at execution time.** That covers a shell
+      assignment, `export`/`declare`/`readonly`/`local`/`read`/`getopts`/`mapfile`/`printf -v` naming
+      it, and a `${MUTATE_SANDBOXED:=...}` expansion or arithmetic assignment (`(( ))`, `$(( ))`,
+      `let`, a subscript). Those are read from the spans the parser actually expands, so the same
+      text in single quotes, a comment or a quoted here-document stays data. It also covers
+      interpreter code that names it at all, unless `python3 -I`'s read-only grammar clears it; that
+      is a known false positive for code that only prints it.
+  - **TXE-9233's `runner-mutated` kind** is validated and authorizes nothing: such a file is judged as
+    if unregistered.
+  - **A registry that cannot be read** refuses every command that runs a script, judged by position
+    (an interpreter's operand, `source`, a shell's stdin, a program given as a path), not by file
+    suffix. That covers a registry that is:
+    - missing with the machinery present;
+    - unreadable, a FIFO or over 4 MiB (it is read without blocking or following a symlink);
+    - not JSON, or with a duplicate key or an unknown kind;
+    - failing the shape check.
+
+    Commands that run no script still pass, so the registry can be restored. Every word of the
+    command is resolved, with no cap. The whole judgement runs under the hook's own 7 s deadline,
+    and a judgement that does not finish is refused.
+  - **The only local entry point** is the installed wrapper written as its path
+    (`~/.coding_global/bin/mutate-sandboxed`, `$HOME/...` or `${HOME}/...`), with `--tree`,
+    `--image sha256:<id>` and the consumer only after `--`. A launcher's command is judged as a
+    command (`-- bash -c '...'` included), not as file names. Neither of these authorizes anything:
+    - the bare name on PATH, another file of that name, or a launcher name elsewhere in the command;
+    - CI's `ops/ci/mutant_sandbox.py`, which is CI's own entry and still refused here by its name.
+  - **Scope.** This check prevents ACCIDENTAL plain execution of a registered consumer through the
+    ordinary shell, wrapper and path forms agents type, including the quoting tools generate
+    (`'\''`, `$'...\n'`). It is a heuristic over command text, NOT an adversarial security
+    boundary. A determined agent can get past it.
+  - **Not seen, so the consumer runs unrefused.** Each example below runs
+    `ops/ci/test-apply-prod-alertmanager.sh` or sets the trust bit:
+    - a file name built at run time: `f=ops/ci/test-apply-prod-$X.sh; bash "$f"`;
+    - a brace expansion that yields it: `bash ops/ci/test-apply-prod-{alertmanager,x}.sh`;
+    - a function or alias defined in an EARLIER call: `t() { bash ops/ci/test-apply-prod-alertmanager.sh; }` in one call, then `t` in the next. Each call is judged alone;
+    - a renamed copy: `cp ops/ci/test-apply-prod-alertmanager.sh /tmp/t.sh && bash /tmp/t.sh`;
+    - a consumer run from inside another script, a Makefile target or a git hook: `make check`;
+    - a program the guard does not know that runs its arguments: `mytool bash <consumer>`,
+      `orca terminal send --text '...'`, `tmux send-keys '...'`, `docker exec`, `kubectl exec`;
+    - a command word built from an expansion: `${X}d /tmp && bash ops/ci/<data>.sh` (only the
+      data-pin exemption depends on seeing the directory change);
+    - a registry weakened in every copy read (`TestGuardRegistryWeakened` pins this);
+    - `ssh host "bash -c '<code>' \$0 <args>" < <consumer>` where the code runs its arguments in a
+      way the guard does not list. Listed: `$@`, `$1`, `$0`, `${!n}`, `BASH_ARGV`, `eval`,
+      `for x;`, `select`, `getopts`, `/proc/`. Unlisted examples: `set -- "$@"; "${@:1}"`, or the
+      arguments read back from a file;
+    - the option grammar of interpreters other than shells, python and node when they read a
+      program from ssh's forwarded stdin (`ssh host ruby -E utf-8 - < x`, php, Rscript). Every
+      registered consumer is a shell or Python file, so this matters only for the
+      unreadable-registry fail-closed rule, where such a run is not refused;
+    - the trust bit set by code the guard cannot read: a script file that sets it, or a variable
+      name built at run time;
+    - the trust bit set through an arithmetic context the parser does not record, all deliberate
+      constructions rather than ordinary use: `echo $[MUTATE_SANDBOXED=1]` (deprecated syntax),
+      `for ((MUTATE_SANDBOXED=1; 0; )); do :; done`, `[[ MUTATE_SANDBOXED=1 -eq 1 ]]`, an
+      indirect `V=MUTATE_SANDBOXED; : ${!V:=1}`, and `unset 'a[MUTATE_SANDBOXED=1]'`.
+      Consequence: a later command in the same call sees the flag set. The sandbox's other fixed
+      facts (cwd `/work/src`, TMPDIR `/work/sandbox/`) are still required by txe's conftest.
+
+    CI's `mutant-consumers-check.py` remains the backstop for what runs in CI.
+  - **Refused although harmless (known false positives):**
+    - interpreter code that names `MUTATE_SANDBOXED` outside `python3 -I`'s read-only grammar
+      (`node -e 'console.log("MUTATE_SANDBOXED")'`);
+    - `bash -n <consumer>`;
+    - an arithmetic body that STARTS with a word containing `MUTATE_` (`(( MUTATE_SANDBOXED == 1 ))`,
+      `$(( ++MUTATE_SANDBOXED_COUNT ))`). This is pre-existing, not from this change: the reader
+      also reads the body as commands, and the name rule refuses `MUTATE...` as a program, as the
+      guard did before TXE-9350;
+    - a registered DATA consumer run through `rx` or `ssh` (its bytes are remote);
+    - a data consumer run by a relative path in a command that mentions `cd`, `pushd` or `-C`
+      anywhere;
+    - Python code with a coding declaration, in a txe worktree.
+  - The tests are in `guard_registry_test.go`.
 
 The case lists in `mutate_test.go` (`guardRefused`, `guardAllowed`) hold the v3 rollout's
 acceptance cases and every false positive observed since, in their observed shape. The reader
