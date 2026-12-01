@@ -2668,6 +2668,7 @@ def remote_reads_stdin(remote: str):
                 inner = remote_reads_stdin(" ".join([payload] + [shlex.quote(x) for x in rest]))
                 if inner is not None:
                     return inner
+                break  # the split payload is the command: judged, so the option scan ends here
             break
         ws = program_words(raw)
         if not ws:

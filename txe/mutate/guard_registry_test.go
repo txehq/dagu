@@ -45,6 +45,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -942,6 +943,11 @@ func TestGuardRegistryReviewP1(t *testing.T) {
 	})
 	t.Run("R8-2 ssh stdin through env -u NAME -S", func(t *testing.T) {
 		w.refused(t, w.wt, `ssh remote-dev "env -u FOO -S 'python3 -'" < tests/scripts/test_prod_release.py`)
+		// Connector P2 on a32d0ffea: a split payload that reads no program ended in an endless option
+		// scan, refused only at the deadline. It is allowed, and well inside the deadline.
+		start := time.Now()
+		w.allowed(t, w.wt, `ssh remote-dev "env -S 'echo hello'" < /dev/null`, `ssh remote-dev "env -iS 'true'" < /dev/null`)
+		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 	t.Run("R8-3 bash -c's code is its first operand; $0 and later words are data", func(t *testing.T) {
 		w.allowed(t, w.wt, `ssh remote-dev "bash -c 'cat' bash" < ops/ci/test-apply-prod-alertmanager.sh`)
