@@ -14,10 +14,10 @@ package mutate_test
 // fake docker runs on the host with the run's own directory standing in for /work. No runner or
 // operational code is mutated. Every path a fixture command names is inside its t.TempDir().
 //
-// Red today: TestAbortedHarnessExitIsNotKill and TestRetainedRunsCountAgainstWorkBound fail on
-// behaviour (the runner says KILLED and deletes the evidence). Every other test fails first on a
-// flag the runner does not have yet (interface red): acceptance coverage, not evidence of the
-// defect.
+// Red today: TestAbortedHarnessExitIsNotKill (classification: the runner says KILLED) and
+// TestFlaggedRunDirectoryIsKept (retention: the run's directory is deleted) fail on behaviour.
+// Every other test fails first on a flag or a report field the runner does not have yet
+// (interface red): acceptance coverage, not evidence of the defect.
 
 import (
 	"bytes"
@@ -129,6 +129,16 @@ func ids(v any) []string {
 	return out
 }
 
+// noDockerRun asserts the runner started no container. A refusal in argument parsing calls no
+// docker at all, so the fake docker's log may not exist (red run 1 found dockerRuns fails then).
+func noDockerRun(t *testing.T, log string) {
+	t.Helper()
+	if _, err := os.Stat(log); os.IsNotExist(err) {
+		return
+	}
+	assert.Empty(t, dockerRuns(t, log), "refused before any docker run")
+}
+
 func reason(t *testing.T, o outcome, name string) string {
 	t.Helper()
 	return fmt.Sprint(o.result(t, name)["class_reason"])
@@ -184,6 +194,20 @@ func TestAbortedHarnessExitIsNotKill(t *testing.T) {
 	}
 }
 
+// The flagged run's own directory, with the state it left there, survives the campaign. It uses
+// no new flag, and it asserts on the result's "dir" (a field results already carry) BEFORE the
+// exit code. BEHAVIOURAL red on retention: today discard() deletes the directory and the work
+// directory is removed on exit 0.
+func TestFlaggedRunDirectoryIsKept(t *testing.T) {
+	f := newFixture(t, passingCheck)
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("aborted", "echo state > ../barrier.left; exit 143")}))
+	dir := fmt.Sprint(o.result(t, "aborted")["dir"])
+	assert.FileExists(t, filepath.Join(dir, "barrier.left"), "the run's own directory and its state are kept")
+	work, _ := o.report["workdir"].(string)
+	assert.DirExists(t, work)
+	assert.Equal(t, 5, o.code, o.stdout+o.stderr)
+}
+
 // Reserved codes can never be declared kills: 0, docker's 125 to 127, and 128 to 255.
 func TestKillExitRefusesReservedCodes(t *testing.T) {
 	for _, code := range []string{"0", "125", "126", "127", "128", "129", "137", "143", "255", "256", "-1"} {
@@ -192,7 +216,7 @@ func TestKillExitRefusesReservedCodes(t *testing.T) {
 			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--kill-exit", code)
 			require.Equal(t, 2, o.code, o.stdout+o.stderr)
 			assert.Contains(t, o.stderr, "--kill-exit "+code+" is reserved")
-			assert.Empty(t, dockerRuns(t, f.log), "refused before any docker run")
+			noDockerRun(t, f.log)
 		})
 	}
 }
@@ -433,7 +457,7 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 			"--harness-tests", f.idList(t, "harness-tests.json", "suite.HarnessReap.*"))
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "not in the expected selection")
-		assert.Empty(t, dockerRuns(t, f.log))
+		noDockerRun(t, f.log)
 	})
 	t.Run("outcomes need a selection", func(t *testing.T) {
 		f := newFixture(t, outcomesCheck)
@@ -458,8 +482,9 @@ func TestRetentionIsBounded(t *testing.T) {
 }
 
 // Retention is bounded by size too: the work-directory bound counts retained runs and stops the
-// campaign rather than trimming them. BEHAVIOURAL red: today the 143 "kills" are confirmed, every
-// directory is discarded, and the campaign exits 0.
+// campaign rather than trimming them. INTERFACE red (red run 1, corrected): today the campaign
+// already stops with exit 6 here, for another reason (m1's directory is still present while its
+// confirmation is copied), and the test fails only on the missing report["retained"].
 func TestRetainedRunsCountAgainstWorkBound(t *testing.T) {
 	f := newFixture(t, passingCheck)
 	require.NoError(t, os.WriteFile(filepath.Join(f.tree, "pad.bin"), make([]byte, 2<<20), 0o644))
