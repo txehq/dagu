@@ -5,29 +5,44 @@
 
 package mutate_test
 
-// TXE-9581: a kill caused by the harness, not by a test of the mutated property, is
-// NON-DISCRIMINATING, a finding, and its run's directory is retained, even when the campaign
-// exits 0. The design is TXE-9581-DESIGN.md beside this file. These tests use the fixture and
-// fake docker of mutate_test.go: no container, no real mutant.
+// TXE-9581: a kill caused by the harness, not by a test of the mutated property, is a finding,
+// and the evidence of every flagged run is retained, even when the campaign exits 0. The design
+// is TXE-9581-DESIGN.md beside this file.
+//
+// These tests run the real, unmodified runner against the fake docker of mutate_test.go: no
+// container starts. The "mutants" edit only the fixture's check.sh under t.TempDir(), which the
+// fake docker runs on the host with the run's own directory standing in for /work. No runner or
+// operational code is mutated. Every path a fixture command names is inside its t.TempDir().
+//
+// Red today: TestAbortedHarnessExitIsNotKill and TestRetainedRunsCountAgainstWorkBound fail on
+// behaviour (the runner says KILLED and deletes the evidence). Every other test fails first on a
+// flag the runner does not have yet (interface red): acceptance coverage, not evidence of the
+// defect.
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// writeOutcomes is shell that writes the structured outcomes file the runner names in
-// MUTATE_OUTCOMES (design step 4).
+// writeOutcomes is shell that writes a complete outcomes file where the runner names it.
 func writeOutcomes(tests string) string {
-	return `printf '%s' '{"version":1,"tests":[` + tests + `]}' > "$MUTATE_OUTCOMES"`
+	return `printf '%s' '{"version":1,"complete":true,"tests":[` + tests + `]}' > "$MUTATE_OUTCOMES"`
 }
 
 const (
+	subjectID     = "subject.Guard.test_guard"
+	reapID        = "suite.HarnessReap.test_reap"
 	subjectPassed = `{"id":"subject.Guard.test_guard","outcome":"passed"}`
 	subjectFailed = `{"id":"subject.Guard.test_guard","outcome":"failed"}`
 	subjectError  = `{"id":"subject.Guard.test_guard","outcome":"error"}`
@@ -35,16 +50,28 @@ const (
 	reapError     = `{"id":"suite.HarnessReap.test_reap","outcome":"error"}`
 )
 
-// outcomesCheck passes and reports two passing tests: a subject test and a harness test.
-var outcomesCheck = "#!/bin/sh\n" + writeOutcomes(subjectPassed+","+reapPassed) + "\n: GUARD\nexit 0\n"
+// checkWith passes with the given outcome entries.
+func checkWith(tests string) string {
+	return "#!/bin/sh\n" + writeOutcomes(tests) + "\n: GUARD\nexit 0\n"
+}
 
-// harnessList declares the campaign's harness tests (design step 4, --harness-tests).
-func (f fixture) harnessList(t *testing.T, ids ...string) string {
+// outcomesCheck passes and reports the whole expected selection as passed.
+var outcomesCheck = checkWith(subjectPassed + "," + reapPassed)
+
+func (f fixture) idList(t *testing.T, name string, ids ...string) string {
 	t.Helper()
-	p := filepath.Join(f.root, "harness-tests.json")
-	raw := `["` + strings.Join(ids, `","`) + `"]`
-	require.NoError(t, os.WriteFile(p, []byte(raw), 0o644))
+	raw, err := json.Marshal(ids)
+	require.NoError(t, err)
+	p := filepath.Join(f.root, name)
+	require.NoError(t, os.WriteFile(p, raw, 0o644))
 	return p
+}
+
+// outcomesArgs turns on structured outcomes with the fixture's selection and harness list.
+func (f fixture) outcomesArgs(t *testing.T) []string {
+	t.Helper()
+	return []string{"--outcomes", "--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID),
+		"--harness-tests", f.idList(t, "harness-tests.json", reapID)}
 }
 
 func guardMutant(name, body string) map[string]any {
@@ -63,28 +90,37 @@ func (o outcome) result(t *testing.T, name string) map[string]any {
 	return nil
 }
 
-func (o outcome) retained(t *testing.T) []map[string]any {
+// retained maps each retained run's name to its entry, after checking that the run's directory,
+// its log and (when it has one) its outcomes copy are all still on disk.
+func (o outcome) retained(t *testing.T) map[string]map[string]any {
 	t.Helper()
 	list, ok := o.report["retained"].([]any)
 	require.Truef(t, ok, "report has no retained list: %v", o.report["retained"])
-	var out []map[string]any
+	out := map[string]map[string]any{}
 	for _, r := range list {
-		out = append(out, r.(map[string]any))
+		m := r.(map[string]any)
+		name := fmt.Sprint(m["name"])
+		assert.DirExists(t, fmt.Sprint(m["dir"]), name)
+		assert.FileExists(t, fmt.Sprint(m["log"]), name)
+		if p, _ := m["outcomes"].(string); p != "" {
+			assert.FileExists(t, p, name)
+		}
+		assert.Contains(t, o.stderr, fmt.Sprintf("retained: %s: %s", name, m["dir"]))
+		out[name] = m
 	}
 	return out
 }
 
 // requireKept asserts the work directory is still on disk and stderr names it.
-func (o outcome) requireKept(t *testing.T) string {
+func (o outcome) requireKept(t *testing.T) {
 	t.Helper()
 	work, _ := o.report["workdir"].(string)
 	require.NotEmpty(t, work)
 	assert.DirExists(t, work)
 	assert.Contains(t, o.stderr, "work directory kept: "+work)
-	return work
 }
 
-func idList(v any) []string {
+func ids(v any) []string {
 	list, _ := v.([]any)
 	var out []string
 	for _, x := range list {
@@ -93,8 +129,42 @@ func idList(v any) []string {
 	return out
 }
 
+func reason(t *testing.T, o outcome, name string) string {
+	t.Helper()
+	return fmt.Sprint(o.result(t, name)["class_reason"])
+}
+
+// invokeWithin runs the runner like fixture.invoke, under an external deadline: a run that would
+// block (on a FIFO, say) fails the test instead of hanging the package.
+func (f fixture) invokeWithin(t *testing.T, limit time.Duration, mutants string, extra ...string) outcome {
+	t.Helper()
+	report := filepath.Join(f.root, "report.json")
+	_ = os.Remove(report)
+	args := []string{"-I", "-B", script(t, "mutate-sandboxed.py"), "--mutants", mutants, "--tree", f.tree,
+		"--shared-modcache", f.modcache, "--shared-gocache", f.gocache, "--workdir-root", f.workRoot,
+		"--docker", f.docker, "--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image"}
+	args = append(append(args, extra...), "--", "sh", "check.sh")
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, python(t), args...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	require.NoErrorf(t, ctx.Err(), "the runner did not finish within %s: %s", limit, errb.String())
+	o := outcome{stdout: out.String(), stderr: errb.String()}
+	if ee, ok := err.(*exec.ExitError); ok {
+		o.code = ee.ExitCode()
+	} else {
+		require.NoError(t, err)
+	}
+	if raw, err := os.ReadFile(report); err == nil {
+		require.NoError(t, json.Unmarshal(raw, &o.report))
+	}
+	return o
+}
+
 // Lane D r6.8: a harness ended by SIGTERM (143) or SIGHUP (129), or aborted (2), is not a kill.
-// No --outcomes is needed: only declared kill exits (default 1) can kill.
+// No --outcomes is needed: only a declared kill exit (default 1) can kill. BEHAVIOURAL red.
 func TestAbortedHarnessExitIsNotKill(t *testing.T) {
 	for _, code := range []int{143, 129, 2} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -102,110 +172,189 @@ func TestAbortedHarnessExitIsNotKill(t *testing.T) {
 			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("aborted", fmt.Sprintf("exit %d", code))}))
 			require.Equal(t, 5, o.code, o.stdout+o.stderr)
 			assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["aborted"])
-			assert.Contains(t, fmt.Sprint(o.result(t, "aborted")["class_reason"]), fmt.Sprintf("exit %d", code))
+			assert.Contains(t, reason(t, o, "aborted"), fmt.Sprintf("exit %d", code))
 			assert.NotContains(t, o.stdout, "findings: 0")
-			assert.Contains(t, o.stdout, "non-discriminating: 1")
-			assert.Len(t, dockerRuns(t, f.log), 3, "baseline, the mutant, baseline after: no confirmation run")
+			assert.Contains(t, o.stdout, "mutants: 0/1 killed; non-discriminating: 1; harness errors: 0; findings: 1")
+			assert.Len(t, dockerRuns(t, f.log), 3, "baseline, the mutant, baseline after: a finding is not re-run")
 			o.requireKept(t)
 			kept := o.retained(t)
-			require.Len(t, kept, 1)
-			assert.Equal(t, "aborted", kept[0]["name"])
-			assert.DirExists(t, fmt.Sprint(kept[0]["dir"]))
+			assert.Len(t, kept, 1)
+			assert.Contains(t, kept, "aborted")
 		})
 	}
 }
 
-// A campaign may declare another kill exit.
+// Reserved codes can never be declared kills: 0, docker's 125 to 127, and 128 to 255.
+func TestKillExitRefusesReservedCodes(t *testing.T) {
+	for _, code := range []string{"0", "125", "126", "127", "128", "129", "137", "143", "255", "256", "-1"} {
+		t.Run(code, func(t *testing.T) {
+			f := newFixture(t, passingCheck)
+			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--kill-exit", code)
+			require.Equal(t, 2, o.code, o.stdout+o.stderr)
+			assert.Contains(t, o.stderr, "--kill-exit "+code+" is reserved")
+			assert.Empty(t, dockerRuns(t, f.log), "refused before any docker run")
+		})
+	}
+}
+
+// A campaign may declare another kill exit; an undeclared one is still not a kill.
 func TestDeclaredKillExit(t *testing.T) {
 	f := newFixture(t, passingCheck)
-	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("two", "exit 2")}), "--kill-exit", "1", "--kill-exit", "2")
-	require.Equal(t, 0, o.code, o.stdout+o.stderr)
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("two", "exit 2"), guardMutant("three", "exit 3")}),
+		"--kill-exit", "1", "--kill-exit", "2")
+	require.Equal(t, 5, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "KILLED", o.outcomes()["two"])
+	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["three"])
+	assert.Contains(t, o.stdout, "kill exits: {1, 2}")
 }
 
 // B26's shape: the only failing test is a declared harness test. The run's forensic state (a
-// file the run left in its own directory) survives.
+// file the run left in its own directory) and its outcomes copy survive.
 func TestHarnessErrorOnlyIsNonDiscriminating(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
 	m := guardMutant("B26-like", writeOutcomes(subjectPassed+","+reapError)+"; echo state > ../barrier.left; exit 1")
-	o := f.run(t, f.mutants(t, []map[string]any{m}),
-		"--outcomes", "--harness-tests", f.harnessList(t, "suite.HarnessReap.*"))
+	o := f.run(t, f.mutants(t, []map[string]any{m}), f.outcomesArgs(t)...)
 	require.Equal(t, 5, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["B26-like"])
 	r := o.result(t, "B26-like")
 	assert.Equal(t, "harness error only", r["class_reason"])
-	assert.Equal(t, []string{"suite.HarnessReap.test_reap"}, idList(r["harness_errors"]))
-	assert.Empty(t, idList(r["subject_failures"]))
-	assert.FileExists(t, fmt.Sprint(r["outcomes"]), "the outcomes copy outlives the run directory")
+	assert.Equal(t, []string{reapID}, ids(r["harness_errors"]))
+	assert.Empty(t, ids(r["subject_failures"]))
 	assert.Contains(t, o.stdout, "mutants: 0/1 killed; non-discriminating: 1; harness errors: 1; findings: 1")
 	assert.Contains(t, o.stderr, "FINDING: B26-like: NON-DISCRIMINATING")
+	assert.Len(t, dockerRuns(t, f.log), 3, "a finding is not re-run")
 	o.requireKept(t)
 	kept := o.retained(t)
-	require.Len(t, kept, 1)
-	assert.Equal(t, "B26-like", kept[0]["name"])
-	assert.FileExists(t, filepath.Join(fmt.Sprint(kept[0]["dir"]), "barrier.left"))
+	require.Contains(t, kept, "B26-like")
+	assert.FileExists(t, filepath.Join(fmt.Sprint(kept["B26-like"]["dir"]), "barrier.left"))
+	copied, err := os.ReadFile(fmt.Sprint(kept["B26-like"]["outcomes"]))
+	require.NoError(t, err)
+	assert.Contains(t, string(copied), reapError, "the copy holds the bytes the run wrote")
 }
 
 // An exception from harness code, reported by the harness itself as a tagged entry, needs no
-// declared list.
+// listed id.
 func TestHarnessTaggedExceptionIsNonDiscriminating(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
-	m := guardMutant("tagged", writeOutcomes(subjectPassed+`,{"id":"injector","outcome":"error","harness":true}`)+"; exit 1")
-	o := f.run(t, f.mutants(t, []map[string]any{m}), "--outcomes")
+	tagged := `{"id":"suite.HarnessReap.test_reap","outcome":"error","harness":true}`
+	m := guardMutant("tagged", writeOutcomes(subjectPassed+","+tagged)+"; exit 1")
+	args := []string{"--outcomes", "--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID)}
+	o := f.run(t, f.mutants(t, []map[string]any{m}), args...)
 	require.Equal(t, 5, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["tagged"])
-	assert.Equal(t, []string{"injector"}, idList(o.result(t, "tagged")["harness_errors"]))
+	assert.Equal(t, []string{reapID}, ids(o.result(t, "tagged")["harness_errors"]))
 }
 
-// Not a blanket "any ERROR is a failure": a mutant that makes its subject raise is a real kill.
+// Not a blanket "any ERROR is a failure": a mutant that makes its subject raise is a real kill,
+// and a clean campaign still removes its work directory.
 func TestSubjectErrorIsKill(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
 	m := guardMutant("raises", writeOutcomes(subjectError+","+reapPassed)+"; exit 1")
-	o := f.run(t, f.mutants(t, []map[string]any{m}),
-		"--outcomes", "--harness-tests", f.harnessList(t, "suite.HarnessReap.*"))
+	o := f.run(t, f.mutants(t, []map[string]any{m}), f.outcomesArgs(t)...)
 	require.Equal(t, 0, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "KILLED", o.outcomes()["raises"])
-	assert.Equal(t, []string{"subject.Guard.test_guard"}, idList(o.result(t, "raises")["subject_failures"]))
+	assert.Equal(t, []string{subjectID}, ids(o.result(t, "raises")["subject_failures"]))
 	assert.Contains(t, o.stdout, "mutants: 1/1 killed; non-discriminating: 0; harness errors: 0; findings: 0")
 	work, _ := o.report["workdir"].(string)
 	require.NotEmpty(t, work)
-	assert.NoDirExists(t, work, "a clean campaign still removes its work directory")
+	assert.NoDirExists(t, work)
 }
 
-// A real kill beside a harness error is KILLED and no finding (exit 0), but its evidence is
-// retained and the path reported.
-func TestHarnessErrorBesideKillRetainedOnExitZero(t *testing.T) {
+// Root, condition 3: a real kill beside a harness error is a FINDING by default; the subject kill
+// is recorded separately, and the evidence is retained.
+func TestHarnessErrorBesideKillIsFinding(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
 	m := guardMutant("both", writeOutcomes(subjectFailed+","+reapError)+"; exit 1")
-	o := f.run(t, f.mutants(t, []map[string]any{m}),
-		"--outcomes", "--harness-tests", f.harnessList(t, "suite.HarnessReap.*"))
-	require.Equal(t, 0, o.code, o.stdout+o.stderr)
-	assert.Equal(t, "KILLED", o.outcomes()["both"])
-	assert.Equal(t, []string{"suite.HarnessReap.test_reap"}, idList(o.result(t, "both")["harness_errors"]))
-	assert.Contains(t, o.stdout, "harness errors: 1; findings: 0")
+	o := f.run(t, f.mutants(t, []map[string]any{m}), f.outcomesArgs(t)...)
+	require.Equal(t, 5, o.code, o.stdout+o.stderr)
+	assert.Equal(t, "HARNESS-ERROR", o.outcomes()["both"])
+	r := o.result(t, "both")
+	assert.Equal(t, true, r["subject_kill"])
+	assert.Equal(t, []string{subjectID}, ids(r["subject_failures"]))
+	assert.Equal(t, []string{reapID}, ids(r["harness_errors"]))
+	assert.Contains(t, o.stdout, "mutants: 0/1 killed; non-discriminating: 0; harness errors: 1; findings: 1")
+	assert.NotContains(t, o.stdout, "findings: 0")
 	o.requireKept(t)
-	kept := o.retained(t)
-	require.NotEmpty(t, kept)
-	for _, k := range kept {
-		assert.DirExists(t, fmt.Sprint(k["dir"]))
-		assert.Contains(t, o.stderr, fmt.Sprintf("retained: %s: %s", k["name"], k["dir"]))
+	assert.Contains(t, o.retained(t), "both")
+}
+
+// Outcomes are an untrusted self-report: anything malformed, missing, unfinished or over a bound
+// fails closed, and is never taken as a kill.
+func TestInvalidOutcomesFailClosed(t *testing.T) {
+	many := `awk 'BEGIN { printf "{\"version\":1,\"complete\":true,\"tests\":["; ` +
+		`for (i = 0; i <= 100000; i++) printf "%s{\"id\":\"t%d\",\"outcome\":\"failed\"}", (i ? "," : ""), i; ` +
+		`printf "]}" }' > "$MUTATE_OUTCOMES"`
+	cases := map[string]struct{ body, want string }{
+		"missing":      {`rm -f "$MUTATE_OUTCOMES"`, "missing"},
+		"torn":         {`printf '{"version":1,"complete":true,"tests":[' > "$MUTATE_OUTCOMES"`, "not JSON"},
+		"unfinished":   {`printf '{"version":1,"complete":false,"tests":[` + subjectFailed + `]}' > "$MUTATE_OUTCOMES"`, "complete"},
+		"bad outcome":  {writeOutcomes(`{"id":"subject.Guard.test_guard","outcome":"crashed"}`), "outcome"},
+		"duplicate id": {writeOutcomes(subjectFailed + "," + subjectFailed), "duplicate id"},
+		"extra key":    {writeOutcomes(`{"id":"subject.Guard.test_guard","outcome":"failed","by":"me"}`), "unexpected key"},
+		"dup json key": {writeOutcomes(`{"id":"subject.Guard.test_guard","outcome":"passed","outcome":"failed"}`), "duplicate key"},
+		"unknown id":   {writeOutcomes(`{"id":"subject.Other.test_x","outcome":"failed"}`), "not in the expected selection"},
+		"control char": {writeOutcomes(`{"id":"subject.Guard.test_guard\u0007","outcome":"failed"}`), "id"},
+		"over size":    {`head -c 4194305 /dev/zero > "$MUTATE_OUTCOMES"`, "over 4194304 bytes"},
+		"over entries": {many, "over 100000 entries"},
+		"wrong version": {`printf '{"version":2,"complete":true,"tests":[` + subjectFailed + `]}' > "$MUTATE_OUTCOMES"`,
+			"version"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, outcomesCheck)
+			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", c.body+"; exit 1")}), f.outcomesArgs(t)...)
+			require.Equal(t, 5, o.code, o.stdout+o.stderr)
+			assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["m"])
+			got := reason(t, o, "m")
+			assert.True(t, strings.HasPrefix(got, "invalid outcomes"), got)
+			assert.Contains(t, got, c.want)
+			assert.Contains(t, o.retained(t), "m")
+		})
 	}
 }
 
-// A declared kill exit with no outcomes, or a torn file, is not a kill.
-func TestMissingOutcomesIsNonDiscriminating(t *testing.T) {
-	cases := map[string]string{
-		"missing": `rm -f "$MUTATE_OUTCOMES"; exit 1`,
-		"torn":    `printf '{"version":1,"tests":[' > "$MUTATE_OUTCOMES"; exit 1`,
-		"schema":  `printf '{"version":1,"tests":[{"id":"x","outcome":"crashed"}]}' > "$MUTATE_OUTCOMES"; exit 1`,
+// Codex P1: the outcomes path is opened without blocking and never followed. A FIFO, a symlink to
+// a forged file, a hard link and a directory are each refused (fail closed) and the runner ends
+// within an external deadline.
+func TestSpecialOutcomesFilesRefused(t *testing.T) {
+	forged := `printf '%s' '{"version":1,"complete":true,"tests":[` + subjectFailed + "," + reapPassed + `]}' > ../forged.json; `
+	cases := map[string]struct{ body, want string }{
+		"fifo":      {`rm -f "$MUTATE_OUTCOMES"; mkfifo "$MUTATE_OUTCOMES"`, "not a regular file"},
+		"symlink":   {forged + `rm -f "$MUTATE_OUTCOMES"; ln -s forged.json "$MUTATE_OUTCOMES"`, "link"},
+		"hard link": {forged + `rm -f "$MUTATE_OUTCOMES"; ln ../forged.json "$MUTATE_OUTCOMES"`, "link"},
+		"directory": {`rm -f "$MUTATE_OUTCOMES"; mkdir "$MUTATE_OUTCOMES"`, "not a regular file"},
 	}
-	for name, body := range cases {
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, outcomesCheck)
-			o := f.run(t, f.mutants(t, []map[string]any{guardMutant(name, body)}), "--outcomes")
+			o := f.invokeWithin(t, 120*time.Second, f.mutants(t, []map[string]any{guardMutant("m", c.body+"; exit 1")}),
+				f.outcomesArgs(t)...)
 			require.Equal(t, 5, o.code, o.stdout+o.stderr)
-			assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()[name])
-			assert.Equal(t, "no structured outcomes", o.result(t, name)["class_reason"])
+			assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["m"], "a forged file reached through a link is never read")
+			got := reason(t, o, "m")
+			assert.True(t, strings.HasPrefix(got, "invalid outcomes"), got)
+			assert.Contains(t, got, c.want)
+			assert.Contains(t, o.retained(t), "m")
+		})
+	}
+}
+
+// Exit 0 with a failing test, or with an expected test missing, is a contradiction or an
+// incomplete selection: never a clean survivor.
+func TestSurvivorMustBeCompleteAndConsistent(t *testing.T) {
+	cases := map[string]struct{ body, want string }{
+		"failing test":  {writeOutcomes(subjectFailed + "," + reapPassed), "contradictory"},
+		"missing test":  {writeOutcomes(reapPassed), "incomplete selection"},
+		"harness error": {writeOutcomes(subjectPassed + "," + reapError), "contradictory"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, outcomesCheck)
+			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", c.body+"; exit 0")}), f.outcomesArgs(t)...)
+			require.Equal(t, 5, o.code, o.stdout+o.stderr)
+			assert.Equal(t, "INCOMPLETE", o.outcomes()["m"])
+			assert.Contains(t, reason(t, o, "m"), c.want)
+			assert.Contains(t, o.retained(t), "m")
 		})
 	}
 }
@@ -213,31 +362,85 @@ func TestMissingOutcomesIsNonDiscriminating(t *testing.T) {
 // A kill exit whose outcomes show no failing test at all is not a kill either.
 func TestKillExitWithNoFailingTest(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
-	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("quiet", "exit 1")}), "--outcomes")
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("quiet", "exit 1")}), f.outcomesArgs(t)...)
 	require.Equal(t, 5, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["quiet"])
-	assert.Equal(t, "no failing test", o.result(t, "quiet")["class_reason"])
+	assert.Equal(t, "no failing test", reason(t, o, "quiet"))
 }
 
-// A confirmation run that is not a discriminating kill does not confirm one.
+// A confirmation that is not a discriminating kill does not confirm one, and BOTH runs of the
+// mutant are retained with their outcomes copies (Codex P2).
 func TestConfirmationMustAlsoDiscriminate(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
 	flag := filepath.Join(f.root, "first-run-done")
-	body := fmt.Sprintf(`if [ -e %q ]; then %s; else touch %q; %s; fi; exit 1`,
+	body := fmt.Sprintf(`if [ -e %q ]; then %s; else touch %q; %s; fi; echo run > ../evidence.left; exit 1`,
 		flag, writeOutcomes(subjectPassed+","+reapError), flag, writeOutcomes(subjectFailed+","+reapPassed))
-	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("second-is-harness", body)}),
-		"--outcomes", "--harness-tests", f.harnessList(t, "suite.HarnessReap.*"))
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("second-is-harness", body)}), f.outcomesArgs(t)...)
 	require.Equal(t, 5, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["second-is-harness"])
+	assert.Equal(t, "harness error only", o.result(t, "second-is-harness")["confirm"].(map[string]any)["class_reason"])
+	o.requireKept(t)
+	kept := o.retained(t)
+	for _, name := range []string{"second-is-harness", "second-is-harness (again)"} {
+		require.Contains(t, kept, name)
+		assert.FileExists(t, filepath.Join(fmt.Sprint(kept[name]["dir"]), "evidence.left"), name)
+		assert.NotEmpty(t, kept[name]["outcomes"], name)
+	}
 }
 
-// A campaign whose harness does not report is stopped at the baseline, before any mutant.
-func TestBaselineWithoutOutcomesStops(t *testing.T) {
-	f := newFixture(t, passingCheck)
-	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes")
-	require.Equal(t, 4, o.code, o.stdout+o.stderr)
-	assert.Contains(t, o.stderr, "the baseline wrote no structured outcomes")
-	assert.NotContains(t, o.outcomes(), "m")
+// Root, condition 4: with --outcomes a baseline is clean only with exit 0, a complete file, the
+// exact expected selection, and every test passed. Each case stops before any mutant (exit 4).
+func TestBaselineMustBeCleanAndComplete(t *testing.T) {
+	cases := map[string]struct{ check, want string }{
+		"no outcomes":     {passingCheck, "the baseline wrote no structured outcomes"},
+		"harness error":   {checkWith(subjectPassed + "," + reapError), "harness error"},
+		"failed test":     {checkWith(subjectFailed + "," + reapPassed), "failed"},
+		"skipped test":    {checkWith(`{"id":"subject.Guard.test_guard","outcome":"skipped"}` + "," + reapPassed), "skipped"},
+		"missing test":    {checkWith(subjectPassed), "missing"},
+		"extra test":      {checkWith(subjectPassed + "," + reapPassed + `,{"id":"subject.Other.test_x","outcome":"passed"}`), "not in the expected selection"},
+		"unfinished file": {"#!/bin/sh\nprintf '{\"version\":1,\"complete\":false,\"tests\":[" + subjectPassed + "," + reapPassed + "]}' > \"$MUTATE_OUTCOMES\"\n: GUARD\nexit 0\n", "complete"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, c.check)
+			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), f.outcomesArgs(t)...)
+			require.Equal(t, 4, o.code, o.stdout+o.stderr)
+			assert.Contains(t, o.stderr, "the baseline")
+			assert.Contains(t, o.stderr, c.want)
+			assert.NotContains(t, o.outcomes(), "m")
+		})
+	}
+}
+
+// Harness ids match exactly: no prefix or pattern, and every listed id must be in the selection.
+func TestHarnessIdsMatchExactly(t *testing.T) {
+	near := "suite.HarnessReap.test_reap_more" // a subject test whose id extends a harness id
+	nearError := `{"id":"suite.HarnessReap.test_reap_more","outcome":"error"}`
+	nearPassed := `{"id":"suite.HarnessReap.test_reap_more","outcome":"passed"}`
+	t.Run("prefix is not a match", func(t *testing.T) {
+		f := newFixture(t, checkWith(subjectPassed+","+reapPassed+","+nearPassed))
+		m := guardMutant("near", writeOutcomes(subjectPassed+","+reapPassed+","+nearError)+"; exit 1")
+		o := f.run(t, f.mutants(t, []map[string]any{m}), "--outcomes",
+			"--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID, near),
+			"--harness-tests", f.idList(t, "harness-tests.json", reapID))
+		require.Equal(t, 0, o.code, o.stdout+o.stderr)
+		assert.Equal(t, "KILLED", o.outcomes()["near"])
+	})
+	t.Run("pattern refused", func(t *testing.T) {
+		f := newFixture(t, outcomesCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes",
+			"--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID),
+			"--harness-tests", f.idList(t, "harness-tests.json", "suite.HarnessReap.*"))
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "not in the expected selection")
+		assert.Empty(t, dockerRuns(t, f.log))
+	})
+	t.Run("outcomes need a selection", func(t *testing.T) {
+		f := newFixture(t, outcomesCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes")
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "--expect-tests")
+	})
 }
 
 // Retention is bounded by count, and the bound stops the campaign instead of deleting evidence.
@@ -247,14 +450,16 @@ func TestRetentionIsBounded(t *testing.T) {
 		"--max-retained-runs", "1")
 	require.Equal(t, 6, o.code, o.stdout+o.stderr)
 	assert.Contains(t, fmt.Sprint(o.report["stopped"]), "--max-retained-runs")
-	assert.NotContains(t, o.outcomes(), "m2", "no run starts once the bound is reached")
+	assert.NotContains(t, o.outcomes(), "m2", "no mutant starts once the bound is reached")
+	o.requireKept(t)
 	kept := o.retained(t)
-	require.Len(t, kept, 1)
-	assert.DirExists(t, fmt.Sprint(kept[0]["dir"]))
+	assert.Len(t, kept, 1)
+	assert.Contains(t, kept, "m1")
 }
 
-// Retention is bounded by size too: the existing work-directory bound counts retained runs, and
-// stops the campaign rather than trimming them.
+// Retention is bounded by size too: the work-directory bound counts retained runs and stops the
+// campaign rather than trimming them. BEHAVIOURAL red: today the 143 "kills" are confirmed, every
+// directory is discarded, and the campaign exits 0.
 func TestRetainedRunsCountAgainstWorkBound(t *testing.T) {
 	f := newFixture(t, passingCheck)
 	require.NoError(t, os.WriteFile(filepath.Join(f.tree, "pad.bin"), make([]byte, 2<<20), 0o644))
@@ -263,22 +468,38 @@ func TestRetainedRunsCountAgainstWorkBound(t *testing.T) {
 		"--max-work-mib", "6", "--no-warm-gocache")
 	require.Equal(t, 6, o.code, o.stdout+o.stderr)
 	assert.NotContains(t, o.outcomes(), "m2")
+	o.requireKept(t)
 	kept := o.retained(t)
-	require.Len(t, kept, 1)
-	assert.DirExists(t, fmt.Sprint(kept[0]["dir"]))
+	assert.Len(t, kept, 1)
+	assert.Contains(t, kept, "m1")
 }
 
-// The opt-in wider policy keeps every mutant run, under the same bounds.
+// The opt-in wider policy keeps every mutant run: both originals AND both confirmations, each
+// with its directory and log (Codex P2).
 func TestRetainAllKeepsEveryMutantRun(t *testing.T) {
 	f := newFixture(t, passingCheck)
-	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 1"), guardMutant("m2", "exit 1")}),
-		"--retain-runs", "all")
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "echo a > ../evidence.left; exit 1"),
+		guardMutant("m2", "echo b > ../evidence.left; exit 1")}), "--retain-runs", "all")
 	require.Equal(t, 0, o.code, o.stdout+o.stderr)
 	o.requireKept(t)
-	names := map[string]bool{}
-	for _, k := range o.retained(t) {
-		names[fmt.Sprint(k["name"])] = true
-		assert.DirExists(t, fmt.Sprint(k["dir"]))
+	kept := o.retained(t)
+	assert.Len(t, kept, 4)
+	for _, name := range []string{"m1", "m1 (again)", "m2", "m2 (again)"} {
+		require.Contains(t, kept, name)
+		assert.FileExists(t, filepath.Join(fmt.Sprint(kept[name]["dir"]), "evidence.left"), name)
 	}
-	assert.True(t, names["m1"] && names["m2"], "%v", names)
+}
+
+// The accounting the design states: with retain-all and confirmations, a bound of 4 allows two
+// killed mutants; the third does not start, and neither does the after baseline.
+func TestRetainAllAccounting(t *testing.T) {
+	f := newFixture(t, passingCheck)
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 1"), guardMutant("m2", "exit 1"),
+		guardMutant("m3", "exit 1")}), "--retain-runs", "all", "--max-retained-runs", "4")
+	require.Equal(t, 6, o.code, o.stdout+o.stderr)
+	assert.Equal(t, "KILLED", o.outcomes()["m1"])
+	assert.Equal(t, "KILLED", o.outcomes()["m2"])
+	assert.NotContains(t, o.outcomes(), "m3")
+	assert.NotContains(t, o.outcomes(), "baseline (after)")
+	assert.Len(t, o.retained(t), 4)
 }
