@@ -327,10 +327,15 @@ func TestInvalidOutcomesFailClosed(t *testing.T) {
 		"control char": {writeOutcomes(`{"id":"subject.Guard.test_guard\u0007","outcome":"failed"}`), "id"},
 		"over size":    {`head -c 4194305 /dev/zero > "$MUTATE_OUTCOMES"`, "over 4194304 bytes"},
 		"over entries": {many, "over 100000 entries"},
-		// Codex #334 P2: nesting far below the byte cap exhausts the decoder's recursion; that is
-		// invalid outcomes, never an unexpected error that ends the campaign.
+		// Codex #334 P2: nesting far below the byte cap must be invalid outcomes, never an unexpected
+		// error that ends the campaign. A linear scan refuses it before decoding, on every Python:
+		// 3.13's decoder raised RecursionError, while 3.14 decodes it and repr() of it overflowed.
 		"deep nesting": {`awk 'BEGIN { for (i = 0; i < 100000; i++) printf "["; for (i = 0; i < 100000; i++) printf "]" }' > "$MUTATE_OUTCOMES"`,
 			"nested too deeply"},
+		"nested in an entry": {`printf '{"version":1,"complete":true,"tests":[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]}' > "$MUTATE_OUTCOMES"`,
+			"nested too deeply"},
+		"shallow nesting in an entry": {`printf '{"version":1,"complete":true,"tests":[[[[[[1]]]]]]}' > "$MUTATE_OUTCOMES"`,
+			"entry 0 is not an object"},
 		"wrong version": {`printf '{"version":2,"complete":true,"tests":[` + subjectFailed + `]}' > "$MUTATE_OUTCOMES"`,
 			"version"},
 	}
@@ -480,6 +485,21 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 			"--expect-tests", deep)
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "nested too deeply")
+		assert.NotContains(t, o.stderr, "Traceback")
+		noDockerCall(t, f.log)
+	})
+	// An id that is a nested value within the depth bound is named in a bounded form: the message
+	// never recurses through it, and a long one is cut.
+	t.Run("nested id named boundedly", func(t *testing.T) {
+		f := newFixture(t, outcomesCheck)
+		bad := filepath.Join(f.root, "bad.json")
+		long := strings.Repeat("x", 5000)
+		require.NoError(t, os.WriteFile(bad, []byte(`[[[[[[["`+long+`"]]]]]]]`), 0o644))
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes", "--outcomes-adapter", "unittest",
+			"--expect-tests", bad)
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "is not 1 to 512 printable ASCII characters")
+		assert.NotContains(t, o.stderr, long, "an untrusted value is never printed whole")
 		assert.NotContains(t, o.stderr, "Traceback")
 		noDockerCall(t, f.log)
 	})

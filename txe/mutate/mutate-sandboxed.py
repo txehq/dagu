@@ -79,6 +79,7 @@ import hashlib
 import json
 import os
 import re
+import reprlib
 import secrets
 import shutil
 import signal
@@ -143,6 +144,10 @@ OUTCOMES_IN_CONTAINER = "/work/" + OUTCOMES_FILE
 OUTCOMES_CAP = 4194304
 OUTCOMES_MAX_ENTRIES = 100000
 OUTCOMES_ID_MAX = 512
+# The schema nests 3 deep; anything past this is refused by a linear scan before decoding, so neither
+# the decoder nor an error message ever recurses through an untrusted value (Python 3.14 decodes deep
+# nesting that 3.13 refuses, then repr() of it overflows the stack).
+OUTCOMES_DEPTH_MAX = 16
 OUTCOMES_VALUES = ("passed", "failed", "error", "skipped")
 EVIDENCE_IDS_CAP = 50  # ids of each kind kept in a result, beside their full count
 # Classes that are findings beside ERROR, TIMEOUT and UNREPEATED-KILL.
@@ -1127,11 +1132,43 @@ class BadOutcomes(ValueError):
     """An outcomes file, or a test-id list, that breaks the strict schema: it fails closed."""
 
 
+_SHOWN = reprlib.Repr()
+_SHOWN.maxlevel, _SHOWN.maxstring, _SHOWN.maxother = 2, 120, 120
+
+
+def shown(v) -> str:
+    """An untrusted value for an error message: bounded in length and depth, never recursing."""
+    return _SHOWN.repr(v)
+
+
+def json_depth_within(text: str, limit: int) -> bool:
+    """Whether no array or object in text nests deeper than limit, by one pass that skips strings:
+    no recursion, the same on every Python. Malformed text is left for the decoder to refuse."""
+    depth, in_string, escaped = 0, False, False
+    for c in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in "[{":
+            depth += 1
+            if depth > limit:
+                return False
+        elif c in "]}":
+            depth -= 1
+    return True
+
+
 def _no_duplicate_keys(pairs):
     seen = {}
     for k, v in pairs:
         if k in seen:
-            raise BadOutcomes(f"duplicate key {k!r}")
+            raise BadOutcomes(f"duplicate key {shown(k)}")
         seen[k] = v
     return seen
 
@@ -1146,6 +1183,8 @@ def strict_json(raw: bytes):
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise BadOutcomes("not UTF-8") from None
+    if not json_depth_within(text, OUTCOMES_DEPTH_MAX):
+        raise BadOutcomes(f"not JSON: nested too deeply (over {OUTCOMES_DEPTH_MAX} levels)")
     try:
         return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
     except BadOutcomes:
@@ -1170,12 +1209,12 @@ def parse_outcomes(raw: bytes, expected: frozenset) -> list[dict]:
         raise BadOutcomes("the top level is not an object")
     extra = sorted(set(data) - {"version", "complete", "tests"})
     if extra:
-        raise BadOutcomes(f"unexpected key {extra[0]!r} at the top level")
+        raise BadOutcomes(f"unexpected key {shown(extra[0])} at the top level")
     for k in ("version", "complete", "tests"):
         if k not in data:
-            raise BadOutcomes(f"the top level has no {k!r}")
+            raise BadOutcomes(f"the top level has no {shown(k)}")
     if type(data["version"]) is not int or data["version"] != 1:
-        raise BadOutcomes(f"version {data['version']!r} is not 1")
+        raise BadOutcomes(f"version {shown(data['version'])} is not 1")
     if data["complete"] is not True:
         raise BadOutcomes("the file is not complete (complete is not true)")
     tests = data["tests"]
@@ -1189,20 +1228,20 @@ def parse_outcomes(raw: bytes, expected: frozenset) -> list[dict]:
             raise BadOutcomes(f"entry {i} is not an object")
         extra = sorted(set(t) - {"id", "outcome", "harness"})
         if extra:
-            raise BadOutcomes(f"unexpected key {extra[0]!r} in entry {i}")
+            raise BadOutcomes(f"unexpected key {shown(extra[0])} in entry {i}")
         if "id" not in t or "outcome" not in t:
             raise BadOutcomes(f"entry {i} lacks id or outcome")
         if not valid_test_id(t["id"]):
             raise BadOutcomes(f"entry {i}: the id is not 1 to {OUTCOMES_ID_MAX} printable ASCII characters")
         if t["outcome"] not in OUTCOMES_VALUES:
-            raise BadOutcomes(f"entry {i}: outcome {t['outcome']!r} is not one of {', '.join(OUTCOMES_VALUES)}")
+            raise BadOutcomes(f"entry {i}: outcome {shown(t['outcome'])} is not one of {', '.join(OUTCOMES_VALUES)}")
         if "harness" in t and type(t["harness"]) is not bool:
             raise BadOutcomes(f"entry {i}: harness is not a boolean")
         if t["id"] in seen:
-            raise BadOutcomes(f"duplicate id {t['id']!r}")
+            raise BadOutcomes(f"duplicate id {shown(t['id'])}")
         seen.add(t["id"])
         if t["id"] not in expected:
-            raise BadOutcomes(f"id {t['id']!r} is not in the expected selection")
+            raise BadOutcomes(f"id {shown(t['id'])} is not in the expected selection")
     return tests
 
 
@@ -1227,9 +1266,9 @@ def read_id_list(path: Path, what: str) -> tuple[list[str], str]:
     seen = set()
     for v in data:
         if not valid_test_id(v):
-            raise BadOutcomes(f"{what}: {v!r} is not 1 to {OUTCOMES_ID_MAX} printable ASCII characters")
+            raise BadOutcomes(f"{what}: {shown(v)} is not 1 to {OUTCOMES_ID_MAX} printable ASCII characters")
         if v in seen:
-            raise BadOutcomes(f"{what}: duplicate id {v!r}")
+            raise BadOutcomes(f"{what}: duplicate id {shown(v)}")
         seen.add(v)
     return data, hashlib.sha256(raw).hexdigest()
 
