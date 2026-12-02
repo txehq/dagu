@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"maps"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -73,6 +74,7 @@ func (c *testClock) Advance(d time.Duration) {
 type testIssuerServer struct {
 	server  *httptest.Server
 	fetches atomic.Int64
+	down    atomic.Bool
 
 	mu     sync.Mutex
 	body   []byte
@@ -83,7 +85,34 @@ type testIssuerServer struct {
 func newTestIssuerServer(t *testing.T) *testIssuerServer {
 	t.Helper()
 	iss := &testIssuerServer{status: http.StatusOK}
-	iss.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	iss.server = httptest.NewServer(iss.handler())
+	t.Cleanup(iss.server.Close)
+	return iss
+}
+
+// newTestIssuerServerAt starts an issuer on addr, or returns nil when addr is
+// taken.
+func newTestIssuerServerAt(t *testing.T, addr string) *testIssuerServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil
+	}
+	iss := &testIssuerServer{status: http.StatusOK}
+	iss.server = httptest.NewUnstartedServer(iss.handler())
+	_ = iss.server.Listener.Close()
+	iss.server.Listener = listener
+	iss.server.Start()
+	t.Cleanup(iss.server.Close)
+	return iss
+}
+
+func (iss *testIssuerServer) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if iss.down.Load() {
+			// Cut the connection without an answer, and count nothing.
+			panic(http.ErrAbortHandler)
+		}
 		iss.fetches.Add(1)
 		iss.mu.Lock()
 		body, status, delay := iss.body, iss.status, iss.delay
@@ -94,9 +123,7 @@ func newTestIssuerServer(t *testing.T) *testIssuerServer {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
-	}))
-	t.Cleanup(iss.server.Close)
-	return iss
+	})
 }
 
 func (iss *testIssuerServer) URL() string { return iss.server.URL + "/certs" }
@@ -115,8 +142,18 @@ func (iss *testIssuerServer) PublishRaw(status int, body []byte) {
 	iss.status, iss.body = status, body
 }
 
-// Down makes the issuer unreachable: connections are refused.
-func (iss *testIssuerServer) Down() { iss.server.Close() }
+// Down makes the issuer unreachable: every request from then on is cut off
+// unanswered and is not counted as a fetch.
+//
+// The server keeps listening. Closing it would give its port back while the
+// test goes on fetching from that address, and the tests run in parallel: a
+// server another test starts could get the port, and this test's key set
+// would then fetch that test's keys and add to its fetch count (TXE-9595).
+// The test's cleanup closes the server.
+func (iss *testIssuerServer) Down() {
+	iss.down.Store(true)
+	iss.server.CloseClientConnections()
+}
 
 func (iss *testIssuerServer) Fetches() int { return int(iss.fetches.Load()) }
 

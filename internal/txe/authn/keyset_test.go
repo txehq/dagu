@@ -62,6 +62,40 @@ func (f *remoteFixture) reason(token string) Reason {
 	return ReasonOf(err)
 }
 
+// A downed test issuer stays unreachable for the rest of its test, even when
+// another test's server is listening on the address it had. The tests run in
+// parallel, so a port a downed issuer gave back could go to a server started
+// by another test. The key set of the first test would then fetch the second
+// test's keys and add to its fetch count (TXE-9595).
+func TestTestIssuerDownKeepsItsAddress(t *testing.T) {
+	t.Parallel()
+	clock := newTestClock()
+	issuer := newTestIssuerServer(t)
+	issuer.Publish(t, rsaJWK("k1", &testRSAKeys()[0].PublicKey))
+	keys, err := NewRemoteKeySet(RemoteKeySetConfig{URL: issuer.URL(), Now: clock.Now})
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, keys.Refresh(ctx))
+	addr := issuer.server.Listener.Addr().String()
+
+	issuer.Down()
+
+	// Stand in for another test's issuer: take the address if it is free and
+	// serve good keys from it.
+	other := newTestIssuerServerAt(t, addr)
+	if other != nil {
+		other.Publish(t, rsaJWK("k1", &testRSAKeys()[0].PublicKey))
+	}
+
+	// Half the maximum age: the set is due, so Refresh fetches.
+	clock.Advance(30 * time.Minute)
+	assert.Error(t, keys.Refresh(ctx), "a downed issuer answers no fetch")
+	assert.Equal(t, 1, issuer.Fetches(), "a fetch from a downed issuer is not one it served")
+	if other != nil {
+		assert.Zero(t, other.Fetches(), "the downed issuer's key set reached another server on its old address")
+	}
+}
+
 func TestRemoteKeysAreFetchedOnceAndCached(t *testing.T) {
 	t.Parallel()
 	f := newRemoteFixture(t)
