@@ -91,28 +91,46 @@ func TestListAttemptPreparationsSkipsUnreadableEntries(t *testing.T) {
 	t.Parallel()
 	th := setupTestRepository(t)
 	dag := th.DAG("prep_dag").DAG
-	first, err := th.Backend.CreateAttempt(th.Context, persis.DAGRunCreateAttemptRequest{
-		DAG: dag, Timestamp: time.Now(), DAGRunID: "prep-1", TrackPreparation: true,
-	})
-	require.NoError(t, err)
-	second, err := th.Backend.CreateAttempt(th.Context, persis.DAGRunCreateAttemptRequest{
-		DAG: dag, Timestamp: time.Now(), DAGRunID: "prep-2", TrackPreparation: true,
-	})
-	require.NoError(t, err)
+	for _, id := range []string{"prep-1", "prep-2"} {
+		_, err := th.Backend.CreateAttempt(th.Context, persis.DAGRunCreateAttemptRequest{
+			DAG: dag, Timestamp: time.Now(), DAGRunID: id, TrackPreparation: true,
+		})
+		require.NoError(t, err)
+	}
 	// Two calls in a row can read the same time on Windows' coarse clock, so
-	// the instants are set: on a whole second the first's text drops its
-	// fraction and sorts after the second's as a string (TXE-9462).
+	// the instants are set. The older one goes to the last file by name, so
+	// neither file name order nor text order is oldest first: on a whole
+	// second the text drops its fraction and sorts after a later one's
+	// (TXE-9462).
+	byName := attemptIDsByFileName(t, th.Backend.preparationDir)
+	require.Len(t, byName, 2)
+	older, newer := byName[1], byName[0]
 	setPreparedAt(t, th.Backend.preparationDir, map[string]string{
-		first.ID():  "2026-06-08T12:00:00Z",
-		second.ID(): "2026-06-08T12:00:00.1Z",
+		older: "2026-06-08T12:00:00Z",
+		newer: "2026-06-08T12:00:00.1Z",
 	})
 	require.NoError(t, os.WriteFile(filepath.Join(th.Backend.preparationDir, "garbage.json"), []byte("{"), 0600))
 
 	preparations, err := th.Backend.ListAttemptPreparations(th.Context)
 	require.NoError(t, err)
 	require.Len(t, preparations, 2)
-	assert.Equal(t, first.ID(), preparations[0].AttemptID)
-	assert.Equal(t, second.ID(), preparations[1].AttemptID)
+	assert.Equal(t, older, preparations[0].AttemptID)
+	assert.Equal(t, newer, preparations[1].AttemptID)
+}
+
+// attemptIDsByFileName lists the attempt IDs of the journal entries in dir in
+// file name order, the order os.ReadDir returns.
+func attemptIDsByFileName(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var ids []string
+	for _, e := range entries {
+		entry, err := readPreparation(filepath.Join(dir, e.Name()))
+		require.NoError(t, err)
+		ids = append(ids, entry.AttemptID)
+	}
+	return ids
 }
 
 // Entries prepared at the same instant are listed by file name, the same
@@ -128,16 +146,8 @@ func TestListAttemptPreparationsOrdersTiesByFileName(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// os.ReadDir lists by file name.
-	entries, err := os.ReadDir(th.Backend.preparationDir)
-	require.NoError(t, err)
-	require.Len(t, entries, 3)
-	var want []string
-	for _, e := range entries {
-		entry, err := readPreparation(filepath.Join(th.Backend.preparationDir, e.Name()))
-		require.NoError(t, err)
-		want = append(want, entry.AttemptID)
-	}
+	want := attemptIDsByFileName(t, th.Backend.preparationDir)
+	require.Len(t, want, 3)
 	// One instant, two spellings: the last file by name gets the spelling
 	// that is smallest as text, so a sort by the text lists it first.
 	setPreparedAt(t, th.Backend.preparationDir, map[string]string{
