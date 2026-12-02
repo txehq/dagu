@@ -28,6 +28,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	dockerexec "github.com/dagucloud/dagu/v2/internal/runtime/builtin/docker"
 	"github.com/dagucloud/dagu/v2/internal/runtime/modelusage"
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -474,9 +475,7 @@ func TestOpenCodeInterruptAwaitsIdle(t *testing.T) {
 
 	t.Run("unreachable host", func(t *testing.T) {
 		t.Parallel()
-		server := httptest.NewServer(http.NotFoundHandler())
-		server.Close()
-		client := &openCodeClient{host: opencodehost.Config{URL: server.URL}, http: newOpenCodeHTTPClient(time.Second)}
+		client := &openCodeClient{host: opencodehost.Config{URL: unreachable.URL(t)}, http: newOpenCodeHTTPClient(time.Second)}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 		require.ErrorIs(t, client.interruptAndAwaitIdle(ctx, "session-1"), errManagedHostUnavailable)
@@ -609,13 +608,10 @@ func TestManagedOpenCodeHostDownAtStart(t *testing.T) {
 	for _, version := range []string{"1.18.0", "2.1.4"} {
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
-			server := httptest.NewServer(http.NotFoundHandler())
-			server.Close()
-
 			exec := &harnessExecutor{prompt: "Do the work", workDir: t.TempDir()}
 			ctx := runtime.WithEnv(t.Context(), runtime.Env{})
 			stdout, err := exec.runManagedOpenCode(ctx, providerConfig{flags: map[string]any{}}, opencodehost.Config{
-				URL: server.URL, Version: version,
+				URL: unreachable.URL(t), Version: version,
 			})
 
 			require.ErrorIs(t, err, errManagedHostUnavailable)

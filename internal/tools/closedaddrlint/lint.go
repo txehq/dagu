@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -92,7 +93,7 @@ func lintFiles(root string, files []string) (Result, error) {
 		if !linted(rel) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(root, rel))
+		data, err := os.ReadFile(filepath.Join(root, rel)) //nolint:gosec // the path comes from git's own file list
 		if err != nil {
 			if os.IsNotExist(err) {
 				// Listed by git but deleted in the worktree.
@@ -483,10 +484,7 @@ func isAddressFormatter(fun ast.Expr) bool {
 // statement returns, branches, panics or fails the test), a server it closes
 // stays open for the statements after it.
 func (st *bodyState) branch(b *ast.BlockStmt) {
-	saved := make(map[string]int, len(st.closedLine))
-	for k, v := range st.closedLine {
-		saved[k] = v
-	}
+	saved := maps.Clone(st.closedLine)
 	for _, stmt := range b.List {
 		st.walk(stmt)
 	}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -190,11 +191,8 @@ func TestCloudClient_Activate(t *testing.T) {
 	t.Run("network error returns error", func(t *testing.T) {
 		t.Parallel()
 
-		// Close the server immediately so all connections are refused.
-		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-		server.Close()
-
-		client := NewCloudClient(server.URL)
+		// An address nothing answers on, so all connections are refused.
+		client := NewCloudClient(unreachable.URL(t))
 
 		resp, err := client.Activate(context.Background(), ActivateRequest{
 			Key:         "key",

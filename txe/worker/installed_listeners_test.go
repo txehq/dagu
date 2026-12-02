@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagucloud/dagu/v2/internal/cmd"
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 )
 
 // runDaguEnv makes this test binary run dagu's own worker command instead of
@@ -190,11 +191,7 @@ func (b *lockedBuffer) String() string {
 // worker's coordinator, so the worker runs, fails its heartbeats and reaches nothing.
 func deadLoopbackPort(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	return strconv.Itoa(port)
+	return strconv.Itoa(unreachable.Port(t))
 }
 
 // installedWorker is a rendered worker: its program arguments from
@@ -355,9 +352,14 @@ func TestListenerReaderSeesAWorkerHealthServer(t *testing.T) {
 	w := renderMacWorker(t, deadLoopbackPort(t))
 	i := slices.Index(w.argv, "--worker.health-port")
 	require.Positive(t, i)
-	port, err := strconv.Atoi(deadLoopbackPort(t))
+	// The health server binds this port, so it must be free, not held.
+	// Releasing it before the worker binds it races other tests (TXE-9615).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
 	w.argv = slices.Clone(w.argv)
+	//closedaddrlint:allow free port the worker's health server binds, TXE-9615
 	w.argv[i+1] = strconv.Itoa(port)
 	pid, output := w.start(t)
 	got := listeners(t, pid)

@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/dagucloud/dagu/v2/internal/txe/workerchannel"
 )
 
@@ -133,9 +134,7 @@ func TestAnOutageIsTimedFromTheCallThatFailed(t *testing.T) {
 }
 
 func TestAnOutageStillOpenAtTheEndIsCounted(t *testing.T) {
-	server, _ := startOrigin(t)
-	url := server.URL
-	server.Close()
+	url := unreachable.URL(t)
 	results, err := runChecks(context.Background(), clientConfig{URL: url, Token: testToken, Limits: shortLimits(), Pause: 0.05,
 		Watch: 200 * time.Millisecond}, []string{"reconnect"})
 	require.NoError(t, err)
@@ -165,10 +164,7 @@ func TestAnEdgePageDuringARestartIsAnOutageNotAFailure(t *testing.T) {
 }
 
 func TestAStoppedOriginReadsAsUnavailable(t *testing.T) {
-	server, _ := startOrigin(t)
-	url := server.URL
-	server.Close()
-	results := run(t, url, "down")
+	results := run(t, unreachable.URL(t), "down")
 	assert.True(t, results[0].Pass, results[0].Detail)
 }
 

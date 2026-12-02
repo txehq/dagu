@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/dagucloud/dagu/v2/internal/txe/authn"
 	"github.com/dagucloud/dagu/v2/internal/txe/transportauth"
 )
@@ -298,10 +299,7 @@ func TestAnswersThatAreNotVerdictsAreOutages(t *testing.T) {
 	}
 
 	t.Run("unreachable", func(t *testing.T) {
-		server := httptest.NewServer(http.NotFoundHandler())
-		url := server.URL
-		server.Close()
-		path := writeCredential(t, t.TempDir(), url+"/token")
+		path := writeCredential(t, t.TempDir(), unreachable.URL(t)+"/token")
 		source, err := transportauth.NewRefreshingSource(context.Background(), path, transportauth.WriterWorker)
 		require.NoError(t, err)
 		_, err = source.Token(context.Background())

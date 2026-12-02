@@ -273,6 +273,7 @@ func loopbackPort(t *testing.T) string {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() { _ = ln.Close() }()
+	//closedaddrlint:allow free-port helper whose port a test server binds later, TXE-9615
 	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 }
 
