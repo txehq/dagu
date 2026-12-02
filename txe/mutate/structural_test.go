@@ -28,7 +28,7 @@ import ast, json, re, sys
 src = open(sys.argv[1]).read()
 cfg = json.loads(sys.argv[2])
 CLASSIFIED = {k: v for k, v in cfg["classified"].items()}
-ENDPOINT = set(cfg["endpoint_scopes"])
+ENDPOINT = set(cfg["endpoint_scopes"] or [])  # null for fixture-demo, which has no endpoint code
 PROC = {"subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
         "os": {"system", "popen", "execv", "execve", "execvp", "execvpe", "execl", "execle", "execlp", "execlpe",
                "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle", "spawnlp", "spawnlpe",
@@ -342,6 +342,7 @@ func TestDockerSitesClosedAllowlist(t *testing.T) {
 		"from ctypes import CDLL":     "from ctypes import CDLL\n",
 		"_statx read elsewhere":       "def _m():\n    return _statx[0]\n",
 		"loader called elsewhere":     "def _m():\n    return _statx_function()\n",
+		"second caller via index":     "def _m():\n    c = _statx_function()[0]\n    return c.CDLL(None).system\n",
 		"getattr of _statx":           "def _m(x):\n    return getattr(x, \"_statx\", None)\n",
 		"_statx reached as attribute": "def _m(x):\n    return x._statx\n",
 	}
@@ -355,6 +356,14 @@ func TestDockerSitesClosedAllowlist(t *testing.T) {
 			"buf = ctypes.create_string_buffer(STATX_SIZE)\n    ctypes.memmove(buf, buf, 0)"},
 		"getattr flag dropped default": {"DIR_FLAGS = os.O_RDONLY | getattr(os, \"O_DIRECTORY\", 0)",
 			"DIR_FLAGS = os.O_RDONLY | getattr(os, \"O_DIRECTORY\")"},
+		// Root's rows for the statx_birth exception (msg_2214a8dcf09b): aliasing or rebinding of
+		// ctypes or of the tuple element, and any change to either pinned function's AST.
+		"ctypes aliased in statx_birth":   {"ctypes, fn = found", "ctypes, fn = found\n    c = ctypes"},
+		"tuple element rebound in loader": {"found = (ctypes, fn)", "alias = ctypes\n                found = (alias, fn)"},
+		"statx_birth unpacks under another name": {"ctypes, fn = found\n    buf = ctypes.create_string_buffer(STATX_SIZE)",
+			"c, fn = found\n    buf = c.create_string_buffer(STATX_SIZE)"},
+		"statx_birth AST changed": {"ctypes, fn = found\n    buf", "(ctypes, fn) = found\n    buf = None\n    buf"},
+		"loader AST changed":      {"return _statx[0]", "return _statx[-1]"},
 	}
 	dir := t.TempDir()
 	for name, e := range edits {

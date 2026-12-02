@@ -576,9 +576,9 @@ out("39 own group", os.getpgid(p.pid) != os.getpgid(0) if p.poll() is None else 
 p.wait()
 # 48: typed reads
 out("48 owner absent", EP.inspect_owner("nosuch").run(timeout=10))
-open(sys.argv[2] + ".daemondown", "w").close()
+open(sys.argv[3] + ".daemondown", "w").close()  # argv[2] is the fake docker, argv[3] its log
 out("48 owner other error", v(lambda: EP.inspect_owner("nosuch").run(timeout=10)))
-os.remove(sys.argv[2] + ".daemondown")
+os.remove(sys.argv[3] + ".daemondown")
 out("48 parse owner malformed", v(lambda: ms.parse_owner(0, "/n x\n", "")))
 out("48 parse running true", ms.parse_running(0, "true\n", ""))
 out("48 parse running garbage", v(lambda: ms.parse_running(0, "yes\n", "")))
