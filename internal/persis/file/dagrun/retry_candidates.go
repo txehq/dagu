@@ -37,6 +37,10 @@ type retryCandidateCache struct {
 	mu      sync.Mutex
 	limit   int
 	entries map[string]retryCandidateCacheEntry
+	// identityKnown reports whether the directory entries of a candidate
+	// directory carry a file identity os.SameFile can use. nil means
+	// probeRetryCandidateIdentity; tests replace it.
+	identityKnown func(dir string, entries []os.DirEntry) bool
 }
 
 type retryCandidateCacheEntry struct {
@@ -45,9 +49,10 @@ type retryCandidateCacheEntry struct {
 }
 
 type retryCandidateScan struct {
-	limit    int
-	previous map[string]retryCandidateCacheEntry
-	current  map[string]retryCandidateCacheEntry
+	limit         int
+	previous      map[string]retryCandidateCacheEntry
+	current       map[string]retryCandidateCacheEntry
+	identityKnown func(dir string, entries []os.DirEntry) bool
 }
 
 func (store *Store) ListRetryCandidates(ctx context.Context, from persis.TimeInUTC) ([]*ir.DAGRunStatus, error) {
@@ -109,6 +114,7 @@ func (store *Store) listRetryCandidatesForDayAfterRebuild(ctx context.Context, d
 		return nil, fmt.Errorf("read retry candidate directory %s: %w", candidateDir, err)
 	}
 
+	identityKnown := scan.identityKnownIn(candidateDir, entries)
 	var candidates []*ir.DAGRunStatus
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), retryCandidateExt) {
@@ -116,7 +122,7 @@ func (store *Store) listRetryCandidatesForDayAfterRebuild(ctx context.Context, d
 		}
 		candidateName := entry.Name()
 		candidatePath := filepath.Join(candidateDir, candidateName)
-		candidate, err := scan.read(candidateDir, entry)
+		candidate, err := scan.read(candidateDir, entry, identityKnown)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -292,11 +298,52 @@ func (cache *retryCandidateCache) begin() *retryCandidateScan {
 		return &retryCandidateScan{}
 	}
 
-	return &retryCandidateScan{
-		limit:    cache.limit,
-		previous: cache.entries,
-		current:  make(map[string]retryCandidateCacheEntry, min(len(cache.entries), cache.limit)),
+	identityKnown := cache.identityKnown
+	if identityKnown == nil {
+		identityKnown = probeRetryCandidateIdentity
 	}
+	return &retryCandidateScan{
+		limit:         cache.limit,
+		previous:      cache.entries,
+		current:       make(map[string]retryCandidateCacheEntry, min(len(cache.entries), cache.limit)),
+		identityKnown: identityKnown,
+	}
+}
+
+// identityKnownIn reports whether a cached entry of dir may be trusted on its
+// metadata. A scan without a cache never consults it, so it probes nothing.
+func (scan *retryCandidateScan) identityKnownIn(dir string, entries []os.DirEntry) bool {
+	if scan.limit <= 0 || scan.identityKnown == nil {
+		return false
+	}
+	return scan.identityKnown(dir, entries)
+}
+
+// probeRetryCandidateIdentity reports whether the directory entries of dir
+// carry a file identity, by comparing one candidate's directory entry with a
+// stat of its path. Size, mode and modification time cannot tell an atomic
+// replacement from the file it replaced; only the identity can. On Windows a
+// volume that reports no object-ID support (ReFS) gives directory entries no
+// file ID, so os.SameFile between two entries is always true and a replacement
+// with the same size and time would be served from the cache forever. There,
+// and on any error or a file replaced mid-probe, the probe says unknown and the
+// scan reads every candidate (TXE-9448).
+func probeRetryCandidateIdentity(dir string, entries []os.DirEntry) bool {
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), retryCandidateExt) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return false
+		}
+		stat, err := os.Stat(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return false
+		}
+		return os.SameFile(info, stat)
+	}
+	return true
 }
 
 func (cache *retryCandidateCache) finish(scan *retryCandidateScan) {
@@ -306,26 +353,28 @@ func (cache *retryCandidateCache) finish(scan *retryCandidateScan) {
 	cache.entries = scan.current
 }
 
-func (scan *retryCandidateScan) read(dir string, entry os.DirEntry) (*retryCandidateFile, error) {
+// read returns the candidate in dir's entry, from the cache when identityKnown
+// and the entry is unchanged, else from the file. An entry is remembered either
+// way, so the cache keeps its bound and size on every volume.
+func (scan *retryCandidateScan) read(dir string, entry os.DirEntry, identityKnown bool) (*retryCandidateFile, error) {
 	path := filepath.Join(dir, entry.Name())
 	info, err := entry.Info()
 	if err != nil {
 		return nil, err
 	}
-	if cached, ok := scan.previous[path]; ok && sameRetryCandidateFile(cached.info, info) {
+	if cached, ok := scan.previous[path]; ok && identityKnown && sameRetryCandidateFile(cached.info, info) {
 		scan.remember(path, cached)
 		candidate := cached.candidate
 		return &candidate, nil
 	}
 
 	// The entry is remembered with the directory entry's info, the same source
-	// the next scan compares against. A handle's Stat need not agree with it on
-	// Windows: a directory entry read from a volume that reports no object-ID
-	// support (ReFS) carries no file ID, so os.SameFile against a handle's info
-	// is false there and every scan missed. On windows-latest hosts whose temp
-	// drive is ReFS that was 0 of 8 files, against 8 of 8 entry-to-entry
-	// (TXE-9448). If the file changes after this Info, the next scan sees
-	// different info and reads it again.
+	// the next scan compares against; a handle's Stat need not agree with it on
+	// Windows (TXE-9448). Where entries carry a file identity, an atomic
+	// replacement has a new one, and a file that changes after this Info shows
+	// different info to the next scan, which reads it again. This assumes the
+	// writer replaces files (fileutil.WriteFileAtomic) rather than rewriting
+	// them in place with equal size and time.
 	candidate, err := readRetryCandidateFile(dir, entry.Name())
 	if err != nil {
 		return nil, err
