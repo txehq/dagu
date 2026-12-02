@@ -144,9 +144,10 @@ OUTCOMES_IN_CONTAINER = "/work/" + OUTCOMES_FILE
 OUTCOMES_CAP = 4194304
 OUTCOMES_MAX_ENTRIES = 100000
 OUTCOMES_ID_MAX = 512
-# The schema nests 3 deep; anything past this is refused by a linear scan before decoding, so neither
-# the decoder nor an error message ever recurses through an untrusted value (Python 3.14 decodes deep
-# nesting that 3.13 refuses, then repr() of it overflows the stack).
+# The schema nests 3 deep; anything past this is refused by a linear scan before decoding, so the
+# decoder never sees deep input, and an error message names an untrusted value through shown(),
+# whose recursion is bounded (reprlib). A newer CPython decodes deep nesting that 3.13's decoder
+# refuses, so catching RecursionError alone was not enough (TXE-9581; CI's job prints Python 3.14.4).
 OUTCOMES_DEPTH_MAX = 16
 OUTCOMES_VALUES = ("passed", "failed", "error", "skipped")
 EVIDENCE_IDS_CAP = 50  # ids of each kind kept in a result, beside their full count
@@ -1137,7 +1138,8 @@ _SHOWN.maxlevel, _SHOWN.maxstring, _SHOWN.maxother = 2, 120, 120
 
 
 def shown(v) -> str:
-    """An untrusted value for an error message: bounded in length and depth, never recursing."""
+    """An untrusted value for an error message, bounded in length and depth: reprlib's recursion
+    stops at maxlevel 2, so it is bounded, not absent."""
     return _SHOWN.repr(v)
 
 
@@ -1249,7 +1251,7 @@ def read_id_list(path: Path, what: str) -> tuple[list[str], str]:
     """A test-id list the caller wrote (--expect-tests, --harness-tests): a JSON list of unique,
     valid ids, read bounded. Returns the ids and the file's sha256. Raises BadOutcomes."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError as e:
         raise BadOutcomes(f"cannot open {path}: {e}") from None
     with os.fdopen(fd, "rb") as f:
