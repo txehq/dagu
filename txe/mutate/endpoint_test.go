@@ -182,11 +182,11 @@ func TestEndpointMatrix(t *testing.T) {
 			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
 				require.NoError(t, os.WriteFile(f.log+".info", []byte(`"OTHER:DAEMON"`+"\t"+`"x"`+"\n"), 0o644))
 			}},
-		"26 info id only":       {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\n")},
-		"26 info extra field":   {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\t\"n\"\t\"x\"\n")},
-		"26 info non-JSON":      {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine("ID\tn\n")},
-		"26 info empty name":    {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\t\"\"\n")},
-		"26 info bad id":        {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"a b"` + "\t\"n\"\n")},
+		"26 info id only":     {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\n")},
+		"26 info extra field": {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\t\"n\"\t\"x\"\n")},
+		"26 info non-JSON":    {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine("ID\tn\n")},
+		"26 info empty name":  {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\t\"\"\n")},
+		"26 info bad id":      {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"a b"` + "\t\"n\"\n")},
 		"29 caller HOME store wins": {code: 2, probes: 1, zeroCalls: true, want: []string{"currentContext"},
 			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
 				writeConfig(t, filepath.Join(f.root, "home", ".docker"), map[string]any{"currentContext": "remote-dev"})
@@ -335,8 +335,17 @@ func TestEndpointInputsRefused(t *testing.T) {
 		for name, mk := range map[string]func(ep *fakeEndpoint) string{
 			"missing":   func(ep *fakeEndpoint) string { return filepath.Join(ep.dir, "nodir") },
 			"non-empty": func(ep *fakeEndpoint) string { d := filepath.Join(ep.dir, "full"); mkdirFile(t, d, 0o700); return d },
-			"mode 0755": func(ep *fakeEndpoint) string { d := filepath.Join(ep.dir, "open"); require.NoError(t, os.Mkdir(d, 0o755)); require.NoError(t, os.Chmod(d, 0o755)); return d },
-			"symlinked": func(ep *fakeEndpoint) string { d := filepath.Join(ep.dir, "cfglink"); require.NoError(t, os.Symlink(ep.config, d)); return d },
+			"mode 0755": func(ep *fakeEndpoint) string {
+				d := filepath.Join(ep.dir, "open")
+				require.NoError(t, os.Mkdir(d, 0o755))
+				require.NoError(t, os.Chmod(d, 0o755))
+				return d
+			},
+			"symlinked": func(ep *fakeEndpoint) string {
+				d := filepath.Join(ep.dir, "cfglink")
+				require.NoError(t, os.Symlink(ep.config, d))
+				return d
+			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				f := newFixture(t, passingCheck)
@@ -531,7 +540,7 @@ ACL.clear()
 		"mac default": "/Users/acct/.orbstack/run/docker.sock", "mac unenrolled": "refused",
 		"40 parse without endpoint flags": "ok", "40 pin refuses on linux": "refused",
 		"store ok": "ok", "store none": "refused", "41 store allow-write acl": "refused",
-		"27 store other owner": "refused",
+		"27 store other owner":                      "refused",
 		"42 install refuses an existing 0755 store": "refused", "42 never chmod-ed": "0o755", "42 no id file": "False",
 		"47 good": "AB:CD", "47 missing on mac": "refused", "47 missing under CI policy": "None",
 		"47 mode 0644": "refused", "47 two lines": "refused", "47 bad grammar": "refused",
