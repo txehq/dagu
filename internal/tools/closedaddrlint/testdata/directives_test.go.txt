@@ -1,0 +1,33 @@
+package fixture
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestAllowedAbove(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	//closedaddrlint:allow the test checks what a closed server reports
+	dial(srv.URL) // allowed:closed-address-use
+}
+
+func freePort() int {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port //closedaddrlint:allow port for a server the test starts // allowed:released-port-return
+}
+
+func TestNoReason(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	//closedaddrlint:allow because // want:directive
+	dial(srv.URL) // want:closed-address-use
+}
+
+//closedaddrlint:allow nothing here to keep at all // want:directive
+func TestAllowsNothing(t *testing.T) {}
+
+func dial(string) {}
