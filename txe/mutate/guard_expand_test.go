@@ -254,7 +254,10 @@ func TestGuardExpandOperandUnknown(t *testing.T) {
 }
 
 // Root's condition 2: a registry that is missing, unreadable, malformed or a directory stays a
-// refusal context, and a directory the shell expands is undiscoverable.
+// refusal context, and a directory the shell expands is undiscoverable. Measured against main on
+// the tests-first commit (PR #329, RED run): the per-registry subtests already pass at main, whose
+// broken registry fails closed by position; the directory rows (`cd "$X" && bash ...`,
+// `env -C "$X" ...`) are what main allows, and they are ruling A's class.
 func TestGuardExpandBrokenRegistryStaysRefusal(t *testing.T) {
 	t.Parallel()
 	w := newRegWorld(t)
@@ -551,7 +554,9 @@ func TestGuardExpandIntentionalChanges(t *testing.T) {
 			"D=/home/u/briefs; cd $D; bash launch.sh")
 		w.allowed(t, cwd, "cd /home/u/briefs; bash launch.sh 7641 guard-exec-only 14")
 	}
-	// The README's final list, one row per accepted class (round 20: every new refusal listed).
+	// The README's final list, one row per accepted class (round 20). Correction: round 20's claim
+	// that every new refusal was listed was false; the RED run on PR #329's tests-first commit found
+	// three launcher rows main allows (TestGuardExpandLauncherRefusalSurvives), now listed too.
 	// Each was allowed at main; in a registry context each is UNKNOWN now.
 	finalList := map[string][]string{
 		"(a) a command outside the allowlist first": {`npm test; bash ~/x.sh`, `printf 'x\n'; bash ~/x.sh`},
@@ -576,6 +581,12 @@ func TestGuardExpandIntentionalChanges(t *testing.T) {
 // hit; launcher_refuses counts it as a consumer, so the missing --tree/--image is still refused.
 // One row for every path that refuses early: an expanded operand, an rcfile, a source option, a
 // directory the shell expands, every env and sudo argument position, and exported-function bodies.
+// Measured against main (PR #329, RED run): the `single` rows are refused at main too. Three of the
+// `double` rows (`sudo --`, `env -u HOME --` and plain `env` before a BASH_FUNC body) are ALLOWED at
+// main and newly refused here. They are examples of the README's "Launcher" class: outside its run
+// form, any UNKNOWN or added refusal in the launcher's command counts as a consumer. Another
+// example, traced by review round 23 and not asserted here (executable bytes unchanged):
+// `~/.coding_global/bin/mutate-sandboxed -- env -a mutmut true`, which main allows.
 func TestGuardExpandLauncherRefusalSurvives(t *testing.T) {
 	t.Parallel()
 	w := withBrokenRegistry(t, newRegWorld(t))
@@ -589,7 +600,9 @@ func TestGuardExpandLauncherRefusalSurvives(t *testing.T) {
 		single(`sudo -- "$X" true`), single(`sudo -R /x "$X" true`), single(`env "$F" true`),
 		single(`env -C "$X" true`), single(`env --weird val ls "$D"`))
 	// An exported function's body refused as code (a mutant name, no consumer hit of its own):
-	// still not allowed, whichever refusal speaks.
+	// still not allowed, whichever refusal speaks. Not a floor row for the last three: main allows
+	// them, because main's own refusal of the first command ends its judgement before the consumer
+	// records a hit (a pre-existing short-circuit in main, recorded for the class follow-up).
 	w.refused(t, w.wt,
 		double(`env 'A%%=1' 'BASH_FUNC_x%%=() { python3 mutants.py; }' bash -c x`),
 		double(`sudo -- 'BASH_FUNC_x%%=() { python3 mutants.py; }' true`),

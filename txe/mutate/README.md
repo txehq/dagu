@@ -1003,6 +1003,96 @@ and process substitution, redirections, here-documents) and judges only what wou
       shell expands is UNKNOWN in any repository: `D=/home/u/briefs; cd $D; bash launch.sh`
       (main's recorded "Observed false positive 3", pinned by TestGuardExpandIntentionalChanges).
       Remedy: `cd /home/u/briefs; bash launch.sh`.
+    - **Launcher (a behaviour class).** In a registry context (launcher_refuses acts only there),
+      under the installed launcher (`~/.coding_global/bin/mutate-sandboxed`) OUTSIDE its run
+      form (no valid `--tree` and `--image sha256:...`), the launcher allows a command that
+      names or runs no consumer and refuses one that does (launcher_refuses). This change makes
+      it treat, as consumer evidence, ANY of the following found while it judges the launcher's
+      command (guard-hook.py, launcher_refuses: the `consumer` expression counts the growth of
+      REG.unresolved and REG.added):
+      - an UNKNOWN (an expanded script operand, a directory the shell expands, an env or sudo
+        word the shell expands);
+      - a refusal from this change's env and sudo readings (Judge.added at env_args_unknown and
+        at both env_word_runs sites): an exported-function body refused as code, or the command
+        refused when read as starting at a later word (any_split), for example a mutation tool
+        taken as the program;
+      - a refusal of `source`'s operand after its options.
+
+      The call is then refused for the missing run form. Main allows such a call whenever its
+      own reading of the child either refuses without recording a consumer hit (which ends its
+      judgement first), or does not refuse at all.
+
+      This is CONSERVATIVE PROPAGATION, not proof of a consumer. Any speculative refusal in the
+      child counts as consumer evidence, whether or not the command really invokes a registered
+      consumer. What main counts is a registered-consumer match, a recorded hit: a literal
+      registered path as a script operand, or as any direct argument of the launcher. Even that
+      does not prove execution, because a consumer path passed as data (to `echo`) matches too.
+      The class also takes in text that is not a real
+      consumer invocation and that main allows: `env -a mutmut true` names a mutation tool but
+      no consumer at all, and `bash "$V"` refuses because `$V` cannot be resolved, whatever it
+      holds. That is intended: such a call may run a consumer, the guard cannot tell, and the
+      remedy is the run form, which costs a legitimate call nothing. Measured or traced
+      EXAMPLES of the class, NOT an exhaustive list:
+      - `~/.coding_global/bin/mutate-sandboxed -- bash -c "sudo -- 'BASH_FUNC_x%%=() { python3 mutants.py; }' true; bash ops/ci/test-merge-pr.sh; true"`
+      - `~/.coding_global/bin/mutate-sandboxed -- bash -c "env -u HOME -- 'BASH_FUNC_x%%=() { python3 mutants.py; }' true; bash ops/ci/test-merge-pr.sh; true"`
+      - `~/.coding_global/bin/mutate-sandboxed -- bash -c "env 'BASH_FUNC_x%%=() { python3 mutants.py; }' true; bash ops/ci/test-merge-pr.sh; true"`
+        (these three were measured: the RED run on PR #329's tests-first commit)
+      - `~/.coding_global/bin/mutate-sandboxed -- env -a mutmut true`, where `mutmut` is not
+        registered (traced by review round 23: main's env reading skips `-a` and refuses
+        `mutmut` as a tool, without a consumer hit)
+      - `~/.coding_global/bin/mutate-sandboxed -- bash "$V"`, with no run form (an UNKNOWN
+        operand; traced: main's reading refuses nothing)
+
+      The sanctioned allowance is unchanged: the installed launcher in its run form. Boundary
+      cases for review, each with its verdict at this change and at main, read from
+      guard-hook.py (judge returns launcher_refuses directly for the launcher; nothing here was
+      run). Where the verdict changes from main, the case says so. `<hex>` is 64 hex digits.
+      - Run form, each run-form option spelling, with a consumer:
+        `~/.coding_global/bin/mutate-sandboxed --tree d --image sha256:<hex> -- bash ops/ci/test-merge-pr.sh`,
+        and the same with `--tree=d` and `--image=sha256:<hex>`, or with `--mutants l.json`
+        added. ALLOWED, as at main. `consumer` is true (a hit), `--` is present, `--tree` and
+        a matching `--image` are present, and no option is a registered consumer, so
+        `problems` is empty.
+      - Run form whose child is a refused tool or an UNKNOWN:
+        `~/.coding_global/bin/mutate-sandboxed --tree d --image sha256:<hex> -- env -a mutmut true`,
+        and `... -- bash "$V"`. ALLOWED, as at main. `consumer` is now true, but the run form
+        is valid, so `problems` is empty and launcher_refuses returns False. The refused child
+        does not make the launcher call a refusal; the runner sandboxes it.
+      - No run form, with an allowed child: `~/.coding_global/bin/mutate-sandboxed -- ls`,
+        `... -- echo "$V"`, `... -- cat "$V"` (reads are not script operands, so no UNKNOWN).
+        ALLOWED, as at main: no hit, no UNKNOWN, no added refusal, so `consumer` is false.
+      - No run form, with a child this change newly refuses: CHANGED, newly refused. This is
+        the class above.
+      - Run form missing an option or with a bad image (`--image sha256:abc`, no `--tree`, no
+        `--`):
+        - (d1) with a consumer: REFUSED, as at main;
+        - (d2) with a child that is only an UNKNOWN or an added refusal
+          (`~/.coding_global/bin/mutate-sandboxed --image sha256:abc -- bash "$V"`): CHANGED.
+          Main allows it (`consumer` false); this change refuses it, because a broken run form
+          is no run form, which puts it in the class above.
+      - A launcher-named file that is not the installed one (`./mutate-sandboxed`, the bare
+        name), refused when its command names a consumer or would be refused on its own
+        (`runs`, guard-hook.py:2582). Its verdict follows its child's verdict.
+        - (e1) A child main already refuses, or one with a consumer: REFUSED, as at main.
+        - (e2) A child this change newly refuses: CHANGED, newly refused. Example:
+          `./mutate-sandboxed -- bash "$V"`. Main allows it, because the expanded operand
+          produces no refusal and no hit, so `consumer` and `runs` are both false. Here the
+          operand records an UNKNOWN, `runs` becomes true, and the uninstalled launcher is
+          rejected (guard-hook.py:2581-2585). The same holds for every child this change newly
+          refuses (an UNKNOWN, an added refusal, and the intended changes in this list), because
+          the uninstalled launcher refuses whatever its command refuses.
+
+      The short-circuit for main's own refusals, with no refusal of this change involved, is
+      pre-existing and left as it was.
+
+    Correction record: an earlier review round (20) stated that every new refusal was listed. That
+    was false. The RED run on PR #329's tests-first commit (main's guard, this change's tests)
+    found three launcher forms allowed by main, and review round 23 traced a fourth
+    (`env -a mutmut`). The launcher item now describes the class from the code, with those
+    forms as examples, and says plainly that the class is conservative propagation. Review round
+    24 found that an earlier boundary case claimed no change for a launcher-named file that is
+    not the installed one; `./mutate-sandboxed -- bash "$V"` is newly refused. The boundary
+    cases now separate unchanged verdicts from changed ones.
 
     The rest concern a `~/` script operand, or a `cd ~/...` followed by a relative script, in a
     registry context: the `~/` is exempt only under the home-directory allowlist above, and
