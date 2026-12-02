@@ -329,7 +329,7 @@ func TestInvalidOutcomesFailClosed(t *testing.T) {
 		"over entries": {many, "over 100000 entries"},
 		// Codex #334 P2: nesting far below the byte cap must be invalid outcomes, never an unexpected
 		// error that ends the campaign. A linear scan refuses it before decoding, on every Python:
-		// 3.13's decoder raised RecursionError, while 3.14 decodes it and repr() of it overflowed.
+		// 3.13's decoder raised RecursionError; CI's newer python3 decoded it, and repr() of it overflowed.
 		"deep nesting": {`awk 'BEGIN { for (i = 0; i < 100000; i++) printf "["; for (i = 0; i < 100000; i++) printf "]" }' > "$MUTATE_OUTCOMES"`,
 			"nested too deeply"},
 		"nested in an entry": {`printf '{"version":1,"complete":true,"tests":[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]}' > "$MUTATE_OUTCOMES"`,
@@ -489,7 +489,7 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 		noDockerCall(t, f.log)
 	})
 	// An id that is a nested value within the depth bound is named in a bounded form: the message
-	// never recurses through it, and a long one is cut.
+	// recurses through it only to a fixed bound (reprlib), and a long one is cut.
 	t.Run("nested id named boundedly", func(t *testing.T) {
 		f := newFixture(t, outcomesCheck)
 		bad := filepath.Join(f.root, "bad.json")

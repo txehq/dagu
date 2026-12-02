@@ -133,7 +133,8 @@ and the test command's reporter writes there:
   be a regular file with one link, owned by the runner's user, at most 4194304 bytes and 100000
   entries, UTF-8 JSON with no duplicate key, no NaN and no array or object nested deeper than
   16 levels (the schema needs 3; a linear scan refuses it before decoding, on every Python).
-  Error messages name an untrusted value in a bounded form. Anything else fails closed: a bad file is invalid outcomes for that run, and a bad
+  Error messages name an untrusted value in a bounded form (reprlib: bounded depth and length; its
+  recursion is bounded, not absent). Anything else fails closed: a bad file is invalid outcomes for that run, and a bad
   `--expect-tests` or `--harness-tests` is refused before any docker call.
 - With a declared kill exit: invalid outcomes, a harness error alone, or no failing test is
   NON-DISCRIMINATING; a subject failure beside a harness error is HARNESS-ERROR, a finding with
