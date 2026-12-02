@@ -13,8 +13,8 @@ package mutate_test
 // (guard_registry_test.go): hook input is judged as data, and every consumer file is a tripwire
 // that would leave a file if it ran. TestGuardMentionParseEntryNoExecution runs the installed
 // /bin/bash, on test-owned tripwire fixtures only, to check the startup and noexec facts the parse
-// entry relies on. Not covered, and stated (TXE-9375): a script operand held in a variable
-// (`bash "$V"`) and an env assignment whose name is not an identifier.
+// entry relies on. A script operand held in a variable (`bash "$V"`) and an env assignment whose
+// name is not an identifier are TXE-9375's, tested in guard_expand_test.go.
 
 import (
 	"bytes"
