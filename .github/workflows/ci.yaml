@@ -402,10 +402,18 @@ jobs:
         run: |
           make bin
 
+      # TXE-9625: the txe/mutate tests run the host's python3, so the job records which one it ran.
+      - name: Record the interpreter
+        shell: bash
+        run: |
+          command -v python3
+          python3 --version
+
       - name: Test
         shell: bash
         run: |
           go install gotest.tools/gotestsum
+          mkdir -p "${RUNNER_TEMP}/go-test-json"
           status=0
           group=0
           while IFS=$'\t' read -r -u 3 packages run; do
@@ -415,10 +423,29 @@ jobs:
               args+=(-run "${run}")
             fi
             # shellcheck disable=SC2086 # packages is a space-separated list.
-            gotestsum --format=standard-quiet -- "${args[@]}" ${packages} || status=1
+            gotestsum --format=standard-quiet --jsonfile "${RUNNER_TEMP}/go-test-json/group-${group}.json" -- "${args[@]}" ${packages} || status=1
           done 3< "${RUNNER_TEMP}/go-test-plan.tsv"
           { echo "mode: atomic"; tail -q -n +2 coverage-*.out; } > coverage.out
           exit "${status}"
+
+      # TXE-9625: the console format prints no per-test PASS lines, so each plan row's go test -json
+      # stream is kept and uploaded, and a PR can quote a named case's pass event at its exact head.
+      # The check fails on a missing or empty file, a line that is not an event, or a planned package
+      # with no package result. Both steps also run after a test failure. TestCIUbuntuKeepsPerTestResults
+      # (scripts/ci/gotestjsoncheck) holds these steps.
+      - name: Check per-test results
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: go run ./scripts/ci/gotestjsoncheck -plan "${RUNNER_TEMP}/go-test-plan.tsv" -dir "${RUNNER_TEMP}/go-test-json"
+
+      - name: Upload per-test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-${{ matrix.suite }}-${{ matrix.shard }}of${{ matrix.shards }}
+          path: ${{ runner.temp }}/go-test-json/
+          if-no-files-found: error
+          retention-days: 14
 
       # One shard saves the cache that every Go job restores; it compiles the
       # binary and nearly every package with the race detector and coverage.
