@@ -330,7 +330,9 @@ func (scan *retryCandidateScan) identityKnownIn(dir string, entries []os.DirEntr
 // scan reads every candidate (TXE-9448).
 func probeRetryCandidateIdentity(dir string, entries []os.DirEntry) bool {
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), retryCandidateExt) {
+		// Only a regular file is sampled: os.Stat follows a link, so a link's
+		// entry and its stat are different files on every volume.
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), retryCandidateExt) {
 			continue
 		}
 		info, err := entry.Info()
@@ -353,16 +355,23 @@ func (cache *retryCandidateCache) finish(scan *retryCandidateScan) {
 	cache.entries = scan.current
 }
 
-// read returns the candidate in dir's entry, from the cache when identityKnown
-// and the entry is unchanged, else from the file. An entry is remembered either
-// way, so the cache keeps its bound and size on every volume.
+// read returns the candidate in dir's entry, from the cache when identityKnown,
+// the entry is a regular file and it is unchanged, else from the file. An entry
+// is remembered either way, so the cache keeps its bound and size on every
+// volume.
+//
+// Directory capability and per-entry suitability are separate checks. A link
+// or other reparse point is read through to its target, but its entry
+// describes the link, which an atomic replacement of the target leaves as it
+// was; a cached link would serve the old target forever (TXE-9448).
 func (scan *retryCandidateScan) read(dir string, entry os.DirEntry, identityKnown bool) (*retryCandidateFile, error) {
 	path := filepath.Join(dir, entry.Name())
 	info, err := entry.Info()
 	if err != nil {
 		return nil, err
 	}
-	if cached, ok := scan.previous[path]; ok && identityKnown && sameRetryCandidateFile(cached.info, info) {
+	cacheable := identityKnown && info.Mode().IsRegular()
+	if cached, ok := scan.previous[path]; ok && cacheable && sameRetryCandidateFile(cached.info, info) {
 		scan.remember(path, cached)
 		candidate := cached.candidate
 		return &candidate, nil

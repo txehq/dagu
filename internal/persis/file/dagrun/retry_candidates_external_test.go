@@ -178,11 +178,15 @@ func TestStoreListRetryCandidatesCachesUnchangedFiles(t *testing.T) {
 	// Windows, as some windows-latest hosts mount the temp drive), the cache
 	// reads every candidate by design, so there is no warm saving to measure.
 	// TestStoreListRetryCandidatesRereadsWhenIdentityIsUnknown covers that
-	// path on every platform (TXE-9448).
+	// path on every platform (TXE-9448). The volume is read independently of
+	// the cache's probe, so a probe that stops finding an identity where there
+	// is one fails here instead of skipping.
+	lacks, volume := volumeLacksFileIdentity(t, candidateDir)
 	known, err := filedagrun.RetryCandidateIdentityKnownForTest(candidateDir)
 	require.NoError(t, err)
-	if !known {
-		t.Skipf("directory entries under %s carry no file identity; the retry-candidate cache rereads there by design (TXE-9448)", candidateDir)
+	require.Equal(t, !lacks, known, "the cache's identity probe disagrees with the volume (%s)", volume)
+	if lacks {
+		t.Skipf("directory entries under %s carry no file identity (%s); the retry-candidate cache rereads there by design (TXE-9448)", candidateDir, volume)
 	}
 
 	var candidatePaths []string
@@ -278,6 +282,60 @@ func TestStoreListRetryCandidatesRereadsWhenIdentityIsUnknown(t *testing.T) {
 			assert.Equal(t, tt.wantLimit, candidates[0].AutoRetryLimit)
 		})
 	}
+}
+
+// A candidate entry that is a link is read through to its target every scan:
+// its entry describes the link, which an atomic replacement of the target
+// leaves unchanged, so a cached link would serve the old target forever. The
+// directory's identity probe passes here, on its regular candidate (TXE-9448).
+func TestStoreListRetryCandidatesRereadsALinkedCandidate(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{LatestStatusToday: true})
+
+	now := time.Date(2026, 6, 8, 12, 0, 0, 0, time.UTC)
+	dag := retryCandidateDAG()
+	attempt, _ := writeRetryCandidateStatus(t, ctx, repository, dag, now, "failed-run", ir.Failed)
+	require.NoError(t, attempt.Close(ctx))
+
+	candidateDir := filepath.Join(baseDir, dag.Name, "dag-runs", "2026", "06", "08", ".dagrun.retry-candidates")
+	entries, err := os.ReadDir(candidateDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	data, err := os.ReadFile(filepath.Join(candidateDir, entries[0].Name()))
+	require.NoError(t, err)
+	require.Equal(t, 1, bytes.Count(data, []byte(`"autoRetryLimit":2`)))
+
+	// The target is not a candidate name, so only the link reads it. The link
+	// sorts after the hex-named candidate, so the probe samples the regular one.
+	target := filepath.Join(candidateDir, "linked.payload")
+	require.NoError(t, os.WriteFile(target, data, 0o600))
+	if err := os.Symlink("linked.payload", filepath.Join(candidateDir, "zz-linked.json")); err != nil {
+		t.Skipf("cannot create a symbolic link here: %v", err)
+	}
+
+	from := persis.NewUTC(now.Add(-time.Hour))
+	limits := func() []int {
+		t.Helper()
+		candidates, err := repository.ListRetryCandidates(ctx, from)
+		require.NoError(t, err)
+		var got []int
+		for _, c := range candidates {
+			got = append(got, c.AutoRetryLimit)
+		}
+		return got
+	}
+	require.ElementsMatch(t, []int{2, 2}, limits())
+
+	// Replace the target atomically; the link itself does not change.
+	changed := bytes.Replace(data, []byte(`"autoRetryLimit":2`), []byte(`"autoRetryLimit":3`), 1)
+	tmp := filepath.Join(candidateDir, "linked.payload.tmp")
+	require.NoError(t, os.WriteFile(tmp, changed, 0o600))
+	require.NoError(t, os.Rename(tmp, target))
+
+	assert.ElementsMatch(t, []int{2, 3}, limits())
 }
 
 func TestStoreListRetryCandidatesBoundsCache(t *testing.T) {
