@@ -69,6 +69,7 @@ own name and this run's owner token on it.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -782,7 +783,56 @@ class WorkDir:
             raise Refused(f"work directory {self.path} changed identity; leaving it")
         if (self.path / OWNER_FILE).read_text() != self.token:
             raise Refused(f"work directory {self.path} lost its ownership token; leaving it")
-        shutil.rmtree(self.path)
+        remove_owned_tree(self.path)
+
+
+def make_tree_writable(top: Path) -> None:
+    """Give the owner rwx on every directory of top, top included, so that removal can unlink
+    their entries: Go writes its module cache read-only (TXE-9551). Each directory is opened with
+    O_NOFOLLOW relative to its parent's descriptor and changed through that descriptor, so a link
+    is never followed and nothing outside top is changed. Files keep their modes (unlinking needs
+    only the directory's write bit). A directory that cannot be opened (no read bit; Go never
+    writes one) is left as it is, on every platform: changing it would need a chmod by name, which
+    Linux cannot do without following a link. The removal that follows then reports it."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+    def fix(fd: int) -> None:
+        st = os.fstat(fd)
+        if st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
+            os.fchmod(fd, stat.S_IMODE(st.st_mode) | 0o700)
+
+    def walk(fd: int) -> None:
+        fix(fd)
+        with os.scandir(fd) as it:
+            names = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+        for name in names:
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except PermissionError:
+                continue  # cannot be opened: left as it is, for the removal to report
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # gone, or replaced by a file since the listing
+            except OSError as e:
+                if e.errno != errno.ELOOP:
+                    raise
+                continue  # replaced by a link since the listing: O_NOFOLLOW refused it, never followed
+            try:
+                walk(child)
+            finally:
+                os.close(child)
+
+    top_fd = os.open(top, flags)
+    try:
+        walk(top_fd)
+    finally:
+        os.close(top_fd)
+
+
+def remove_owned_tree(path: Path) -> None:
+    """Remove a directory this run created: make its directories writable (make_tree_writable),
+    then remove it. Whatever still cannot be removed raises, for the caller to report."""
+    make_tree_writable(path)
+    shutil.rmtree(path)
 
 
 def check_deadline(deadline: float | None, what: str) -> None:
@@ -1163,7 +1213,7 @@ class Runner:
         so runs do not accumulate on the host."""
         d = Path(result.dir)
         if d.parent == self.work.path and d.name[:3].isdigit() and d.is_dir() and not d.is_symlink():
-            shutil.rmtree(d)
+            remove_owned_tree(d)
 
     def remaining(self, what: str) -> float:
         """Seconds the next step may take: the per-run timeout, cut to what the deadline leaves."""
