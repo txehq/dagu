@@ -1785,12 +1785,16 @@ def inert_parse_entry(words: list, cmd) -> bool:
     return target != "-" and fd_of_path(target) is None
 
 
-def inert_query_entry(words: list, cmd, home_named: bool) -> bool:
+def inert_query_entry(words: list, cmd, home_named: bool, raw: str = "") -> bool:
     """`~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...` (or the absolute
     path under HOME), exactly. The program word resolves through HOME, so a command whose text
-    names HOME anywhere (`HOME=/tmp/x; ~/...`, `export HOME`) gets no allowance."""
+    names HOME anywhere (`HOME=/tmp/x; ~/...`, `export HOME`) gets no allowance. The reader removes
+    quotes, so the `~` form is checked against the raw command text too: only an unquoted,
+    unescaped leading `~/` expands (`'~/…'` or `\\~/…` runs `./~/…` in the working directory)."""
     home = os.path.expanduser("~")
     if not words or words[0].procsub is not None or words[0].text not in ("~" + QUERY_HOOK, home + QUERY_HOOK):
+        return False
+    if words[0].text == "~" + QUERY_HOOK and not re.match(r"[ \t]*~" + re.escape(QUERY_HOOK) + r"[ \t]", raw):
         return False
     if home_named or not all(_literal(w) for w in words[1:]) or not _plain_command(words, cmd):
         return False
@@ -1822,6 +1826,7 @@ class Judge:
         # entry must equal word for word. None everywhere else.
         self.sole_tokens: "list | None" = None
         self.home_named = True
+        self.raw_command = ""
 
     def env_values(self) -> list:
         """Values a command's code may read from its environment: shell assignments made so far
@@ -1845,7 +1850,7 @@ class Judge:
         # prefix (`BASH_ENV=x /usr/bin/env -i ...`) or a wrapper is never an inert entry.
         if (self.sole_tokens is not None and self.depth == 0 and self.nest == 0
                 and [w.text for w in words] == self.sole_tokens
-                and (inert_parse_entry(words, cmd) or inert_query_entry(words, cmd, self.home_named))):
+                and (inert_parse_entry(words, cmd) or inert_query_entry(words, cmd, self.home_named, self.raw_command))):
             return False
         if words and words[0].text in DECLARERS:  # export NAME=value, declare -x NAME=value, ...
             for w in words[1:]:
@@ -2953,6 +2958,7 @@ def refuses(command: str, depth: int = 0, outer=None) -> bool:
     if depth == 0 and outer is None and len(cmds) == 1 and not parser.heredocs:
         judge.sole_tokens = sole_command_tokens(command)
         judge.home_named = "HOME" in command
+        judge.raw_command = command
     if sets_flag_in_expansions(parser, judge):
         return True
     verdict = any(judge.runs_mutation(cmd) for cmd in cmds) or hand_mutation_run(command, cmds, parser.writes)
@@ -3159,8 +3165,13 @@ def query_main(argv: list) -> int:
             out["error"] = "a PATH was refused"
             out["results"] = [{"path": p, "verdict": "invalid", "why": why} for p, why in problems.items() if why]
             return emit(64)
+        targets = {}
         if ref is None:
             REG = Registries(cwd, " ".join(shlex.quote(p) for p in paths))
+            # Resolve every path first: target() discovers the registry of a worktree a path (or
+            # its symlink target) lives in, which raw-text discovery can miss (a spaced path). Only
+            # then are errors, registries and verdicts read, so a registry found late still counts.
+            targets = {p: REG.target(p) for p in paths}
             out["provenance"] = {"source": "worktree", "ref": None, "cwd": cwd}
             out["registries"] = ([{"registry": reg["path"], "state": "ok"} for reg in REG.loaded.values()]
                                  + [{"registry": p, "state": "unreadable", "error": e} for p, e in REG.errors])
@@ -3177,7 +3188,7 @@ def query_main(argv: list) -> int:
                 results.append({"path": p, "verdict": "unknown",
                                 "why": "a registry is unreadable, so the guard refuses every script this would run"})
                 continue
-            names = {base(p)} if ref is not None else REG.target(p)[0]
+            names = {base(p)} if ref is not None else targets[p][0]
             rel = os.path.relpath(os.path.realpath(os.path.join(cwd, p)), os.path.realpath(root or worktree_root(cwd) or cwd))
             entries = _query_entries(names, p, rel, REG.exec_index)
             verdict = "consumer" if entries else "not-registered"
@@ -3186,9 +3197,11 @@ def query_main(argv: list) -> int:
                 if entries and ref is not None:
                     verdict = "data-at-ref"  # bytes are verified only where a command runs them
                 elif entries:
-                    _, path, real = REG.target(p)
-                    hit = next(n for n in sorted(names) if n in REG.data_index)
-                    verdict = "data-unverified" if REG.data_unverified(hit, p, path, real) else "data-verified"
+                    _, path, real = targets[p]
+                    # Every matching basename (its own and its symlink target's), as the hook does:
+                    # one unverified entry makes the path unverified.
+                    unverified = any(REG.data_unverified(n, p, path, real) for n in sorted(names) if n in REG.data_index)
+                    verdict = "data-unverified" if unverified else "data-verified"
             results.append({"path": p, "verdict": verdict, "entries": entries})
         out["results"] = results
         return emit(3 if REG.errors else 0)

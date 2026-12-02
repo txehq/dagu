@@ -858,7 +858,9 @@ and process substitution, redirections, here-documents) and judges only what wou
       kept.
 
     So no list, pipeline, group, subshell, redirection, here-document, background `&`, comment or
-    second line may surround it. Any prefix assignment, wrapper, extra or reordered option,
+    second line may surround it. The query's `~` must be the raw text's first character, unquoted
+    and unescaped: `'~/…'`, `\~/…` or `"~"/…` does not expand, so it runs `./~/…`, and it is
+    judged as always. Any prefix assignment, wrapper, extra or reordered option,
     cluster, nesting or neighbouring command gets ordinary judgement, and so does bare
     `bash -n FILE`. A query word or wrapper name elsewhere in a command authorises nothing.
   - **Known gaps that predate this change, tracked as TXE-9375** (not refused, and not widened by

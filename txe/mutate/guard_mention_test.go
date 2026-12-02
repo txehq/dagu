@@ -309,6 +309,13 @@ func TestGuardMentionQueryEntryNarrow(t *testing.T) {
 		"( "+queryHook+" --query -- "+mergePR+" )",
 		queryHook+" --query -- "+mergePR+" &",
 		"HOME=/tmp/x "+queryHook+" --query -- "+mergePR,
+		// A quoted or escaped tilde does not expand: bash runs ./~/.coding_global/... in the
+		// working directory, an unpinned program (connector P2 on dab7b9d5). The reader removes
+		// the quotes, so the raw text decides.
+		"'"+queryHook+"' --query -- "+mergePR,
+		`\`+queryHook+" --query -- "+mergePR,
+		`"~"`+strings.TrimPrefix(queryHook, "~")+" --query -- "+mergePR,
+		`~"`+strings.TrimPrefix(queryHook, "~")+`" --query -- `+mergePR,
 		"/tmp/x/.coding_global/hooks/mutant-run-guard --query -- "+mergePR,
 		"timeout 5 "+queryHook+" --query -- "+mergePR,
 		"bash -c '"+queryHook+" --query -- "+mergePR+"'",
@@ -602,6 +609,48 @@ func TestGuardMentionQueryMode(t *testing.T) {
 	code, q = broken.query(t, broken.wt, nil, "--", mergePR)
 	assert.Equal(t, 3, code)
 	assert.Equal(t, "unknown", q.verdict(mergePR).Verdict)
+}
+
+// The query agrees with the hook where the connector found it did not (P2s on dab7b9d5):
+// a registry discovered only through a queried path still makes the answer unknown, and a path
+// matching two data basenames (its own and its symlink target's) is unverified if either is.
+func TestGuardMentionQueryAgreesWithHook(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+
+	// A worktree whose path holds a space, with an unreadable registry, queried by absolute path
+	// from another worktree.
+	spaced := w.worktree(t, filepath.Join(w.tmp, "spaced wt"), nil)
+	require.NoError(t, os.WriteFile(filepath.Join(spaced, "ops/ci/mutant-consumers.json"), []byte("{ not json"), 0o644))
+	target := filepath.Join(spaced, mergePR)
+	code, q := w.query(t, w.wt, nil, "--", target)
+	assert.Equal(t, 3, code, q.Error)
+	assert.Equal(t, "unknown", q.verdict(target).Verdict)
+	var unreadable []string
+	for _, r := range q.Registries {
+		if r["state"] == "unreadable" {
+			unreadable = append(unreadable, r["registry"].(string))
+		}
+	}
+	assert.NotEmpty(t, unreadable, "the spaced worktree's unreadable registry must be listed")
+	w.refused(t, w.wt, "bash '"+target+"'")
+
+	// test-a.sh is a symlink to test-z.sh; both are registered data consumers. test-a.sh's pin
+	// matches the bytes, test-z.sh's does not, so the file is unverified, as the hook judges it.
+	root := w.worktree(t, filepath.Join(w.tmp, "two-names"), func(reg map[string]any) {
+		w.tripwire(t, filepath.Join(w.tmp, "two-names"), "ops/ci/test-z.sh")
+		dir := filepath.Join(w.tmp, "two-names", "ops/ci")
+		require.NoError(t, os.Symlink("test-z.sh", filepath.Join(dir, "test-a.sh")))
+		reg["consumers"] = append(reg["consumers"].([]any),
+			map[string]any{"file": "ops/ci/test-a.sh", "kind": "data", "runner": "suite",
+				"sha256": fileSHA(t, filepath.Join(dir, "test-z.sh")), "evidence": "fixture: pin matches"},
+			map[string]any{"file": "ops/ci/test-z.sh", "kind": "data", "runner": "suite",
+				"sha256": strings.Repeat("0", 64), "evidence": "fixture: pin does not match"})
+	})
+	code, q = w.query(t, root, nil, "--", "ops/ci/test-a.sh")
+	require.Equal(t, 0, code, q.Error)
+	assert.Equal(t, "data-unverified", q.verdict("ops/ci/test-a.sh").Verdict)
+	w.refused(t, root, "bash ops/ci/test-a.sh")
 }
 
 // --ref reads the registry as a bounded git blob at one commit of THIS repository, reports where
