@@ -343,3 +343,136 @@ func TestPinBuildRecordsSourceAndBinary(t *testing.T) {
 	assert.Regexp(t, regexp.MustCompile(`^[0-9a-f]{64}$`), r["source_tree_sha256"])
 	assert.Contains(t, r["build_info"], "example.com/m")
 }
+
+// toolEnv is tool with extra environment, such as a PATH whose `go` is a stub.
+func toolEnv(t *testing.T, env []string, name string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command(python(t), append([]string{"-I", name}, args...)...)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit, "%s: %s", name, out)
+		return string(out), exit.ExitCode()
+	}
+	return string(out), 0
+}
+
+// releases is a repository with two release tags: -18 carries the base
+// reviewer prompt and -21 carries A's.
+type releases struct{ dir, c18, c21 string }
+
+func releaseRepo(t *testing.T) releases {
+	t.Helper()
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	write(t, filepath.Join(dir, "txe", "reviewer", "prompt.md"), "the base prompt\n")
+	git("add", "-A")
+	git("commit", "-qm", "-18")
+	git("tag", "txe-v2.18.2-18")
+	write(t, filepath.Join(dir, "txe", "reviewer", "prompt.md"), "A's prompt\n")
+	git("commit", "-qam", "-21: A picked")
+	git("tag", "txe-v2.18.2-21")
+	return releases{dir, git("rev-parse", "txe-v2.18.2-18^{commit}"), git("rev-parse", "txe-v2.18.2-21^{commit}")}
+}
+
+// fakeGo is a PATH entry whose `go version -m` prints buildInfo, for stub binaries.
+func fakeGo(t *testing.T, buildInfo string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	info := write(t, filepath.Join(dir, "info"), buildInfo)
+	write(t, filepath.Join(dir, "go"), "#!/bin/sh\n[ \"$1\" = version ] && [ \"$2\" = -m ] || exit 3\ncat '"+info+"'\n")
+	require.NoError(t, os.Chmod(filepath.Join(dir, "go"), 0o755))
+	return []string{"PATH=" + dir + ":" + os.Getenv("PATH")}
+}
+
+func buildInfo(ldflags string, extra ...string) string {
+	s := "dagu: go1.27.4\n\tpath\tgithub.com/dagu-org/dagu/cmd\n\tbuild\t-ldflags=" + ldflags + "\n"
+	for _, e := range extra {
+		s += "\tbuild\t" + e + "\n"
+	}
+	return s
+}
+
+func receipt(t *testing.T, tag, commit, version, digest string) string {
+	t.Helper()
+	b, _ := json.Marshal(map[string]string{"tag": tag, "commit": commit, "version": version, "sha256": digest})
+	return write(t, filepath.Join(t.TempDir(), "receipt.json"), string(b))
+}
+
+// TXE-9486: a role other than W/C is pinned only with a trusted install receipt,
+// and the receipt is checked against the bytes, the repository's tag and the
+// binary's own version flag; it is never merely attached.
+func TestCopyInstalledReceipt(t *testing.T) {
+	rel := releaseRepo(t)
+	src := write(t, filepath.Join(t.TempDir(), "dagu-2.18.2-txe.21"), "release bytes")
+	digest := sha(t, src)
+	flagged := fakeGo(t, buildInfo(`"-X 'main.version=2.18.2-txe.21'"`))
+	copyAs := func(env []string, extra ...string) (map[string]any, string, int, string) {
+		dir := t.TempDir()
+		dest, rec := filepath.Join(dir, "bin", "dagu-h"), filepath.Join(dir, "h.json")
+		out, code := toolEnv(t, env, "pin.py", append([]string{"copy-installed", "--src", src, "--dest", dest,
+			"--expect-sha", digest, "--record", rec}, extra...)...)
+		m := map[string]any{}
+		if raw, err := os.ReadFile(rec); err == nil {
+			require.NoError(t, json.Unmarshal(raw, &m))
+		}
+		return m, out, code, dest
+	}
+	good := receipt(t, "txe-v2.18.2-21", rel.c21, "2.18.2-txe.21", digest)
+
+	for name, tc := range map[string]struct {
+		env  []string
+		args []string
+		want string
+	}{
+		"no receipt for H": {flagged, []string{"--role", "H"}, "role H needs --receipt"},
+		"receipt names other bytes": {flagged, []string{"--role", "H", "--repo", rel.dir, "--receipt",
+			receipt(t, "txe-v2.18.2-21", rel.c21, "2.18.2-txe.21", strings.Repeat("0", 64))}, "names sha256 " + strings.Repeat("0", 64)},
+		"tag is another commit": {flagged, []string{"--role", "H", "--repo", rel.dir, "--receipt",
+			receipt(t, "txe-v2.18.2-21", rel.c18, "2.18.2-txe.21", digest)}, "tag txe-v2.18.2-21 is " + rel.c21[:12]},
+		"tag and version disagree": {flagged, []string{"--role", "H", "--repo", rel.dir, "--receipt",
+			receipt(t, "txe-v2.18.2-21", rel.c21, "2.18.2-txe.18", digest)}, "means version 2.18.2-txe.21, not 2.18.2-txe.18"},
+		"same suffix, other version": {flagged, []string{"--role", "H", "--repo", rel.dir, "--receipt",
+			receipt(t, "txe-v2.18.2-21", rel.c21, "9.99.9-txe.21", digest)}, "means version 2.18.2-txe.21, not 9.99.9-txe.21"},
+		"no version flag": {fakeGo(t, buildInfo(`"-s -w"`)), []string{"--role", "H", "--repo", rel.dir, "--receipt", good},
+			"records no -X main.version=2.18.2-txe.21"},
+		"version flag of a longer version": {fakeGo(t, buildInfo(`"-X 'main.version=2.18.2-txe.210'"`)),
+			[]string{"--role", "H", "--repo", rel.dir, "--receipt", good}, "records no -X main.version=2.18.2-txe.21"},
+		"vcs.revision is another commit": {fakeGo(t, buildInfo(`"-X main.version=2.18.2-txe.21"`, "vcs.revision="+rel.c18)),
+			[]string{"--role", "H", "--repo", rel.dir, "--receipt", good}, "vcs.revision " + rel.c18[:12] + " is not the receipt's commit"},
+	} {
+		_, out, code, dest := copyAs(tc.env, tc.args...)
+		assert.NotEqual(t, 0, code, "%s: %s", name, out)
+		assert.Contains(t, out, tc.want, name)
+		assert.NoFileExists(t, dest, "%s: nothing is copied", name)
+	}
+
+	m, out, code, dest := copyAs(flagged, "--role", "H", "--repo", rel.dir, "--receipt", good)
+	require.Equal(t, 0, code, out)
+	assert.Equal(t, digest, sha(t, dest))
+	assert.Equal(t, "H", m["role"])
+	assert.Equal(t, map[string]any{"path": good, "sha256": sha(t, good), "tag": "txe-v2.18.2-21", "commit": rel.c21,
+		"version": "2.18.2-txe.21"}, m["receipt"])
+	assert.Equal(t, "-X 'main.version=2.18.2-txe.21'", m["version_flag"])
+	assert.Nil(t, m["vcs_revision"])
+	assert.Equal(t, "receipt+tag", m["commit_evidence"], "with no vcs.revision the commit rests on the receipt and the tag")
+
+	m, out, code, _ = copyAs(fakeGo(t, buildInfo(`"-X main.version=2.18.2-txe.21"`, "vcs.revision="+rel.c21)),
+		"--role", "C0", "--repo", rel.dir, "--receipt", good)
+	require.Equal(t, 0, code, out)
+	assert.Equal(t, "C0", m["role"])
+	assert.Equal(t, rel.c21, m["vcs_revision"])
+	assert.Equal(t, "vcs+receipt+tag", m["commit_evidence"])
+
+	m, out, code, _ = copyAs(nil)
+	require.Equal(t, 0, code, out)
+	assert.Equal(t, "W/C", m["role"], "W/C without a receipt is pinned as before")
+	assert.Nil(t, m["receipt"])
+}

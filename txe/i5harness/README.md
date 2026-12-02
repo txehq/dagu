@@ -32,7 +32,7 @@ TXE-3401 root ruling (msg_f64163e22ee5) fixed:
 | N1a | The packet the reviewer prepared for the lost run carries the hub's lease-expiry reason, the job version and a local seal marker | yes |
 | N1 | The real agent (`claude-opus-5-5`), given that packet, proposes `dagu.retry_run` with `step: publish`, bound to the lost execution | yes, in substance |
 | N2 | The loss is a real lease expiry caused by cutting the harness's own route while the worker process stays alive: the seal is written, the worker logs its owner timeout, the hub fails the run, the late status is fenced, and the same worker process carries out the republish | no |
-| N3 | W and C are the installed binary's bytes (read-only copy, sha256 equal to the receipt); H and R are pinned source builds with their full build info and dependency delta | no |
+| N3 | W and C are the installed binary's bytes (read-only copy, sha256 equal to the receipt); H and R are pinned source builds with their full build info and dependency delta. In `a_in_release` (below), H, R and W/C are copies of one release binary and the historical control C0 only renders | no |
 
 ## The pieces
 
@@ -40,7 +40,7 @@ TXE-3401 root ruling (msg_f64163e22ee5) fixed:
 |---|---|
 | `rig.sh` | the steps below, each guarded: in order, at most once, and only while every pinned file still hashes to the manifest |
 | `relay.py` | the harness's route. `cut` closes established connections and refuses new ones on every listener at once |
-| `preflight.py` | the fail-loud gates: config, hub log, service registry, worker connections, shared-port log scan, free ports, pins |
+| `preflight.py` | the fail-loud gates: config, hub log, service registry, worker connections, shared-port log scan, free ports, pins, runtime roles, the prompt record |
 | `procs.py` | starts each process as its own group leader; stops it only if its pid, group, executable and kernel start time still match |
 | `pin.py` | copies the installed W/C read-only, builds H and R from `git archive` plus picks, reports A's changed files against the reviewer's dependency closure, writes the manifest |
 | `actions.py` | the state of the action a decided proposal created: `succeeded` with an admitted execution, still in flight, or settled otherwise |
@@ -60,7 +60,32 @@ TXE-3401 root ruling (msg_f64163e22ee5) fixed:
 - TXE-7514 changes that prompt (`txe/reviewer/prompt.md`).
 - So `rig.sh` installs with R, and every review step calls R through `--review-command`. Installed by C, the agent would read the base prompt whatever R's code does.
 - `TestRigInstallsTheReviewerWithTheReviewerBinary` holds this.
-- `pin.py prompt` proves it offline, before any runtime. It runs R's and C's local-only `txe review render`, and requires R's rendered prompt to hash to A's prompt (`TrimSpace` of `prompt.md` with CRLF as LF) and C's not to. `rig.sh init` refuses a manifest without that passing record for its exact R (`preflight.py prompt`).
+- `pin.py prompt` proves it offline, before any runtime. It runs R's and C's local-only `txe review render`, and requires R's rendered prompt to hash to A's prompt (`TrimSpace` of `prompt.md` with CRLF as LF) and C's not to. `rig.sh init` refuses a manifest without that passing record for its exact R (`preflight.py prompt`). The control C must be the manifest's W/C.
+- `rig.sh init` also binds each runtime argument to its role (`preflight.py roles`): `--hub-bin` is the manifest's H, `--worker-bin` its W/C (the machine CLI is linked to it) and `--reviewer-bin` its R, by path as given and by sha256. Each must be an absolute path, and none may be C0.
+
+**Tuple T2-rel: A already in the release (`a_in_release`, TXE-9486).**
+- Once A ships inside a release, every binary of that release renders A, so "R renders A and C does not" cannot hold for the release worker. This mode states the true case instead.
+- H, R and W/C are copies of one installed release binary, each pinned with `copy-installed --role <role> --receipt <install receipt> --repo .`. C0 is a historical release's installed binary, pinned the same way with its own receipt. C0 never runs a hub, worker or reviewer: it only renders, inside `pin.py prompt`.
+- A receipt is `txe/worker/install.sh`'s `dagu-<version>.json` (`tag`, `commit`, `version`, `sha256`). `copy-installed` refuses unless its sha256 is `--expect-sha` and the bytes, its tag resolves to its commit in the repository, its version is the one the tag means (`txe-vX.Y.Z-N` → `X.Y.Z-txe.N`), the binary's build info carries `-X main.version=<version>`, and any `vcs.revision` is the receipt's commit.
+- With no `vcs.revision`, the commit rests on the trusted receipt and the tag's resolution: the record says `"commit_evidence": "receipt+tag"`, and the manifest's `release_identity` carries the weakest evidence of the four.
+- `pin.py prompt --worker-bin W` requires R and W to render A and C0 not to. `pin.py manifest --repo .` then writes `release_identity`: H, R and W/C name one commit whose `prompt.md` is A's, C0 names a different commit whose `prompt.md` is not, and the prompt record was made with exactly the R, W/C and C0 pins. `preflight.py prompt` checks the block against the manifest's own records at init, offline.
+- This is a comparison of rendered text. It does not show that the prompt caused the agent's behaviour, and an empty closure report is not evidence.
+
+```sh
+# a_in_release: each role from one release receipt; C0 from the historical one.
+for role in W/C H R; do n=$(echo $role | tr -d / | tr A-Z a-z)
+  python3 -I $H/pin.py copy-installed --role $role --receipt <release receipt> --repo . \
+    --src ~/.local/share/txe-dagu/bin/dagu-<release version> --dest $PIN/bin/dagu-$n \
+    --expect-sha <release sha256> --record $PIN/$n.json; done
+python3 -I $H/pin.py copy-installed --role C0 --receipt <historical receipt> --repo . \
+  --src ~/.local/share/txe-dagu/bin/dagu-<historical version> --dest $PIN/bin/dagu-c0 \
+  --expect-sha <historical sha256> --record $PIN/c0.json
+python3 -I $H/pin.py prompt --reviewer-bin $PIN/bin/dagu-r --worker-bin $PIN/bin/dagu-wc --base-bin $PIN/bin/dagu-c0 \
+  --commit <A sha> --workdir $PIN/work-p --record $PIN/prompt.json
+python3 -I $H/pin.py manifest --out $PIN/manifest.json --harness-dir $H --repo . \
+  --record $PIN/wc.json --record $PIN/h.json --record $PIN/r.json --record $PIN/c0.json \
+  --extra prompt=$PIN/prompt.json --extra profile=$PIN/profile.json --extra slot=$PIN/slot.json
+```
 
 ## Ports and paths
 
@@ -177,7 +202,8 @@ The owner's publish-only path (TXE-7515) is a different path. Nothing here can c
 - every preflight check, each with its negative cases, report 25's split ports among them;
 - `procs.py`'s refusal of a reused pid;
 - the seal check;
-- `pin.py`'s read-only copy, its build, and its closure report on a small module;
+- `pin.py`'s read-only copy, its receipt checks, its build, and its closure report on a small module;
+- both prompt modes, the release identity, and `rig.sh init`'s role binding;
 - `rig.sh init` and its step guards;
 - the decision-authority guard;
 - the fixture.

@@ -102,12 +102,16 @@ cmd_init() {
   [ -x "$repo/txe/worker/mint-id.sh" ] || die "init: $repo has no txe/worker/mint-id.sh"
   if [ -e "$RIG" ] && [ -n "$(ls -A "$RIG" 2>/dev/null)" ]; then die "init: $RIG exists and is not empty"; fi
   pf pins --manifest "$manifest"
+  # TXE-9486: runtime paths are absolute, so the value validated is the value linked below.
   for b in "$hub" "$worker" "$reviewer"; do
-    "$PY" -I -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if any(v.get("path") == sys.argv[2] for v in m.get("binaries", {}).values()) else 1)' \
-      "$manifest" "$b" || die "init: $b is not a binary the manifest pins"
+    case $b in /*) ;; *) die "init: $b is not an absolute path" ;; esac
   done
+  # Each runtime binary must be the manifest's binary for ITS role, by path and by bytes.
+  # C0 (a_in_release's historical prompt control) is never a runtime binary.
+  pf roles --manifest "$manifest" --hub-bin "$hub" --worker-bin "$worker" --reviewer-bin "$reviewer"
   # TXE-7529: R must render the pinned (TXE-7514) prompt and C must not, so the
-  # reviewer the agent reads is the one R installs.
+  # reviewer the agent reads is the one R installs. TXE-9486: in a_in_release the
+  # release worker W renders it too, and the control is the render-only C0.
   pf prompt --manifest "$manifest" --reviewer-bin "$reviewer"
   pf ports --free "$PORT_FRONT,$PORT_FRONT_RELAY,$PORT_COORD"
   mkdir -p "$RIG"/{hub,hub-userhome,worker-home,worker-userhome,machine-home/bin,machine-userhome,reviewer-state,control,logs,job,evidence}
