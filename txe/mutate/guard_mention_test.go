@@ -1,0 +1,806 @@
+//go:build !windows
+
+// Copyright (C) 2026 TXE
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package mutate_test
+
+// TXE-9373: mention versus execute. After TXE-9350 the guard refused commands that only NAME a
+// registered consumer: a `bash -n` syntax check, and Python that reads the registry. Root's ruling
+// (2026-12-02): no parser-wide allowance; two exact controlled entries that provably run nothing
+// (A: the parse entry, B: the registry query), each only as the WHOLE tool call; every execution
+// refusal kept; the python3 -I grammar unchanged. Most cases use the TXE-9350 worlds
+// (guard_registry_test.go): hook input is judged as data, and every consumer file is a tripwire
+// that would leave a file if it ran. TestGuardMentionParseEntryNoExecution runs the installed
+// /bin/bash, on test-owned tripwire fixtures only, to check the startup and noexec facts the parse
+// entry relies on. Not covered, and stated (TXE-9375): a script operand held in a variable
+// (`bash "$V"`) and an env assignment whose name is not an identifier.
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	mergePR    = "ops/ci/test-merge-pr.sh"
+	inertParse = "/usr/bin/env -i /bin/bash --norc --noprofile -n -- "
+	queryHook  = "~/.coding_global/hooks/mutant-run-guard"
+)
+
+// brokenWorld is a world whose worktree registry cannot be read: there the ordinary rules refuse
+// any program given as a path, so a query lookalike that gets no allowance is visibly refused.
+func brokenWorld(t *testing.T) *regWorld {
+	t.Helper()
+	w := newRegWorld(t)
+	require.NoError(t, os.WriteFile(filepath.Join(w.wt, "ops/ci/mutant-consumers.json"), []byte("{ not json"), 0o644))
+	return w
+}
+
+// The observed refusals (DESIGN.md §0), as hook input. Root: no retry or reroute of a refused
+// command, so each verbatim text stays refused; its sanctioned replacement is separate calls.
+func TestGuardMentionObservedRefusals(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	for _, rel := range []string{"ops/merge-pr.sh", "docs/workflow/merge-holds.md"} {
+		w.tripwire(t, w.wt, rel)
+	}
+	// 1. TXE-9278's worker (msg_2a0b9c06b01b). The reporter abbreviated the grep pattern.
+	refusal1 := "grep -c '^<<<<<<<' docs/workflow/merge-holds.md ops/merge-pr.sh ops/ci/test-merge-pr.sh; " +
+		"bash -n ops/merge-pr.sh && bash -n ops/ci/test-merge-pr.sh && echo syntax-ok; " +
+		"git add docs/workflow/merge-holds.md ops/merge-pr.sh ops/ci/test-merge-pr.sh && GIT_EDITOR=true git rebase --continue"
+	code, stderr := w.judge(t, refusal1, w.wt)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr, "Refused (TXE-9350): this runs a registered mutant consumer outside the sandbox: "+
+		"ops/ci/test-merge-pr.sh (code consumer, runner suite, suite merge-pr")
+	w.allowed(t, w.wt,
+		"grep -c '^<<<<<<<' docs/workflow/merge-holds.md ops/merge-pr.sh ops/ci/test-merge-pr.sh; "+
+			"bash -n ops/merge-pr.sh && echo syntax-ok; "+
+			"git add docs/workflow/merge-holds.md ops/merge-pr.sh ops/ci/test-merge-pr.sh && GIT_EDITOR=true git rebase --continue",
+		inertParse+mergePR)
+
+	// 2. cc3 (msg_e07f6058c6b4). The code was not kept; the reporter described json.load(sys.stdin),
+	// json.dumps to a string, and a REGISTERED / not registered print for 5 paths. RECONSTRUCTED in
+	// a loop shape and a comprehension shape: both stay refused (root struck the grammar change).
+	show := "cd /x && git show origin/main:ops/ci/mutant-consumers.json | python3 -I -c "
+	for _, code := range []string{
+		`'import json,sys
+txt = json.dumps(json.load(sys.stdin))
+for f in ["` + mergePR + `", "ops/flux/pre-adoption-check.py"]:
+    print(f, "REGISTERED" if f in txt else "not registered")'`,
+		`'import json,sys; txt = json.dumps(json.load(sys.stdin)); ` +
+			`[print(f, "REGISTERED" if f in txt else "not registered") for f in ["` + mergePR + `", "ops/flux/pre-adoption-check.py"]]'`,
+	} {
+		c, stderr := w.judge(t, show+code, w.wt)
+		assert.Equal(t, 2, c, code)
+		assert.Contains(t, stderr, "Refused (TXE-9350): this runs a registered mutant consumer outside the sandbox: "+mergePR, code)
+	}
+
+	// 3. The TXE-9346 worker's first refusal (cc4, msg_edc8da135d1a), verbatim: the NAME rule.
+	refusal3 := `ls tests/scripts | grep -i "adoption\|merge_pr" ; ls ops/flux/tests 2>/dev/null | head; ` +
+		`grep -rln "pre-adoption-check\|pre_adoption" ops/ci tests suites 2>/dev/null | head -20; python3 -c "` + "\n" +
+		`import json;d=json.load(open('ops/ci/mutant-consumers.json'));print(json.dumps(d,indent=0)[:3000])"`
+	code, stderr = w.judge(t, refusal3, w.wt)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr, "Refused: this runs a mutation test outside the sandboxed runner")
+	// The same read in the python3 -I form was already cleared by the existing grammar (unchanged).
+	w.allowed(t, w.wt, strings.Replace(refusal3, `python3 -c "`, `python3 -I -c "`, 1))
+
+	// 3a. Its second refusal, verbatim but for the worktree path: bare `bash -n` on the suite,
+	// matched in BOTH registries read (the worktree's and the canonical clone's).
+	reads := `grep -n "^READ_FAILED_TAG=" ops/merge-pr.sh; sed -n 7850,7870p ops/ci/test-merge-pr.sh | grep -n "txe9252" ; ` +
+		`grep -n "PART_WEIGHTS\|part_txe9252 3\|^    part_txe" ops/ci/test-merge-pr.sh | head -5; `
+	code, stderr = w.judge(t, "cd "+w.wt+" && "+reads+"bash -n ops/ci/test-merge-pr.sh && echo syntax-ok", w.wt)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr, "registry "+filepath.Join(w.wt, "ops/ci/mutant-consumers.json"))
+	assert.Contains(t, stderr, "registry "+filepath.Join(w.canonical, "ops/ci/mutant-consumers.json"))
+	// The reporter's passing control (the reads alone), and the entry as a call of its own. The
+	// entry inside the original call is not the whole call, so it gets no allowance.
+	w.allowed(t, w.wt, "cd "+w.wt+" && "+reads+"echo reads-ok", inertParse+mergePR)
+	w.refused(t, w.wt, "cd "+w.wt+" && "+reads+inertParse+mergePR+" && echo syntax-ok")
+
+	// 4. This worker's own (cc7): an uncleared python3 -c read of mutant-consumers.json. With
+	// -I it is still refused: its list comprehension is outside the unchanged grammar.
+	read := `'import json;d=json.load(open("testdata/registry/mutant-consumers.json"));print([(c["file"],c["kind"]) for c in d["consumers"]][:40])'`
+	for _, cmd := range []string{"python3 -c " + read, "python3 -I -c " + read} {
+		code, stderr = w.judge(t, cmd, w.wt)
+		assert.Equal(t, 2, code, cmd)
+		assert.Contains(t, stderr, "Refused: this runs a mutation test outside the sandboxed runner", cmd)
+	}
+	// The sanctioned replacement for 2, 3 and 4.
+	w.allowed(t, w.wt, queryHook+" --query -- "+mergePR+" ops/flux/pre-adoption-check.py")
+
+	// 5. The coordinator's (cc1, msg_07698eac4168). The code was not kept; RECONSTRUCTED from the
+	// reporter's description: `python3 - "<dagu worktree>"` with an unquoted here-document that reads
+	// txe/mutate/guard-hook.py and runs `git show 9d755d7c:txe/mutate/guard-hook.py` through
+	// subprocess. Stdin Python outside the python3 -I grammar that calls subprocess and names a path
+	// with the word "mutate": the NAME rule, triggered by CODE_RUNS (`subprocess`) together with
+	// MUTANT_FILE's `mutates?` matching the `mutate` path segment (review D4: keep both terms in this
+	// text, or the case stops saying anything about refusal 5's class). It stays refused (C struck);
+	// the comparison it wanted is a plain git read, allowed as always.
+	refusal5 := `python3 - "` + w.wt + `" <<PY
+import subprocess, sys
+root = sys.argv[1]
+work = open(root + "/txe/mutate/guard-hook.py").read()
+base = subprocess.run(["git", "-C", root, "show", "9d755d7c:txe/mutate/guard-hook.py"],
+                      capture_output=True, text=True).stdout
+print(work == base)
+PY`
+	code, stderr = w.judge(t, refusal5, w.wt)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr, "Refused: this runs a mutation test outside the sandboxed runner")
+	w.allowed(t, w.wt,
+		"git show 9d755d7c:txe/mutate/guard-hook.py | head",
+		"git diff 9d755d7c -- txe/mutate/guard-hook.py")
+}
+
+// A and B, each as the whole call, naming a consumer; and the mention forms that were already
+// allowed.
+func TestGuardMentionAllowed(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	w.allowed(t, w.wt,
+		inertParse+mergePR,
+		inertParse+"'"+mergePR+"'",
+		"  "+inertParse+mergePR+"  ",
+		inertParse+filepath.Join(w.wt, mergePR),
+		inertParse+"ops/ci/test-apply-prod-alertmanager.sh",
+		inertParse+"tests/scripts/test_prod_release.py",
+		queryHook+" --query -- "+mergePR,
+		queryHook+" --query -- "+mergePR+" ops/ci/test-apply-prod-alertmanager.sh tests/scripts/test_prod_release.py",
+		queryHook+" --query --ref origin/main -- "+mergePR,
+		queryHook+" --query --ref 9d755d7c8 -- "+mergePR,
+		filepath.Join(w.home, ".coding_global/hooks/mutant-run-guard")+" --query -- "+mergePR,
+		// already allowed before TXE-9373, kept
+		"git add "+mergePR,
+		"git show origin/main:"+mergePR+" | head",
+		"git diff -- "+mergePR,
+		"grep -n mutant "+mergePR,
+		"sed -n 380,440p "+mergePR,
+		"cat "+mergePR,
+		"shellcheck "+mergePR,
+		"echo "+mergePR,
+	)
+	// While the registry cannot be read: the query is what reports it, and the parse entry runs
+	// nothing; executing a consumer stays refused.
+	broken := brokenWorld(t)
+	broken.allowed(t, broken.wt, queryHook+" --query -- "+mergePR, inertParse+mergePR)
+	broken.refused(t, broken.wt, "bash "+mergePR)
+}
+
+// Every form that executes a consumer stays refused, with the registry's message.
+func TestGuardMentionExecutionRefused(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	executing := []string{
+		"bash " + mergePR, "sh " + mergePR, "zsh " + mergePR, "/bin/bash " + mergePR, "./" + mergePR,
+		"python3 tests/scripts/test_prod_release.py", "python3 -I tests/scripts/test_prod_release.py",
+		"rx bash " + mergePR, "rx 'bash " + mergePR + "'", "ssh remote-dev bash /work/src/x/" + mergePR,
+		"bash -c 'bash " + mergePR + "'", `bash -c "bash -c 'bash ` + mergePR + `'"`,
+		"source " + mergePR, ". " + mergePR, "eval 'bash " + mergePR + "'",
+		"V=" + mergePR + "; $V",
+		"env bash " + mergePR, "nice bash " + mergePR, "timeout 5 bash " + mergePR,
+		"command bash " + mergePR, "exec bash " + mergePR, "nohup bash " + mergePR,
+		"cat " + mergePR + " | bash", "bash < " + mergePR, "bash <(cat " + mergePR + ")",
+		"echo $(bash " + mergePR + ")",
+	}
+	w.refused(t, w.wt, executing...)
+	for _, c := range executing {
+		_, stderr := w.judge(t, c, w.wt)
+		assert.Contains(t, stderr, "Refused (TXE-9350)", c)
+	}
+}
+
+// `bash -n` outside the exact controlled form, or not the whole call, stays refused: startup
+// injection, options, clusters, wrappers, nesting, neighbouring and later commands, groups,
+// redirections, here-strings and dynamic operands (root's list, 2026-12-02).
+func TestGuardMentionParseEntryNarrow(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	w.refused(t, w.wt,
+		// bare and near-miss forms
+		"bash -n "+mergePR,
+		"bash -n -- "+mergePR,
+		"/bin/bash -n "+mergePR,
+		"sh -n "+mergePR,
+		"zsh -n "+mergePR,
+		"/bin/bash --norc --noprofile -n -- "+mergePR,
+		"env -i /bin/bash --norc --noprofile -n -- "+mergePR,
+		"/usr/bin/env -i bash --norc --noprofile -n -- "+mergePR,
+		"/usr/bin/env /bin/bash --norc --noprofile -n -- "+mergePR,
+		"/usr/bin/env -i /bin/bash -n -- "+mergePR,
+		"/usr/bin/env -i /bin/bash --noprofile --norc -n -- "+mergePR, // fixed order only
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n "+mergePR,
+		"/usr/bin/env -i -- /bin/bash --norc --noprofile -n -- "+mergePR,
+		inertParse+mergePR+" extra-arg",
+		// startup injection
+		"BASH_ENV=/tmp/x "+inertParse+mergePR,
+		"/usr/bin/env -i BASH_ENV=/tmp/x /bin/bash --norc --noprofile -n -- "+mergePR,
+		"/usr/bin/env -i ENV=/tmp/x /bin/bash --norc --noprofile -n -- "+mergePR,
+		"/usr/bin/env -i SHELLOPTS=xtrace /bin/bash --norc --noprofile -n -- "+mergePR,
+		"export BASH_ENV=/tmp/x; /usr/bin/env BASH_ENV=$BASH_ENV /bin/bash --norc --noprofile -n -- "+mergePR,
+		// -c, options and clusters
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n -c "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -nc "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -cn "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -xn -- "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n -x -- "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n -i -- "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n -o xtrace -- "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n -O extglob -- "+mergePR,
+		"/usr/bin/env -i /bin/bash --norc --noprofile --rcfile "+mergePR+" -n -- /dev/null",
+		"/usr/bin/env -i /bin/bash --login --noprofile -n -- "+mergePR,
+		// wrappers and nesting
+		"nice "+inertParse+mergePR,
+		"timeout 5 "+inertParse+mergePR,
+		"command "+inertParse+mergePR,
+		"exec "+inertParse+mergePR,
+		"nohup "+inertParse+mergePR,
+		"env "+inertParse+mergePR,
+		"bash -c '"+inertParse+mergePR+"'",
+		"eval '"+inertParse+mergePR+"'",
+		"rx "+inertParse+mergePR,
+		"ssh remote-dev "+inertParse+mergePR,
+		"find . -maxdepth 0 -exec "+inertParse+mergePR+" \\;",
+		// not the whole call: neighbouring commands, groups, background, comments, lines
+		"git add "+mergePR+" && "+inertParse+mergePR,
+		inertParse+mergePR+" && git add "+mergePR,
+		inertParse+mergePR+"; echo ok",
+		"true; "+inertParse+mergePR,
+		"( "+inertParse+mergePR+" )",
+		"{ "+inertParse+mergePR+"; }",
+		inertParse+mergePR+" &",
+		inertParse+mergePR+" # check",
+		inertParse+mergePR+"\necho next",
+		"echo $("+inertParse+mergePR+")",
+		// later execution in the same call
+		inertParse+mergePR+"; bash "+mergePR,
+		inertParse+mergePR+" && /bin/bash "+mergePR,
+		inertParse+mergePR+" || source "+mergePR,
+		inertParse+mergePR+" | bash "+mergePR,
+		inertParse+mergePR+" & bash "+mergePR,
+		// redirections, here-strings, here-documents, descriptors, dynamic operands
+		inertParse+mergePR+" <<< x",
+		"/usr/bin/env -i /bin/bash --norc --noprofile -n <<< "+mergePR,
+		inertParse+mergePR+" < "+mergePR,
+		inertParse+mergePR+" <<EOF\nx\nEOF",
+		inertParse+mergePR+" > /tmp/out",
+		inertParse+"/dev/stdin < "+mergePR,
+		inertParse+"<(cat "+mergePR+")",
+		"B=/bin/bash; /usr/bin/env -i $B --norc --noprofile -n -- "+mergePR,
+		"echo x | "+inertParse+mergePR,
+		// unparseable or ambiguous: no allowance, the ordinary judgement refuses
+		inertParse+"'"+mergePR,
+		strings.Repeat("eval ", 30)+inertParse+mergePR,
+	)
+}
+
+// B is exact too: no query word, wrapper name or neighbouring command is authorised by it.
+func TestGuardMentionQueryEntryNarrow(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	w.refused(t, w.wt,
+		queryHook+" --query -- "+mergePR+"; bash "+mergePR,
+		queryHook+" --query -- "+mergePR+" && source "+mergePR,
+		queryHook+" --query -- "+mergePR+" | bash",
+		queryHook+" --query -- "+mergePR+" & bash "+mergePR,
+		queryHook+" --query --ref \"$(bash "+mergePR+")\" -- x",
+		"echo mutant-run-guard --query -- "+mergePR+"; bash "+mergePR,
+		"x=--query; bash "+mergePR,
+		"HOME=/tmp/x; "+queryHook+" --query -- "+mergePR+"; bash "+mergePR,
+	)
+	broken := brokenWorld(t)
+	broken.refused(t, broken.wt,
+		queryHook+" --query "+mergePR,
+		queryHook+" --query -- "+mergePR+" > /tmp/out",
+		queryHook+" --query --ref -x -- "+mergePR,
+		queryHook+" --query --ref a:b -- "+mergePR,
+		queryHook+" --query --",
+		queryHook+" --query -- "+mergePR+"; true",
+		"true; "+queryHook+" --query -- "+mergePR,
+		"( "+queryHook+" --query -- "+mergePR+" )",
+		queryHook+" --query -- "+mergePR+" &",
+		"HOME=/tmp/x "+queryHook+" --query -- "+mergePR,
+		// A quoted or escaped tilde does not expand: bash runs ./~/.coding_global/... in the
+		// working directory, an unpinned program (connector P2 on dab7b9d5). The reader removes
+		// the quotes, so the raw text decides.
+		"'"+queryHook+"' --query -- "+mergePR,
+		`\`+queryHook+" --query -- "+mergePR,
+		`"~"`+strings.TrimPrefix(queryHook, "~")+" --query -- "+mergePR,
+		`~"`+strings.TrimPrefix(queryHook, "~")+`" --query -- `+mergePR,
+		"/tmp/x/.coding_global/hooks/mutant-run-guard --query -- "+mergePR,
+		"timeout 5 "+queryHook+" --query -- "+mergePR,
+		"bash -c '"+queryHook+" --query -- "+mergePR+"'",
+	)
+}
+
+// The bash this test runs on (in CI, ubuntu's bash 5 and GNU env; the Mac's /bin/bash 3.2 and BSD
+// env are checked by running this test at activation, before the pin is installed), on test-owned
+// tripwire fixtures only, never a registered consumer: the controlled entry runs no startup file,
+// no BASH_ENV (even one whose value expands a command substitution), no ENV, no exported function
+// and nothing in the script. Every tripwire has a positive control that fires it when bash runs
+// without the entry's protections, so a fixture that could never fire cannot pass silently.
+func TestGuardMentionParseEntryNoExecution(t *testing.T) {
+	t.Parallel()
+	for _, p := range []string{"/usr/bin/env", "/bin/bash"} {
+		if _, err := os.Stat(p); err != nil {
+			t.Skipf("%s is not installed here: %v", p, err)
+		}
+	}
+	type fixture struct{ dir, marks, home, script, bashEnv, posixEnv string }
+	scriptMarks := []string{"after-set-plus-n", "arithmetic", "heredoc", "script", "substitution"}
+	setup := func(t *testing.T) fixture {
+		t.Helper()
+		f := fixture{dir: t.TempDir()}
+		f.marks = filepath.Join(f.dir, "marks")
+		f.home = filepath.Join(f.dir, "home")
+		require.NoError(t, os.MkdirAll(f.marks, 0o755))
+		require.NoError(t, os.MkdirAll(f.home, 0o755))
+		mark := func(name string) string { return ": > '" + filepath.Join(f.marks, name) + "'\n" }
+		for name, body := range map[string]string{
+			".bashrc": mark("bashrc"), ".bash_profile": mark("bash_profile"), ".bash_login": mark("bash_login"),
+			".profile": mark("profile"),
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(f.home, name), []byte(body), 0o644))
+		}
+		f.bashEnv = filepath.Join(f.dir, "bash-env.sh")
+		require.NoError(t, os.WriteFile(f.bashEnv, []byte(mark("bash_env")), 0o644))
+		f.posixEnv = filepath.Join(f.dir, "posix-env.sh")
+		require.NoError(t, os.WriteFile(f.posixEnv, []byte(mark("env")), 0o644))
+		f.script = filepath.Join(f.dir, "owned-script.sh")
+		body := "#!/bin/bash\n" + mark("script") +
+			"x=$(" + strings.TrimSuffix(mark("substitution"), "\n") + ")\n" +
+			"y=$(( $(" + strings.TrimSuffix(mark("arithmetic"), "\n") + ") + 1 ))\n" +
+			"cat <<EOF\n$(" + strings.TrimSuffix(mark("heredoc"), "\n") + ")\nEOF\n" +
+			"set +n\n" + mark("after-set-plus-n")
+		require.NoError(t, os.WriteFile(f.script, []byte(body), 0o755))
+		return f
+	}
+	marks := func(t *testing.T, f fixture) []string {
+		t.Helper()
+		entries, err := os.ReadDir(f.marks)
+		require.NoError(t, err)
+		var out []string
+		for _, e := range entries {
+			out = append(out, e.Name())
+		}
+		return out
+	}
+	run := func(t *testing.T, env []string, name string, args ...string) int {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Env = env
+		cmd.Stdin = strings.NewReader("")
+		// Its own session, with no controlling terminal (review D2): an interactive control then
+		// cannot open /dev/tty, take the terminal's foreground, or SIGTTIN-stop the test process
+		// group when run from a terminal (the Mac activation run), exactly as on CI.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode()
+		}
+		require.NoError(t, err, out.String())
+		return 0
+	}
+	// The post-Shellshock export format (bash 4.3 patch 27, bash32-054). If this control fails on
+	// the Mac at activation, re-derive Apple's format before treating it as a bash defect (D3).
+	funcExport := func(f fixture) string {
+		return "BASH_FUNC_cat%%=() { : > '" + filepath.Join(f.marks, "function") + "'; }"
+	}
+	expanding := func(f fixture) string {
+		return "$(: > '" + filepath.Join(f.marks, "bash_env_expansion") + "')"
+	}
+	hostile := func(f fixture, bashEnv string) []string {
+		return []string{"HOME=" + f.home, "PATH=/usr/bin:/bin", "BASH_ENV=" + bashEnv, "ENV=" + f.posixEnv,
+			"SHELLOPTS=xtrace", "POSIXLY_CORRECT=1", funcExport(f)}
+	}
+	base := func(f fixture, extra ...string) []string {
+		return append([]string{"HOME=" + f.home, "PATH=/usr/bin:/bin"}, extra...)
+	}
+
+	t.Run("the entry runs nothing", func(t *testing.T) {
+		t.Parallel()
+		for _, which := range []string{"none", "file", "expansion"} {
+			f := setup(t)
+			value := map[string]string{"none": "", "file": f.bashEnv, "expansion": expanding(f)}[which]
+			code := run(t, hostile(f, value), "/usr/bin/env", "-i", "/bin/bash", "--norc", "--noprofile", "-n", "--", f.script)
+			assert.Equal(t, 0, code, "bash -n should parse the owned script cleanly")
+			assert.Empty(t, marks(t, f), "the controlled parse entry executed something (BASH_ENV: %s)", which)
+		}
+	})
+	t.Run("it does parse: a syntax error is reported", func(t *testing.T) {
+		t.Parallel()
+		f := setup(t)
+		bad := filepath.Join(f.dir, "bad.sh")
+		require.NoError(t, os.WriteFile(bad, []byte("if then fi (\n"), 0o644))
+		assert.NotEqual(t, 0, run(t, nil, "/usr/bin/env", "-i", "/bin/bash", "--norc", "--noprofile", "-n", "--", bad))
+		assert.Empty(t, marks(t, f))
+	})
+	// Positive controls: one per tripwire, each with bash run WITHOUT the protection that stops it.
+	controls := []struct {
+		name, want string
+		prep       func(t *testing.T, f fixture) // removes earlier profile files, so a later one is read
+		env        func(f fixture) []string
+		args       func(f fixture) []string
+	}{
+		{
+			name: "without -n the script runs",
+			want: strings.Join(scriptMarks, ","),
+			env:  func(f fixture) []string { return base(f) },
+			args: func(f fixture) []string { return []string{"--norc", "--noprofile", "--", f.script} },
+		},
+		{
+			name: "without --norc an interactive shell reads .bashrc",
+			want: "bashrc",
+			env:  func(f fixture) []string { return base(f) },
+			args: func(_ fixture) []string { return []string{"-i", "-c", ":"} },
+		},
+		{
+			name: "without --noprofile a login shell reads .bash_profile",
+			want: "bash_profile",
+			env:  func(f fixture) []string { return base(f) },
+			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
+		},
+		{
+			name: "a login shell reads .bash_login when there is no .bash_profile",
+			want: "bash_login",
+			prep: func(t *testing.T, f fixture) {
+				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_profile")))
+			},
+			env:  func(f fixture) []string { return base(f) },
+			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
+		},
+		{
+			name: "a login shell reads .profile when there is neither",
+			want: "profile",
+			prep: func(t *testing.T, f fixture) {
+				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_profile")))
+				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_login")))
+			},
+			env:  func(f fixture) []string { return base(f) },
+			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
+		},
+		{
+			name: "without env -i BASH_ENV runs",
+			want: "bash_env",
+			env:  func(f fixture) []string { return base(f, "BASH_ENV="+f.bashEnv) },
+			args: func(_ fixture) []string { return []string{"-c", ":"} },
+		},
+		{
+			name: "without env -i BASH_ENV's value is expanded",
+			want: "bash_env_expansion",
+			env:  func(f fixture) []string { return base(f, "BASH_ENV="+expanding(f)) },
+			args: func(_ fixture) []string { return []string{"-c", ":"} },
+		},
+		{
+			name: "without env -i an interactive POSIX shell reads ENV",
+			want: "env",
+			env:  func(f fixture) []string { return base(f, "ENV="+f.posixEnv) },
+			args: func(_ fixture) []string { return []string{"--posix", "-i", "-c", ":"} },
+		},
+		{
+			name: "without env -i an exported function is imported",
+			want: "function",
+			env:  func(f fixture) []string { return base(f, funcExport(f)) },
+			args: func(_ fixture) []string { return []string{"-c", "cat"} },
+		},
+	}
+	for _, c := range controls {
+		t.Run("positive control: "+c.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			if c.prep != nil {
+				c.prep(t, f)
+			}
+			run(t, c.env(f), "/bin/bash", c.args(f)...)
+			got := marks(t, f)
+			for want := range strings.SplitSeq(c.want, ",") {
+				assert.Contains(t, got, want, "the %s tripwire did not fire, so its negative case proves nothing", want)
+			}
+		})
+	}
+}
+
+// queryResult is --query's JSON document.
+type queryResult struct {
+	Query               int               `json:"query"`
+	AuthorizesExecution *bool             `json:"authorizes_execution"`
+	Error               string            `json:"error"`
+	Provenance          map[string]any    `json:"provenance"`
+	Registries          []map[string]any  `json:"registries"`
+	Results             []queryPathResult `json:"results"`
+}
+
+type queryPathResult struct {
+	Path    string           `json:"path"`
+	Verdict string           `json:"verdict"`
+	Why     string           `json:"why"`
+	Entries []map[string]any `json:"entries"`
+}
+
+func (q queryResult) verdict(path string) queryPathResult {
+	for _, r := range q.Results {
+		if r.Path == path {
+			return r
+		}
+	}
+	return queryPathResult{}
+}
+
+// query runs guard-hook.py --query as the installed wrapper will (python3 -I, the world's HOME),
+// with any extra environment, and parses its JSON.
+func (w *regWorld) query(t *testing.T, cwd string, extraEnv []string, args ...string) (int, queryResult) {
+	t.Helper()
+	cmd := exec.Command(python(t), append([]string{"-I", "-B", script(t, "guard-hook.py"), "--query"}, args...)...)
+	cmd.Dir = cwd
+	cmd.Env = append(w.env(), extraEnv...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else {
+		require.NoError(t, err, errb.String())
+	}
+	assert.Empty(t, errb.String())
+	var q queryResult
+	require.NoError(t, json.Unmarshal(out.Bytes(), &q), out.String())
+	require.NotNil(t, q.AuthorizesExecution, out.String())
+	assert.False(t, *q.AuthorizesExecution, "a query answer is never permission")
+	assert.Equal(t, 1, q.Query)
+	return code, q
+}
+
+// The working-tree query: the guard's own registries and classification.
+func TestGuardMentionQueryMode(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	code, q := w.query(t, w.wt, nil, "--", mergePR, "ops/ci/test-unregistered.sh",
+		"ops/ci/test-validate-cronjob-timezone.sh", "some/other/test-merge-pr.sh")
+	require.Equal(t, 0, code, q.Error)
+	assert.Equal(t, "worktree", q.Provenance["source"])
+	assert.Nil(t, q.Provenance["ref"])
+	var regs []string
+	for _, r := range q.Registries {
+		assert.Equal(t, "ok", r["state"])
+		regs = append(regs, r["registry"].(string))
+	}
+	// The process's own cwd is the kernel's path (/private/var/... on macOS); HOME is as given.
+	assert.Contains(t, regs, filepath.Join(realPath(t, w.wt), "ops/ci/mutant-consumers.json"))
+	assert.Contains(t, regs, filepath.Join(w.canonical, "ops/ci/mutant-consumers.json"))
+	m := q.verdict(mergePR)
+	assert.Equal(t, "consumer", m.Verdict)
+	require.NotEmpty(t, m.Entries)
+	assert.Equal(t, mergePR, m.Entries[0]["file"])
+	assert.Equal(t, "merge-pr", m.Entries[0]["suite"])
+	assert.Equal(t, "path", m.Entries[0]["match"])
+	assert.Equal(t, "not-registered", q.verdict("ops/ci/test-unregistered.sh").Verdict)
+	assert.Equal(t, "data-verified", q.verdict("ops/ci/test-validate-cronjob-timezone.sh").Verdict)
+	other := q.verdict("some/other/test-merge-pr.sh")
+	assert.Equal(t, "consumer", other.Verdict, "the guard matches by basename")
+	assert.Equal(t, "basename", other.Entries[0]["match"])
+
+	// Usage, option and path confusion: refused with no verdict.
+	for _, args := range [][]string{
+		{mergePR}, {"--"}, {"--ref", "-x", "--", mergePR}, {"--ref", "HEAD:x", "--", mergePR},
+		{"--", "-n"}, {"--", "HEAD:" + mergePR}, {"--", "a\nb"}, {"--", ""},
+	} {
+		code, q := w.query(t, w.wt, nil, args...)
+		assert.Equal(t, 64, code, "%q", args)
+		assert.NotEmpty(t, q.Error, "%q", args)
+		for _, r := range q.Results {
+			assert.Equal(t, "invalid", r.Verdict, "%q", args)
+		}
+	}
+
+	// An unreadable registry: every path unknown, exit 3.
+	broken := brokenWorld(t)
+	code, q = broken.query(t, broken.wt, nil, "--", mergePR)
+	assert.Equal(t, 3, code)
+	assert.Equal(t, "unknown", q.verdict(mergePR).Verdict)
+}
+
+// The query agrees with the hook where the connector found it did not (P2s on dab7b9d5):
+// a registry discovered only through a queried path still makes the answer unknown, and a path
+// matching two data basenames (its own and its symlink target's) is unverified if either is.
+func TestGuardMentionQueryAgreesWithHook(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+
+	// A worktree whose path holds a space, with an unreadable registry, queried by absolute path
+	// from another worktree.
+	spaced := w.worktree(t, filepath.Join(w.tmp, "spaced wt"), nil)
+	require.NoError(t, os.WriteFile(filepath.Join(spaced, "ops/ci/mutant-consumers.json"), []byte("{ not json"), 0o644))
+	target := filepath.Join(spaced, mergePR)
+	code, q := w.query(t, w.wt, nil, "--", target)
+	assert.Equal(t, 3, code, q.Error)
+	assert.Equal(t, "unknown", q.verdict(target).Verdict)
+	var unreadable []string
+	for _, r := range q.Registries {
+		if r["state"] == "unreadable" {
+			unreadable = append(unreadable, r["registry"].(string))
+		}
+	}
+	assert.NotEmpty(t, unreadable, "the spaced worktree's unreadable registry must be listed")
+	w.refused(t, w.wt, "bash '"+target+"'")
+
+	// test-a.sh is a symlink to test-z.sh; both are registered data consumers. test-a.sh's pin
+	// matches the bytes, test-z.sh's does not, so the file is unverified, as the hook judges it.
+	root := w.worktree(t, filepath.Join(w.tmp, "two-names"), func(reg map[string]any) {
+		w.tripwire(t, filepath.Join(w.tmp, "two-names"), "ops/ci/test-z.sh")
+		dir := filepath.Join(w.tmp, "two-names", "ops/ci")
+		require.NoError(t, os.Symlink("test-z.sh", filepath.Join(dir, "test-a.sh")))
+		reg["consumers"] = append(reg["consumers"].([]any),
+			map[string]any{"file": "ops/ci/test-a.sh", "kind": "data", "runner": "suite",
+				"sha256": fileSHA(t, filepath.Join(dir, "test-z.sh")), "evidence": "fixture: pin matches"},
+			map[string]any{"file": "ops/ci/test-z.sh", "kind": "data", "runner": "suite",
+				"sha256": strings.Repeat("0", 64), "evidence": "fixture: pin does not match"})
+	})
+	code, q = w.query(t, root, nil, "--", "ops/ci/test-a.sh")
+	require.Equal(t, 0, code, q.Error)
+	assert.Equal(t, "data-unverified", q.verdict("ops/ci/test-a.sh").Verdict)
+	w.refused(t, root, "bash ops/ci/test-a.sh")
+}
+
+// --ref reads the registry as a bounded git blob at one commit of THIS repository, reports where
+// the answer came from, and is never permission: the hook still judges the working tree.
+func TestGuardMentionQueryRef(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	repo := filepath.Join(w.tmp, "gitrepo")
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+	w.git(t, repo, "init", "-q")
+	// HEAD's registry does NOT list test-merge-pr.sh; the working tree's does.
+	w.worktree(t, repo, func(reg map[string]any) {
+		var kept []any
+		for _, c := range reg["consumers"].([]any) {
+			if c.(map[string]any)["file"] != mergePR {
+				kept = append(kept, c)
+			}
+		}
+		reg["consumers"] = kept
+	})
+	w.git(t, repo, "add", "ops/ci/mutant-consumers.json")
+	w.commit(t, repo, "registry without merge-pr")
+	w.worktree(t, repo, nil)
+
+	// GIT_DIR in the caller's environment must not redirect the read to another repository.
+	code, q := w.query(t, repo, []string{"GIT_DIR=" + filepath.Join(w.tmp, "nowhere")}, "--ref", "HEAD", "--", mergePR)
+	require.Equal(t, 0, code, q.Error)
+	assert.Equal(t, "ref", q.Provenance["source"])
+	assert.Equal(t, "HEAD", q.Provenance["ref"])
+	assert.Regexp(t, `^[0-9a-f]{40}$`, q.Provenance["commit"])
+	assert.Regexp(t, `^[0-9a-f]{40}$`, q.Provenance["blob"])
+	assert.Equal(t, realPath(t, repo), realPath(t, q.Provenance["repository"].(string)))
+	assert.Equal(t, "not-registered", q.verdict(mergePR).Verdict)
+	// ...and that answer authorises nothing: the hook judges the working tree, which lists it.
+	code, stderr := w.judge(t, "bash "+mergePR, repo)
+	assert.Equal(t, 2, code)
+	assert.Contains(t, stderr, "suite merge-pr")
+	// The working-tree query agrees with the hook.
+	code, q = w.query(t, repo, nil, "--", mergePR)
+	require.Equal(t, 0, code, q.Error)
+	assert.Equal(t, "consumer", q.verdict(mergePR).Verdict)
+
+	// A path outside the repository is refused with --ref (another registry would judge it).
+	code, q = w.query(t, repo, nil, "--ref", "HEAD", "--", "../wt/"+mergePR)
+	assert.Equal(t, 64, code)
+	assert.Equal(t, "invalid", q.verdict("../wt/"+mergePR).Verdict)
+	// An unknown revision: fail closed, no verdict.
+	code, q = w.query(t, repo, nil, "--ref", "no-such-ref", "--", mergePR)
+	assert.Equal(t, 3, code)
+	assert.NotEmpty(t, q.Error)
+	assert.Empty(t, q.Results)
+
+	// A registry blob over the 4 MiB cap: refused before it is read whole.
+	w.worktree(t, repo, func(reg map[string]any) {
+		reg["about"] = strings.Repeat("x", 4<<20)
+	})
+	w.git(t, repo, "add", "ops/ci/mutant-consumers.json")
+	w.commit(t, repo, "oversized registry")
+	code, q = w.query(t, repo, nil, "--ref", "HEAD", "--", mergePR)
+	assert.Equal(t, 3, code)
+	assert.Contains(t, q.Error, "cap")
+	assert.Empty(t, q.Results)
+
+	// A git repository without the registry machinery is not a repository this query answers for.
+	plainRepo := filepath.Join(w.tmp, "plain-git")
+	require.NoError(t, os.MkdirAll(plainRepo, 0o755))
+	w.git(t, plainRepo, "init", "-q")
+	require.NoError(t, os.WriteFile(filepath.Join(plainRepo, "README"), []byte("x\n"), 0o644))
+	w.git(t, plainRepo, "add", "README")
+	w.commit(t, plainRepo, "plain")
+	code, q = w.query(t, plainRepo, nil, "--ref", "HEAD", "--", mergePR)
+	assert.Equal(t, 3, code)
+	assert.Contains(t, q.Error, "registry machinery")
+}
+
+// --ref never starts a transport (review F5, root's negative fixture): in a partial clone whose
+// registry blob is missing, git would lazily fetch it from the promisor remote. That remote's
+// upload-pack is an owned tripwire. The positive control shows an ordinary git read does run it;
+// the query must fail closed (exit 3, no results) and leave the tripwire untouched.
+func TestGuardMentionQueryRefNoTransport(t *testing.T) {
+	t.Parallel()
+	w := newRegWorld(t)
+	origin := filepath.Join(w.tmp, "origin")
+	require.NoError(t, os.MkdirAll(origin, 0o755))
+	w.git(t, origin, "init", "-q")
+	w.worktree(t, origin, nil)
+	w.git(t, origin, "add", "ops/ci/mutant-consumers.json")
+	w.commit(t, origin, "registry")
+	w.git(t, origin, "config", "uploadpack.allowFilter", "true")
+	w.git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	partial := filepath.Join(w.tmp, "partial")
+	w.git(t, w.tmp, "clone", "-q", "--no-checkout", "--filter=blob:none", "file://"+origin, partial)
+	// The registry machinery on disk (the query's identity check), without checking out the blob.
+	require.NoError(t, os.MkdirAll(filepath.Join(partial, "ops/ci"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(partial, "ops/ci/mutant_sandbox.py"), nil, 0o644))
+
+	mark := filepath.Join(w.tmp, "transport-ran")
+	tripwire := filepath.Join(w.tmp, "tripwire-upload-pack")
+	require.NoError(t, os.WriteFile(tripwire, []byte("#!/bin/sh\n: > '"+mark+"'\nexit 1\n"), 0o755))
+	w.git(t, partial, "config", "remote.origin.url", origin)
+	w.git(t, partial, "config", "remote.origin.uploadpack", tripwire)
+
+	// Each variant adds repository config that would re-allow the transport (review D1): a
+	// per-protocol key outranks protocol.allow in git's lookup, so only the query's own per-key
+	// denials and --no-lazy-fetch keep the tripwire untouched.
+	for _, variant := range [][]string{
+		nil,
+		{"protocol.file.allow", "always"},
+		{"protocol.allow", "always"},
+	} {
+		if variant != nil {
+			w.git(t, partial, "config", variant[0], variant[1])
+		}
+		// Positive control: an ordinary read of the missing blob starts the lazy fetch, which runs
+		// the tripwire. Without it, a fixture whose fetch never happened would pass silently.
+		ctl := exec.Command("git", "-C", partial, "cat-file", "-t", "HEAD:ops/ci/mutant-consumers.json")
+		ctl.Env = append(w.env(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+		out, err := ctl.CombinedOutput()
+		require.Error(t, err, "%q: the blob should be missing and its fetch should fail: %s", variant, out)
+		_, statErr := os.Stat(mark)
+		require.NoError(t, statErr, "%q: positive control: the lazy fetch did not run the tripwire, so the negative case proves nothing (%s)", variant, out)
+		require.NoError(t, os.Remove(mark))
+
+		code, q := w.query(t, partial, nil, "--ref", "HEAD", "--", mergePR)
+		assert.Equal(t, 3, code, "%q", variant)
+		assert.NotEmpty(t, q.Error, "%q", variant)
+		assert.Empty(t, q.Results, "%q", variant)
+		_, statErr = os.Stat(mark)
+		assert.True(t, os.IsNotExist(statErr), "%q: --query started a transport (the tripwire ran)", variant)
+	}
+}
+
+func realPath(t *testing.T, p string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(p)
+	require.NoError(t, err)
+	return r
+}
+
+func (w *regWorld) git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(w.env(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+}
+
+func (w *regWorld) commit(t *testing.T, dir, msg string) {
+	t.Helper()
+	w.git(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+		"commit", "-q", "-m", msg)
+}

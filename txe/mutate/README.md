@@ -768,7 +768,7 @@ and process substitution, redirections, here-documents) and judges only what wou
   - **Refused although harmless (known false positives):**
     - interpreter code that names `MUTATE_SANDBOXED` outside `python3 -I`'s read-only grammar
       (`node -e 'console.log("MUTATE_SANDBOXED")'`);
-    - `bash -n <consumer>`;
+    - `bash -n <consumer>` in any form but the controlled parse entry (TXE-9373, below);
     - an arithmetic body that STARTS with a word containing `MUTATE_` (`(( MUTATE_SANDBOXED == 1 ))`,
       `$(( ++MUTATE_SANDBOXED_COUNT ))`). This is pre-existing, not from this change: the reader
       also reads the body as commands, and the name rule refuses `MUTATE...` as a program, as the
@@ -778,6 +778,96 @@ and process substitution, redirections, here-documents) and judges only what wou
       anywhere;
     - Python code with a coding declaration, in a txe worktree.
   - The tests are in `guard_registry_test.go`.
+- **Mentions versus execution (TXE-9373).** After TXE-9350, a syntax check (`bash -n <consumer>`)
+  and Python that read the registry were refused, although neither runs a consumer. Root's ruling
+  (2026-12-02): no parser-wide allowance. Two exact entries are allowed, and nothing else changes:
+  the python3 -I grammar and the run-call rule are as they were. Every execution refusal stays.
+  - **The controlled parse entry:** `/usr/bin/env -i /bin/bash --norc --noprofile -n -- FILE`.
+    `env -i` empties the environment, so `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS` and exported
+    functions do not exist. With `--norc --noprofile` and no `-i` or `-l`, no startup file runs.
+    `-n` parses and executes nothing. Both programs are absolute paths, so no PATH entry, function
+    or alias picks another. The options come in this fixed order, with `--` before the file.
+    `TestGuardMentionParseEntryNoExecution` checks these facts on the bash it runs on, using
+    test-owned tripwire files only:
+    - `.bashrc`, `.bash_profile`, `.bash_login` and `.profile`;
+    - `BASH_ENV`, both as a file and as a value holding a command substitution;
+    - `ENV`, and an exported function;
+    - in the script: a direct write, `$(…)`, `$(( $(…) ))`, a here-document substitution and
+      `set +n`.
+
+    Each tripwire has a positive control that fires it when bash runs without the entry's
+    protections. CI runs the test on ubuntu's bash 5 and GNU env only. That is NOT proof for the
+    Mac's `/bin/bash` 3.2 and BSD env, which are checked before activation (below).
+  - **The registry query:** `~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...`
+    is `guard-hook.py`'s read-only mode, run from the pinned bytes the wrapper verifies. It prints
+    one JSON document (`"query": 1`):
+    - `provenance` says where the answer came from: the working tree, or the ref with its resolved
+      commit, registry blob id and repository;
+    - `registries` lists each registry it read, and whether it was readable;
+    - `results` gives each path a verdict (`consumer`, `data-verified`, `data-unverified`,
+      `data-at-ref`, `not-registered`, `unknown` or `invalid`) and the matching entries;
+    - `authorizes_execution` is always `false`.
+
+    Without `--ref`, it reads the registries the hook would read. With `--ref`, it reads
+    `REV:ops/ci/mutant-consumers.json` as a git blob in the repository holding the working
+    directory:
+    - git must agree that this is its top level, and the registry machinery must be on disk;
+    - git runs local-only: no inherited `GIT_*` variable, no system config and no replace refs;
+    - an object missing from a partial clone fails the query instead of starting a fetch, because
+      git runs with `--no-lazy-fetch` (git 2.44 or later). An older git rejects that option, so
+      `--ref` cannot answer there (exit 3);
+    - every transport is also denied by key: `-c protocol.allow=never`, plus
+      `-c protocol.<name>.allow=never` for each named transport, because a per-protocol key in the
+      repository's or the user's config would otherwise outrank `protocol.allow`;
+    - each read has a 5 s timeout, and the blob's type and size (at most 4 MiB) are checked before
+      it is read;
+    - REV may not start with `-` or contain `:`;
+    - a PATH may not start with `-` or contain `:` or a control character, and with `--ref` it must
+      lie inside that repository.
+
+    **A `--ref` answer is not permission to run a working-tree file**: the hook judges each command
+    by the registries it reads when that command runs, so a file `not-registered` at a ref is still
+    refused if the working tree lists it. Exit codes:
+    - 0: every path was answered;
+    - 3: no classification (fail closed). Either a worktree registry is unreadable, so `results`
+      gives every path the verdict `unknown`, or a git read or the query itself failed, so
+      `results` is absent;
+    - 64: a usage error or a refused PATH or REV.
+
+    The guard allows the query even while a registry is unreadable. The wrapper must pass `--query`
+    through, and fail closed when it cannot verify the pin. That change comes with the install.
+  - **Activation gates (the install, not this change).** Nothing here is active until the wrapper's
+    pin moves, and that step needs its own START. These gates bind it:
+    - **The Mac's bash first.** Before the new pin is installed, run
+      `TestGuardMentionParseEntryNoExecution`, or the same owned, isolated fixture commands with
+      their positive controls, on the Mac's own `/bin/bash` 3.2 and `/usr/bin/env`, and record the
+      result. A failure there blocks activation. Record the `git --version` the wrapper resolves
+      too: below 2.44, `--query --ref` always exits 3.
+    - **One atomic commit.** The pin bump and the wrapper's `--query` pass-through land in one
+      commit, never one without the other. Without the pass-through, the allowed query would run
+      the wrapper in hook mode, which prints a misleading DEGRADED line.
+    - **The wrapper's canary must cover:**
+      - `--query` with the pin deliberately unverifiable prints the fixed "query unavailable" line,
+        exits non-zero and prints no JSON verdict;
+      - `--query` whose guard child exits with a status other than 0, 3 or 64 does the same;
+      - `--query` never falls back to the wrapper's textual fallback.
+  - **Both entries must be the whole tool call:**
+    - one simple command, every word literal;
+    - the parser reads exactly one command;
+    - its words equal `shlex`'s tokens of the entire text, with `; & | ( ) < >` split out and `#`
+      kept.
+
+    So no list, pipeline, group, subshell, redirection, here-document, background `&`, comment or
+    second line may surround it. The query's `~` must be the raw text's first character, unquoted
+    and unescaped: `'~/…'`, `\~/…` or `"~"/…` does not expand, so it runs `./~/…`, and it is
+    judged as always. Any prefix assignment, wrapper, extra or reordered option,
+    cluster, nesting or neighbouring command gets ordinary judgement, and so does bare
+    `bash -n FILE`. A query word or wrapper name elsewhere in a command authorises nothing.
+  - **Known gaps that predate this change, tracked as TXE-9375** (not refused, and not widened by
+    this change): a script operand held in a variable (`bash "$V"`), and an env assignment whose
+    name is not an identifier (`env 'A%%=x' bash <consumer>`). Not every execution form is
+    covered.
+  - The tests are in `guard_mention_test.go`.
 
 The case lists in `mutate_test.go` (`guardRefused`, `guardAllowed`) hold the v3 rollout's
 acceptance cases and every false positive observed since, in their observed shape. The reader
