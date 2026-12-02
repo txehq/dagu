@@ -151,15 +151,31 @@ revoked token, so no rollback is printed. A previous token with no binding objec
 server, or one bound to a Secret this script did not make is left alone and said so. `--keep-previous`
 skips the revocation and prints the command for it.
 
-To revoke the current token by hand, for example after an exposure (your context; this leaves the
-tunnel with no working credential until the script runs again):
+To revoke a token by hand, for example after an exposure (your context; revoking the live token
+leaves the tunnel with no working credential until the script runs again), find its binding from
+**the token's own claims**, never from the list of labelled Secrets: every machine that uses this
+cluster makes them with the same label, and after a rollback or `--keep-previous` the newest one is
+not the live token's. Set `cfg` to the file that holds the exposed token (the live kubeconfig, or a
+backup); the reader prints the namespace, the Secret's name and its UID, never the token:
 
 ```sh
-kubectl --context <ctx> -n dagu get secrets -l txe.dev/dagu-tunnel-binding=true   # the newest is the current token's
-kubectl --kubeconfig ~/.local/share/txe-dagu/tunnel/kubeconfig auth whoami; echo rc=$?            # before: the username, rc=0
-kubectl --context <ctx> -n dagu delete secret dagu-tunnel-binding-<utc>-<8 hex>
-kubectl --kubeconfig ~/.local/share/txe-dagu/tunnel/kubeconfig auth whoami; echo rc=$?            # after: "(Unauthorized)", rc=1
+cfg=~/.local/share/txe-dagu/tunnel/kubeconfig
+python3 -I - "$cfg" <<'EOF'
+import base64, json, sys
+token = json.load(open(sys.argv[1]))["users"][0]["user"]["token"]
+k8s = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==")).get("kubernetes.io", {})
+sec = k8s.get("secret") or {}
+print(k8s.get("namespace"), sec.get("name", "UNBOUND"), sec.get("uid", "-"))
+EOF
+kubectl --kubeconfig "$cfg" auth whoami; echo rc=$?                 # before: the username, rc=0
+# Delete that Secret only while it still has that UID (409 Conflict otherwise):
+printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"}}' '<uid>' >"$TMPDIR/revoke.json"
+kubectl --context <ctx> delete --raw /api/v1/namespaces/dagu/secrets/<name> -f "$TMPDIR/revoke.json"
+kubectl --kubeconfig "$cfg" auth whoami; echo rc=$?                 # after: "(Unauthorized)", rc=1
 ```
+
+`UNBOUND` means the token has no binding object (minted before TXE-9528): only recreating the
+ServiceAccount revokes it (TXE-9524).
 
 `error: You must be logged in to the server (Unauthorized)` is the revocation. `Forbidden`,
 `Unable to connect to the server` or a timeout is not; check again. kubectl never prints the bearer
