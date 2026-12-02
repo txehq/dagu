@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"maps"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -83,7 +84,30 @@ type testIssuerServer struct {
 func newTestIssuerServer(t *testing.T) *testIssuerServer {
 	t.Helper()
 	iss := &testIssuerServer{status: http.StatusOK}
-	iss.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	iss.server = httptest.NewServer(iss.handler())
+	t.Cleanup(iss.server.Close)
+	return iss
+}
+
+// newTestIssuerServerAt starts an issuer on addr, or returns nil when addr is
+// taken.
+func newTestIssuerServerAt(t *testing.T, addr string) *testIssuerServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil
+	}
+	iss := &testIssuerServer{status: http.StatusOK}
+	iss.server = httptest.NewUnstartedServer(iss.handler())
+	_ = iss.server.Listener.Close()
+	iss.server.Listener = listener
+	iss.server.Start()
+	t.Cleanup(iss.server.Close)
+	return iss
+}
+
+func (iss *testIssuerServer) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		iss.fetches.Add(1)
 		iss.mu.Lock()
 		body, status, delay := iss.body, iss.status, iss.delay
@@ -94,9 +118,7 @@ func newTestIssuerServer(t *testing.T) *testIssuerServer {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
-	}))
-	t.Cleanup(iss.server.Close)
-	return iss
+	})
 }
 
 func (iss *testIssuerServer) URL() string { return iss.server.URL + "/certs" }
