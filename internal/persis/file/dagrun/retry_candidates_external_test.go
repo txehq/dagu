@@ -4,6 +4,7 @@
 package dagrun_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -173,6 +174,21 @@ func TestStoreListRetryCandidatesCachesUnchangedFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 8)
 
+	// Where directory entries carry no file identity (a ReFS volume on
+	// Windows, as some windows-latest hosts mount the temp drive), the cache
+	// reads every candidate by design, so there is no warm saving to measure.
+	// TestStoreListRetryCandidatesRereadsWhenIdentityIsUnknown covers that
+	// path on every platform (TXE-9448). The volume is read independently of
+	// the cache's probe, so a probe that stops finding an identity where there
+	// is one fails here instead of skipping.
+	lacks, volume := volumeLacksFileIdentity(t, candidateDir)
+	known, err := filedagrun.RetryCandidateIdentityKnownForTest(candidateDir)
+	require.NoError(t, err)
+	require.Equal(t, !lacks, known, "the cache's identity probe disagrees with the volume (%s)", volume)
+	if lacks {
+		t.Skipf("directory entries under %s carry no file identity (%s); the retry-candidate cache rereads there by design (TXE-9448)", candidateDir, volume)
+	}
+
 	var candidatePaths []string
 	for _, entry := range entries {
 		candidatePaths = append(candidatePaths, filepath.Join(candidateDir, entry.Name()))
@@ -198,6 +214,128 @@ func TestStoreListRetryCandidatesCachesUnchangedFiles(t *testing.T) {
 	})
 	require.NoError(t, scanErr)
 	assert.LessOrEqual(t, warmAllocs, coldAllocs*0.75)
+}
+
+// A candidate file changed without a change in size, mode or modification
+// time is served from the cache only when the scan can trust the directory
+// entries' file identity. Without one (ReFS on Windows) the scan rereads it, so
+// a same-size replacement, such as a retry limit going from 2 to 3, is never
+// hidden behind the remembered candidate (TXE-9448).
+func TestStoreListRetryCandidatesRereadsWhenIdentityIsUnknown(t *testing.T) {
+	tests := []struct {
+		name      string
+		known     bool
+		wantLimit int
+	}{
+		// The rewrite below keeps the file's identity too, which the writer
+		// (fileutil.WriteFileAtomic) never does; this case proves the scan
+		// reached the cache, so the other case's reread is the fallback's.
+		{name: "identity known: the cache answers", known: true, wantLimit: 2},
+		{name: "identity unknown: the file is read", known: false, wantLimit: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			baseDir := t.TempDir()
+			store := filedagrun.NewStore(baseDir)
+			filedagrun.SetRetryCandidateIdentityKnownForTest(store, tt.known)
+			repository := persis.NewDAGRunRepository(
+				store,
+				filedagrun.NewWorkDirStore(filepath.Join(baseDir, ".dag-run-work"), baseDir),
+				persis.DAGRunRepositoryOptions{LatestStatusToday: true},
+			)
+
+			now := time.Date(2026, 6, 8, 12, 0, 0, 0, time.UTC)
+			dag := retryCandidateDAG()
+			attempt, _ := writeRetryCandidateStatus(t, ctx, repository, dag, now, "failed-run", ir.Failed)
+			require.NoError(t, attempt.Close(ctx))
+
+			from := persis.NewUTC(now.Add(-time.Hour))
+			candidates, err := repository.ListRetryCandidates(ctx, from)
+			require.NoError(t, err)
+			require.Len(t, candidates, 1)
+			require.Equal(t, 2, candidates[0].AutoRetryLimit)
+
+			candidateDir := filepath.Join(baseDir, dag.Name, "dag-runs", "2026", "06", "08", ".dagrun.retry-candidates")
+			entries, err := os.ReadDir(candidateDir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			path := filepath.Join(candidateDir, entries[0].Name())
+			before, err := os.Stat(path)
+			require.NoError(t, err)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, 1, bytes.Count(data, []byte(`"autoRetryLimit":2`)))
+			changed := bytes.Replace(data, []byte(`"autoRetryLimit":2`), []byte(`"autoRetryLimit":3`), 1)
+			require.NoError(t, os.WriteFile(path, changed, 0o600))
+			require.NoError(t, os.Chtimes(path, before.ModTime(), before.ModTime()))
+			after, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, before.Size(), after.Size(), "the change keeps the size")
+			require.True(t, before.ModTime().Equal(after.ModTime()), "the change keeps the modification time")
+
+			candidates, err = repository.ListRetryCandidates(ctx, from)
+			require.NoError(t, err)
+			require.Len(t, candidates, 1)
+			assert.Equal(t, tt.wantLimit, candidates[0].AutoRetryLimit)
+		})
+	}
+}
+
+// A candidate entry that is a link is read through to its target every scan:
+// its entry describes the link, which an atomic replacement of the target
+// leaves unchanged, so a cached link would serve the old target forever. The
+// directory's identity probe passes here, on its regular candidate (TXE-9448).
+func TestStoreListRetryCandidatesRereadsALinkedCandidate(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{LatestStatusToday: true})
+
+	now := time.Date(2026, 6, 8, 12, 0, 0, 0, time.UTC)
+	dag := retryCandidateDAG()
+	attempt, _ := writeRetryCandidateStatus(t, ctx, repository, dag, now, "failed-run", ir.Failed)
+	require.NoError(t, attempt.Close(ctx))
+
+	candidateDir := filepath.Join(baseDir, dag.Name, "dag-runs", "2026", "06", "08", ".dagrun.retry-candidates")
+	entries, err := os.ReadDir(candidateDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	data, err := os.ReadFile(filepath.Join(candidateDir, entries[0].Name()))
+	require.NoError(t, err)
+	require.Equal(t, 1, bytes.Count(data, []byte(`"autoRetryLimit":2`)))
+
+	// The target is not a candidate name, so only the link reads it. The link
+	// sorts after the hex-named candidate, so the probe samples the regular one.
+	target := filepath.Join(candidateDir, "linked.payload")
+	require.NoError(t, os.WriteFile(target, data, 0o600))
+	if err := os.Symlink("linked.payload", filepath.Join(candidateDir, "zz-linked.json")); err != nil {
+		t.Skipf("cannot create a symbolic link here: %v", err)
+	}
+
+	from := persis.NewUTC(now.Add(-time.Hour))
+	limits := func() []int {
+		t.Helper()
+		candidates, err := repository.ListRetryCandidates(ctx, from)
+		require.NoError(t, err)
+		var got []int
+		for _, c := range candidates {
+			got = append(got, c.AutoRetryLimit)
+		}
+		return got
+	}
+	require.ElementsMatch(t, []int{2, 2}, limits())
+
+	// Replace the target atomically; the link itself does not change.
+	changed := bytes.Replace(data, []byte(`"autoRetryLimit":2`), []byte(`"autoRetryLimit":3`), 1)
+	tmp := filepath.Join(candidateDir, "linked.payload.tmp")
+	require.NoError(t, os.WriteFile(tmp, changed, 0o600))
+	require.NoError(t, os.Rename(tmp, target))
+
+	assert.ElementsMatch(t, []int{2, 3}, limits())
 }
 
 func TestStoreListRetryCandidatesBoundsCache(t *testing.T) {
