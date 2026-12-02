@@ -80,6 +80,107 @@ run, settlement and integrity check; cooperative bounds, no process-exit guarant
 by SIGTERM, SIGINT or SIGHUP; 7 a `--diagnostic` run
 completed and was recorded (below). Any exit from 3 to 7 keeps the work directory as evidence.
 
+## The Docker endpoint (TXE-9403)
+
+Every docker process the runner starts goes to ONE endpoint. It is pinned, and checked, before
+any work directory, image inspect or bind exists. Before this change the runner passed
+`DOCKER_HOST`, `DOCKER_CONTEXT` and `DOCKER_CONFIG` through to whatever `docker` resolved on
+PATH. A remote daemon would then have bind-mounted ITS host's paths.
+
+The pinned launcher supplies four options:
+- `--docker-client ABS`;
+- `--docker-socket PATH`;
+- `--docker-config-dir DIR`;
+- `--docker-daemon-id-file FILE`.
+
+`pin_docker_endpoint` then checks the following, in order. Every refusal is exit 2, and the
+deadline passing is exit 6.
+
+1. **Client and socket.** The client is a trusted client by realpath (`TRUSTED_CLIENTS`). On macOS
+   that is Homebrew's Cellar, OrbStack's or Docker.app's; on Linux, `/usr/bin/docker` only. The
+   validated realpath is what runs, never a PATH name.
+
+   The socket is enrolled:
+   - **The local Mac policy:** OrbStack's or Docker Desktop's socket under the account home (from
+     the password database, never `$HOME`). The default is OrbStack's.
+   - **Enrolled CI policies** (`ENROLLED`): empty in 9403. Every Linux endpoint is refused until
+     its pool is enrolled, by TXE-9419, from measured facts with failing negative tests. Root's
+     reviewed target for ARC is `/run/txe-dind/docker.sock`, in a dedicated 0750 root:docker
+     directory. It is not deployed and not enrolled here.
+
+   **The namespace policy** covers the client, the socket, the config dir and the daemon id file:
+   - the path is canonical, and no component is a symlink;
+   - every ancestor from `/` is owned by root, the uid, or (for an enrolled socket only) the
+     daemon's user, and is writable only by those principals. No other-write bit is allowed,
+     sticky or not. A group-write bit is allowed only for admin (gid 80) under the Mac policy;
+   - no ancestor has an ACL entry that allows writing. Deny entries, such as a macOS home's
+     `group:everyone deny delete`, are fine.
+
+   On the socket itself, other-write is refused, and group-write is allowed only for the enrolled
+   daemon group. Under the Mac policy it is also allowed for the uid's primary group or admin.
+2. **TLS variables** (`DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`, `DOCKER_TLS`) are refused by name.
+3. **`DOCKER_HOST` and `DOCKER_CONTEXT` together** are refused, whatever their values.
+4. **Every supplied source must agree on its own, even one that would lose** (fail closed):
+   - `DOCKER_HOST` must be `unix://P`, where realpath(P) is the pinned socket with the pinned
+     device and inode;
+   - `DOCKER_CONTEXT` and the caller's store `currentContext` are each resolved by one
+     `docker context inspect NAME`. That call is metadata only, contacts no daemon, discards its
+     stderr, and runs with only PATH and the caller's `DOCKER_CONFIG`.
+
+   Messages name the source and print only its scheme, never a host or a credential. An empty
+   variable counts as unset, as it does in the CLI.
+5. **The operational `DOCKER_CONFIG`** is an EMPTY directory provisioned at install: uid-owned,
+   mode 0500 or 0700, with no ACL that allows writing, on it or on its ancestors. If it gains a
+   file during the run, that is `docker_config_changed` and a finding (exit 5). Every operational
+   call runs with exactly PATH (the client's directory, `/usr/bin`, `/bin`), HOME, LANG and that
+   `DOCKER_CONFIG`.
+6. **The daemon id** is read once, by `docker info`, through that store. Its shape is checked,
+   and it is compared with the id file: one line, uid-owned, mode 0400 or 0600, with no ACL at all
+   on the file. The id file is required under the Mac policy. The id discriminates against a
+   swapped daemon; it is not authority for locality, which comes only from the enrolled local
+   socket.
+
+Then every operation is typed and sealed (`DockerEndpoint`): `run_container(RunSpec)`,
+`inspect_running`, `inspect_owner`, `rm_force`, `image_config`, `pull_image`, `daemon_identity`,
+`recheck` and `report`. The endpoint builds the whole argv,
+`[client, --host, unix://<socket>, <subcommand>, <options>, <operands>]`. Every field is
+validated against a grammar, and a target, image or name that looks like an option is refused.
+A caller never sees the argv, the environment or the client.
+
+The socket's device and inode are re-checked before EVERY call, cleanup included. That narrows
+the check-to-connect window but does not close it: the guarantee rests on the namespace being
+writable only by trusted principals. The same uid is trusted, as it already is for the work
+directory.
+
+`image_config` reads the id, Env, User and Volumes in ONE read, with every Config field read
+through `index`. `parse_image_config` is the single contract: an absent key or null gives an
+empty value, and anything malformed is refused, naming the field. The VOLUME refusal and a node
+run's image id come from that one record.
+
+`pull_image(ref, auths_from)` is for txe's trusted prep step only; the runner itself never pulls.
+- It takes a digest reference.
+- It copies only that host's inline auth into a new 0700 temporary store. A `credsStore`, or a
+  credential helper for that host, is refused.
+- The store is created when the call executes, never at preparation, and removed after the child
+  has been reaped, on every path: success, timeout, kill, a dropped handle, or a failed spawn.
+- A runner killed while a pull runs can leave that store: one host's auth inside a uid-only
+  directory, within the uid trust boundary.
+
+**Any other file that runs docker** gets its endpoint only through `pin_docker_endpoint`, and
+carries its own closed-allowlist site test. `fixture-demo.py` is checked by
+`TestDockerSitesClosedAllowlist`; red mode's supervisor is checked by its own (TXE-9394).
+`docker_client_env()` and the old `--docker` option are gone. `--docker-test-double PATH` exists
+for the Go tests only: it waives the client and socket allowlists, keeps the namespace checks,
+and records `guarantee: false`. The pinned launcher refuses it.
+
+**Install, under its own START:**
+`mutate-sandboxed.py --provision-docker-state --docker-config-dir ~/.local/state/mutate-sandboxed/docker-config --docker-daemon-id-file ~/.local/state/mutate-sandboxed/docker-daemon-id`.
+- It creates the empty 0500 store if it is absent, and refuses an existing one that fails the
+  checks; it never repairs one.
+- It reads the daemon id once and writes the 0400 id file, refusing to overwrite one that exists.
+- A rebuilt OrbStack VM changes the id, and every run then refuses until a reviewed re-pin step
+  rewrites the file.
+
 ## Diagnostic runs and the read-only git view (TXE-8053)
 
 ```sh
@@ -1328,4 +1429,15 @@ directory's identity still match, and keeps it as evidence after any unexpected 
 
 Tests: `go test ./txe/mutate/`. They start no container, download nothing and run no
 destructive mutant: a fake docker plays the container on a temporary directory, and the alarm
-tests change sentinel-only fake caches from that fake docker, at paths the test names.
+tests change sentinel-only fake caches from that fake docker, at paths the test names. The fake
+is a pinned endpoint (TXE-9403). It lives with its socket, config dir and daemon id file in a
+`.t-*` directory inside this package, because `/tmp` fails the namespace policy. It records any
+unpinned or unexpected call, which fails the test. The real-CLI contract tests run
+`docker context inspect`/`show` (metadata only), and run each operation's exact argv against a
+socket that does not exist. With `CI=true` a missing trusted client fails them.
+
+The outer step (`outer-negative`) now launches its container through the pinned endpoint. So it
+gets the sandbox's literal flags too: a read-only root, `--tmpfs /tmp`, the caller's uid and a
+writable `/fakehost` bind. Inside, `negative-in-outer.sh` pins its own test-double endpoint
+under `/fakehost/endpoint`. That path has not been exercised against a real daemon since this
+change; it runs only under its own START.

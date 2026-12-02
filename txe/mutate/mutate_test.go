@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,14 +69,89 @@ func fakeDocker(t *testing.T, dir, log string, sideEffect ...string) string {
 	if len(sideEffect) > 0 {
 		effect = sideEffect[0]
 	}
+	_ = dir // the fake now lives in a trusted directory of its own (TXE-9403); dir keeps its callers unchanged
+	ep := newFakeEndpoint(t)
 	src := `#!/usr/bin/env python3
 import csv, hashlib, json, os, subprocess, sys, time
 LOG = ` + fmt.Sprintf("%q", log) + `
+SOCK = ` + fmt.Sprintf("%q", ep.sock) + `
+CONFIG = ` + fmt.Sprintf("%q", ep.config) + `
+HOST_PATH = ` + fmt.Sprintf("%q", os.Getenv("PATH")) + `
+DAEMON_ID = ` + fmt.Sprintf("%q", fakeDaemonID) + `
 REG = LOG + ".containers"
 SECRET_DIR = os.path.join(os.path.dirname(LOG), "host-private")
 args = sys.argv[1:]
+with open(LOG + ".full", "a") as f:
+    f.write(json.dumps({"argv": args, "env": dict(os.environ)}) + "\n")
+# Variables the interpreter or the OS adds to its own environment, never the runner: Python's
+# C-locale coercion (PEP 538) sets LC_CTYPE, and macOS sets __CF_USER_TEXT_ENCODING.
+SELF_ADDED = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+def unexpected(why):
+    with open(LOG + ".unexpected", "a") as f:
+        f.write(json.dumps({"why": why, "argv": args}) + "\n")
+    print("UNEXPECTED: " + why, file=sys.stderr)
+    sys.exit(99)
+if args[:2] == ["context", "inspect"]:
+    # A preflight probe (TXE-9403): argv context inspect NAME --format FMT, env PATH and
+    # DOCKER_CONFIG only, answered from the store's CLI layout, contexts/meta/<sha256(name)>/meta.json.
+    if len(args) != 5 or args[3] != "--format" or set(os.environ) - SELF_ADDED != {"PATH", "DOCKER_CONFIG"}:
+        unexpected("probe shape")
+    with open(LOG + ".probes", "a") as f:
+        f.write(json.dumps({"name": args[2], "store": os.environ["DOCKER_CONFIG"]}) + "\n")
+    mode = open(LOG + ".probe-mode").read().strip() if os.path.exists(LOG + ".probe-mode") else ""
+    if mode == "hang":
+        time.sleep(60)
+    if mode == "exit1":
+        sys.exit(1)
+    if mode == "empty":
+        sys.exit(0)
+    if mode == "malformed":
+        print("{")
+        sys.exit(0)
+    if args[2] == "default":
+        print(json.dumps("unix:///var/run/docker.sock"))
+        sys.exit(0)
+    meta = os.path.join(os.environ["DOCKER_CONFIG"], "contexts", "meta", hashlib.sha256(args[2].encode()).hexdigest(), "meta.json")
+    try:
+        host = json.load(open(meta))["Endpoints"]["docker"]["Host"]
+    except (OSError, ValueError, KeyError):
+        print('context "%s" does not exist' % args[2], file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(host))
+    sys.exit(0)
+if args[:2] != ["--host", "unix://" + SOCK]:
+    unexpected("not pinned")
+args = args[2:]
+store = os.environ.get("DOCKER_CONFIG", "")
+pull_store = args[:1] == ["pull"] and os.path.basename(os.path.dirname(store)).startswith("mutate-sandboxed-pull-")
+if set(os.environ) - SELF_ADDED != {"PATH", "HOME", "LANG", "DOCKER_CONFIG"}:
+    unexpected("environment " + ",".join(sorted(os.environ)))
+if store != CONFIG and not pull_store:
+    unexpected("DOCKER_CONFIG is not the provisioned store")
+if args[:1] not in (["info"], ["inspect"], ["rm"], ["image"], ["run"], ["pull"]):
+    unexpected("operation")
 with open(LOG, "a") as f:
     f.write(json.dumps(args) + "\n")
+if args[:1] == ["info"]:
+    if os.path.exists(LOG + ".info"):
+        sys.stdout.write(open(LOG + ".info").read())
+    else:
+        print(json.dumps(DAEMON_ID) + "\t" + json.dumps("fake-daemon"))
+    sys.exit(0)
+if args[:1] == ["pull"]:
+    # Records what the temporary store held while the pull ran, then exits as told.
+    with open(LOG + ".pulls", "a") as f:
+        f.write(json.dumps({"store": store, "files": sorted(os.listdir(store)),
+                            "config": json.load(open(os.path.join(store, "config.json")))}) + "\n")
+    if os.path.exists(LOG + ".pullhang"):
+        time.sleep(60)
+    if os.path.exists(LOG + ".configwrite"):
+        open(os.path.join(CONFIG, "planted"), "w").close()
+    sys.exit(0)
+if os.path.exists(LOG + ".configwrite") and args[:1] == ["run"]:
+    open(os.path.join(CONFIG, "planted"), "w").close()  # the provisioned store gains a file
+def image_line(iid, volumes):
+    return "\t".join([json.dumps(iid), "null", "null", json.dumps(volumes)])
 def reg():
     try:
         return json.load(open(REG))
@@ -84,32 +160,46 @@ def reg():
 def save(r):
     json.dump(r, open(REG + ".tmp", "w"))
     os.replace(REG + ".tmp", REG)
-if args[:2] == ["image", "inspect"] and args[-1] == "missing":
-    sys.exit(1)
-if args[:2] == ["image", "inspect"] and "slowinspect" in args[-1]:
-    time.sleep(30)
-if args[:2] == ["image", "inspect"] and os.path.exists(LOG + ".voltag"):
-    # The tag named in LOG.voltag names image A (no volume) until its first inspection, of either
-    # kind, and image B (which declares a volume) from then on: a tag retargeted between two reads.
-    tag = open(LOG + ".voltag").read()
-    moved = os.path.exists(LOG + ".retag")
-    open(LOG + ".retag", "a").close()
-    a, b = ("sha256:" + hashlib.sha256(x.encode()).hexdigest() for x in (tag, tag + "@retargeted"))
-    image = (b if moved else a) if args[-1] == tag else args[-1]
-    print(image if "{{.Id}}" in args else ('{"/data":{}}' if image == b else "null"))
-    sys.exit(0)
-if args[:2] == ["image", "inspect"] and "{{.Id}}" in args:  # an image's id: a hash of its name
-    # With LOG.retag present the tag names another image, as a retargeted tag would.
-    print("sha256:" + hashlib.sha256((args[-1] + ("@retargeted" if os.path.exists(LOG + ".retag") else "")).encode()).hexdigest())
-    sys.exit(0)
 if args[:2] == ["image", "inspect"]:
-    print('{"/data":{}}' if "volimage" in args[-1] else "null")
+    # The typed image read: id, Env, User, Volumes, tab-separated JSON (TXE-9403 §5).
+    if len(args) != 5 or args[2] != "--format" or "index .Config" not in args[3]:
+        unexpected("image inspect shape")
+    if os.path.exists(LOG + ".swapsock"):  # the socket is replaced after the pin (row 19)
+        import socket
+        os.remove(SOCK)
+        socket.socket(socket.AF_UNIX).bind(SOCK)
+    if args[-1] == "missing":
+        print("Error: No such image: missing", file=sys.stderr)
+        sys.exit(1)
+    if "slowinspect" in args[-1]:
+        time.sleep(30)
+    if os.path.exists(LOG + ".imageline"):  # a raw answer, for the parser's refusals
+        sys.stdout.write(open(LOG + ".imageline").read())
+        sys.exit(0)
+    if os.path.exists(LOG + ".voltag"):
+        # The tag named in LOG.voltag names image A (no volume) until its first inspection, and
+        # image B (which declares a volume) from then on: a tag retargeted between two reads.
+        tag = open(LOG + ".voltag").read()
+        moved = os.path.exists(LOG + ".retag")
+        open(LOG + ".retag", "a").close()
+        a, b = ("sha256:" + hashlib.sha256(x.encode()).hexdigest() for x in (tag, tag + "@retargeted"))
+        image = (b if moved else a) if args[-1] == tag else args[-1]
+        print(image_line(image, {"/data": {}} if image == b else None))
+        sys.exit(0)
+    # An image's id is a hash of its name; with LOG.retag present the tag names another image.
+    iid = "sha256:" + hashlib.sha256((args[-1] + ("@retargeted" if os.path.exists(LOG + ".retag") else "")).encode()).hexdigest()
+    if len(args[-1]) == 71 and args[-1].startswith("sha256:"):  # a well-formed id names itself
+        iid = args[-1]
+    print(image_line(iid, {"/data": {}} if "volimage" in args[-1] else None))
     sys.exit(0)
 if args[:1] == ["inspect"]:
+    running = "{{json .State.Running}}" in args
+    if len(args) != 4 or args[1] != "--format" or not (running or args[2].startswith("{{json .Name}}\t")):
+        unexpected("inspect shape")
     if os.path.exists(LOG + ".slowclean"):
         time.sleep(30)
     r = reg()
-    if "{{.State.Running}}" in args and os.path.exists(LOG + ".slowstate"):
+    if running and os.path.exists(LOG + ".slowstate"):
         time.sleep(30)
     if os.path.exists(LOG + ".daemondown"):
         print("Cannot connect to the Docker daemon", file=sys.stderr)
@@ -117,10 +207,10 @@ if args[:1] == ["inspect"]:
     if args[-1] not in r:
         print("Error: No such object: " + args[-1], file=sys.stderr)
         sys.exit(1)
-    if "{{.State.Running}}" in args:
+    if running:
         print("true")  # a registered container is a running one
     else:
-        print("/%s %s" % tuple(r[args[-1]]))
+        print(json.dumps("/" + r[args[-1]][0]) + "\t" + json.dumps(r[args[-1]][1]))
     sys.exit(0)
 if args[:2] == ["rm", "-f"]:
     if os.path.exists(LOG + ".slowrm"):  # a slow removal that uses up the reserve
@@ -258,16 +348,150 @@ else:
                 return source + p[len(target):]
         return p
     env = {k: host(v.replace("file://", "", 1)) if v.startswith("file:///") else host(v) for k, v in env.items()}
-    env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
+    # The client itself gets only the runner's pinned PATH; the "container" gets the test's PATH as
+    # it stood when the runner started (runnerEnv records it, after any t.Setenv).
+    hp = os.path.join(os.path.dirname(SOCK), "host-path")
+    env["PATH"] = open(hp).read() if os.path.exists(hp) else HOST_PATH
     code = subprocess.run(cmd, env=env, cwd=host(workdir)).returncode
 r = reg()
 r.pop(cid, None)
 save(r)
 sys.exit(code)
 `
-	p := filepath.Join(dir, "docker")
+	p := filepath.Join(ep.dir, "docker")
 	require.NoError(t, os.WriteFile(p, []byte(src), 0o755))
+	fakeEndpoints.Store(p, ep)
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(log + ".unexpected"); err == nil {
+			t.Errorf("the fake docker saw unpinned or unexpected calls:\n%s", raw)
+		}
+	})
 	return p
+}
+
+// onlyIdentityRead reports whether the fake docker saw nothing but the endpoint's `info` read:
+// the endpoint, daemon id included, is pinned before every other step (TXE-9403), so a refusal
+// that comes later still shows that one read, and no image check or container.
+func onlyIdentityRead(t *testing.T, log string) bool {
+	t.Helper()
+	raw, err := os.ReadFile(log)
+	if os.IsNotExist(err) {
+		return true
+	}
+	require.NoError(t, err)
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		var argv []string
+		require.NoError(t, json.Unmarshal([]byte(line), &argv))
+		if len(argv) == 0 || argv[0] != "info" {
+			return false
+		}
+	}
+	return true
+}
+
+// fakeDaemonID is the id every fake docker reports and every fixture's daemon id file pins.
+const fakeDaemonID = "FAKE:DAEMON:ID"
+
+// fakeEndpoint is what a fake docker needs to be a pinned endpoint (TXE-9403): a directory whose
+// ancestors pass the runner's namespace policy, a listening unix socket, the provisioned empty
+// config dir, the daemon id file, and an empty store standing in for the caller's DOCKER_CONFIG.
+type fakeEndpoint struct {
+	dir, sock, config, idFile, callerStore string
+}
+
+var fakeEndpoints sync.Map // docker path -> *fakeEndpoint
+
+// trustedDir is a fresh 0700 directory inside this package's directory. t.TempDir() will not do:
+// /tmp is world-writable, which the runner's namespace policy refuses for any ancestor, and macOS
+// limits a unix socket path to 104 bytes, so the name stays short.
+func trustedDir(t *testing.T) string {
+	t.Helper()
+	base, err := filepath.Abs(".")
+	require.NoError(t, err)
+	base, err = filepath.EvalSymlinks(base)
+	require.NoError(t, err)
+	d, err := os.MkdirTemp(base, ".t-")
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(d, 0o700))
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(d, func(p string, e fs.DirEntry, err error) error {
+			if err == nil && e.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+		_ = os.RemoveAll(d)
+	})
+	return d
+}
+
+func newFakeEndpoint(t *testing.T) *fakeEndpoint {
+	t.Helper()
+	d := trustedDir(t)
+	ep := &fakeEndpoint{dir: d, sock: filepath.Join(d, "s"), config: filepath.Join(d, "config"),
+		idFile: filepath.Join(d, "daemon-id"), callerStore: filepath.Join(d, "caller")}
+	ln, err := net.Listen("unix", ep.sock)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	require.NoError(t, os.Mkdir(ep.config, 0o700))
+	require.NoError(t, os.Mkdir(ep.callerStore, 0o700))
+	require.NoError(t, os.WriteFile(ep.idFile, []byte(fakeDaemonID+"\n"), 0o400))
+	// The fake's `#!/usr/bin/env python3` finds this first: the runner gives its client only
+	// PATH=<client dir>:/usr/bin:/bin. It links the real interpreter (sys.executable), never a
+	// version-manager shim, which would add its own variables to the environment the fake checks.
+	real, err := exec.Command(python(t), "-I", "-c", "import sys; print(sys.executable)").Output()
+	require.NoError(t, err)
+	require.NoError(t, os.Symlink(strings.TrimSpace(string(real)), filepath.Join(d, "python3")))
+	return ep
+}
+
+func endpointOf(t *testing.T, docker string) *fakeEndpoint {
+	t.Helper()
+	v, ok := fakeEndpoints.Load(docker)
+	require.True(t, ok, "no fake endpoint for %s", docker)
+	return v.(*fakeEndpoint)
+}
+
+// dockerFlags are the endpoint options for a runner (or demo) driven by the fake docker.
+func dockerFlags(t *testing.T, docker string) []string {
+	t.Helper()
+	ep := endpointOf(t, docker)
+	return []string{"--docker-test-double", docker, "--docker-socket", ep.sock,
+		"--docker-config-dir", ep.config, "--docker-daemon-id-file", ep.idFile}
+}
+
+// pinPy, placed after an importlib program has loaded the runner as `ms`, pins the fake endpoint
+// that pinEnv describes (a test double: no endpoint guarantee) and binds it to EP.
+const pinPy = `
+import json as _json, os as _os
+_ep = _json.loads(_os.environ["FAKE_EP"])
+EP = ms.pin_docker_endpoint(ms.EndpointInputs(docker_socket=_ep["sock"], docker_config_dir=_ep["config"],
+    docker_daemon_id_file=_ep["id"], docker_client=_ep["docker"], inherited={"DOCKER_CONFIG": _ep["store"]},
+    deadline=None, test_double=True))
+`
+
+// pinEnv is runnerEnv plus FAKE_EP, the fake endpoint pinPy pins.
+func pinEnv(t *testing.T, docker string) []string {
+	t.Helper()
+	ep := endpointOf(t, docker)
+	raw, err := json.Marshal(map[string]string{"sock": ep.sock, "config": ep.config, "id": ep.idFile, "docker": docker,
+		"store": ep.callerStore})
+	require.NoError(t, err)
+	return runnerEnv(t, docker, "FAKE_EP="+string(raw))
+}
+
+// runnerEnv is the test's environment without any DOCKER_* or BUILDKIT_HOST variable and with
+// DOCKER_CONFIG naming an empty store, so the developer's own docker settings never reach a run.
+func runnerEnv(t *testing.T, docker string, extra ...string) []string {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(endpointOf(t, docker).dir, "host-path"), []byte(os.Getenv("PATH")), 0o600))
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "DOCKER_") && !strings.HasPrefix(kv, "BUILDKIT_HOST=") {
+			env = append(env, kv)
+		}
+	}
+	return append(append(env, "DOCKER_CONFIG="+endpointOf(t, docker).callerStore), extra...)
 }
 
 // registry reads the fake docker's live containers: id to [name, owner].
@@ -343,6 +567,7 @@ func logBounded(t *testing.T, label, p string) {
 
 type fixture struct {
 	root, tree, modcache, gocache, workRoot, log, docker string
+	env                                                  []string // extra runner environment (the endpoint matrix)
 }
 
 // newFixture is a tree whose test is check.sh, and two fake shared caches holding the sentinel.
@@ -401,10 +626,11 @@ func (f fixture) invoke(t *testing.T, mode []string, extra ...string) outcome {
 	args := append([]string{"-I", "-B", script(t, "mutate-sandboxed.py")}, mode...)
 	args = append(append(args, "--tree", f.tree,
 		"--shared-modcache", f.modcache, "--shared-gocache", f.gocache, "--workdir-root", f.workRoot,
-		"--docker", f.docker, "--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image"), extra...)
-	args = append(args, "--", "sh", "check.sh")
+		"--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image"), dockerFlags(t, f.docker)...)
+	args = append(append(args, extra...), "--", "sh", "check.sh")
 	cmd := exec.Command(python(t), args...)
-	cmd.Env = append(os.Environ(), "MUTATE_TEST_CANARY=host-only-value")
+	cmd.Env = append(runnerEnv(t, f.docker), "MUTATE_TEST_CANARY=host-only-value")
+	cmd.Env = append(cmd.Env, f.env...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -643,8 +869,7 @@ func TestMountFieldsRefuseCSVCharacters(t *testing.T) {
 			assert.Equal(t, 2, o.code, o.stdout+o.stderr)
 			assert.Contains(t, o.stderr, "refused")
 			assert.Contains(t, o.stderr, "cannot carry unquoted")
-			_, err := os.Stat(f.log)
-			assert.True(t, os.IsNotExist(err), "no docker call at all, not even the image check")
+			assert.True(t, onlyIdentityRead(t, f.log), "no docker call but the endpoint's identity read, not even the image check")
 			assert.Empty(t, registry(t, f.log), "no container was created")
 		})
 	}
@@ -1462,7 +1687,10 @@ elif sys.argv[1:3] == ["mod", "download"]:
 	report := filepath.Join(f.root, "report.json")
 	cmd := exec.Command(python(t), "-I", "-B", script(t, "mutate-sandboxed.py"), "--mutants",
 		f.mutants(t, []map[string]any{cleanupMutant}), "--tree", f.tree, "--workdir-root", f.workRoot,
-		"--docker", f.docker, "--report", report, "--image", "fixture-image", "--", "sh", "check.sh")
+		"--report", report, "--image", "fixture-image", "--docker-test-double", f.docker,
+		"--docker-socket", endpointOf(t, f.docker).sock, "--docker-config-dir", endpointOf(t, f.docker).config,
+		"--docker-daemon-id-file", endpointOf(t, f.docker).idFile, "--", "sh", "check.sh")
+	cmd.Env = runnerEnv(t, f.docker)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 
@@ -1646,10 +1874,12 @@ func TestSignalStopsRun(t *testing.T) {
 			f := newFixture(t, passingCheck)
 			foreignContainer(t, f.log)
 			report := filepath.Join(f.root, "report.json")
-			cmd := exec.Command(python(t), "-I", "-B", script(t, "mutate-sandboxed.py"), "--mutants",
+			args := append([]string{"-I", "-B", script(t, "mutate-sandboxed.py"), "--mutants",
 				f.mutants(t, []map[string]any{cleanupMutant}), "--tree", f.tree, "--shared-modcache", f.modcache,
-				"--shared-gocache", f.gocache, "--workdir-root", f.workRoot, "--docker", f.docker, "--no-seed",
-				"--report", report, "--image", "hang", "--timeout", "60", "--", "sh", "check.sh")
+				"--shared-gocache", f.gocache, "--workdir-root", f.workRoot, "--no-seed",
+				"--report", report, "--image", "hang", "--timeout", "60"}, dockerFlags(t, f.docker)...)
+			cmd := exec.Command(python(t), append(args, "--", "sh", "check.sh")...)
+			cmd.Env = runnerEnv(t, f.docker)
 			var errb bytes.Buffer
 			cmd.Stderr = &errb
 			require.NoError(t, cmd.Start())
@@ -1688,11 +1918,14 @@ import importlib.util, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("ms", sys.argv[1])
 ms = importlib.util.module_from_spec(spec); sys.modules["ms"] = ms; spec.loader.exec_module(ms)
-print(ms.remove_owned_container(sys.argv[2], Path(sys.argv[3]), "mutate-sandboxed-x-001", "my-token", ms.docker_client_env()))
-print(ms.remove_owned_container(sys.argv[2], Path(sys.argv[3]), "mutate-sandboxed-x-001", "another-token", ms.docker_client_env()))
-print(ms.remove_owned_container(sys.argv[2], Path(sys.argv[3]), "mutate-sandboxed-x-001", "another-token", ms.docker_client_env()))
+` + pinPy + `
+print(ms.remove_owned_container(EP, Path(sys.argv[3]), "mutate-sandboxed-x-001", "my-token"))
+print(ms.remove_owned_container(EP, Path(sys.argv[3]), "mutate-sandboxed-x-001", "another-token"))
+print(ms.remove_owned_container(EP, Path(sys.argv[3]), "mutate-sandboxed-x-001", "another-token"))
 `
-	out, err := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "mutate-sandboxed.py"), docker, cidfile).CombinedOutput()
+	cmd := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "mutate-sandboxed.py"), docker, cidfile)
+	cmd.Env = pinEnv(t, docker)
+	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	require.Len(t, lines, 3)
@@ -1705,7 +1938,9 @@ print(ms.remove_owned_container(sys.argv[2], Path(sys.argv[3]), "mutate-sandboxe
 // "noexec" images run no command at all, so no fixture mutant executes on this host.
 func demo(t *testing.T, docker string, args ...string) (*exec.Cmd, *bytes.Buffer) {
 	t.Helper()
-	cmd := exec.Command(python(t), append([]string{"-I", "-B", script(t, "fixture-demo.py"), "--docker", docker}, args...)...)
+	cmd := exec.Command(python(t), append(append([]string{"-I", "-B", script(t, "fixture-demo.py")},
+		dockerFlags(t, docker)...), args...)...)
+	cmd.Env = runnerEnv(t, docker)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	return cmd, &out
@@ -1947,13 +2182,17 @@ func TestOuterNegativeHandsFakeHostEnv(t *testing.T) {
 	assert.Contains(t, string(leaky), "env.update(json.load(f))")
 	// It answers the runner's stopped-state check (its runs finish synchronously), or step 2 would
 	// be refused before the mutant runs.
-	assert.Contains(t, string(leaky), `if "{{.State.Running}}" in args:`)
+	assert.Contains(t, string(leaky), `if "{{json .State.Running}}" in args:`)
 	assert.Contains(t, string(leaky), `print("false")`)
-	// The outer container's launch clears docker's configured proxies too (it is not run here).
+	// It answers the runner's daemon identity read with the id negative-in-outer.sh pins (TXE-9403).
+	assert.Contains(t, string(leaky), `DAEMON_ID = "LEAKY:OUTER:DAEMON"`)
+	assert.Contains(t, string(outer), `printf 'LEAKY:OUTER:DAEMON\n' >"$ep/daemon-id"`)
+	// The outer container goes through the pinned endpoint, which clears docker's configured
+	// proxies on its command line too (it is not run here).
 	demoSrc, err := os.ReadFile("fixture-demo.py")
 	require.NoError(t, err)
-	assert.Contains(t, string(demoSrc), `for k in sorted(ms.CLEARED_PROXY_ENV) for x in ("--env", f"{k}=")`)
-	assert.Contains(t, string(demoSrc), `"--log-driver", "none"`)
+	assert.Contains(t, string(demoSrc), `env=tuple(sorted(ms.CLEARED_PROXY_ENV.items()))`)
+	assert.Contains(t, string(demoSrc), `self.endpoint.run_container(spec)`)
 	assert.Contains(t, string(outer), `>"$fake/caller-env.json"`)
 	assert.Contains(t, string(outer), `fake=/fakehost`)
 	for _, key := range []string{"GOPATH", "GOMODCACHE", "GOCACHE", "GOPROXY"} {
@@ -2719,28 +2958,28 @@ def verdict(f):
         return "refused"
 args = ms.parse(["--diagnostic", "--image", "img", "--tree", tree, "--", "true"])
 work = ms.WorkDir(root)
-runner = ms.Runner(args, ms.Watch({}), {}, work, "docker", [])
+runner = ms.Runner(args, ms.Watch({}), {}, work, None, [])  # run_spec reaches no endpoint
 m = ms.parse_ro_mounts([view + ":/work/src/.git:" + digest])[0]
 ms.prepare_ro_mount(m, work.path, 0, {}, runner.ro_limits)
 runner.ro_mounts = [m]
 d = work.path / "001-x"
 (d / "src" / ".git").mkdir(parents=True)
 cid = work.path / "c.cid"
-print(verdict(lambda: runner.docker_argv(d, "n", cid)))
+print(verdict(lambda: runner.run_spec(d, "n", cid)))
 (d / "src" / ".git" / "stray").write_text("x")
-print(verdict(lambda: runner.docker_argv(d, "n", cid)))
+print(verdict(lambda: runner.run_spec(d, "n", cid)))
 os.remove(d / "src" / ".git" / "stray")
 os.chmod(m.copy / "config", 0o600)
-print(verdict(lambda: runner.docker_argv(d, "n", cid)))
+print(verdict(lambda: runner.run_spec(d, "n", cid)))
 os.chmod(m.copy / "config", 0o644)
-print(verdict(lambda: runner.docker_argv(d, "n", cid)))
+print(verdict(lambda: runner.run_spec(d, "n", cid)))
 past = time.monotonic() - 1
 print(verdict(lambda: ms.verify_ro_copy(m, runner.ro_limits, past)))
 print(verdict(lambda: runner.verify_ro_mounts("late", past)))
 shadow = work.path / "pristine-with-git"; (shadow / ".git").mkdir(parents=True); (shadow / ".git" / "x").write_text("x")
 print(verdict(lambda: runner.prepare("shadow", shadow, None)))
 (m.copy / "HEAD").write_text("tampered\n")
-print(verdict(lambda: runner.docker_argv(d, "n", cid)))
+print(verdict(lambda: runner.run_spec(d, "n", cid)))
 w = work.path / "rw"; w.mkdir(); (w / "inner").mkdir()
 print(verdict(lambda: ms.check_mounts([(w, "/work", False), (w / "inner", "/work/src/.git", True)], work.path, {})))
 print(verdict(lambda: ms.check_mounts([(w / "inner", "/work", False), (w, "/work/src/.git", True)], work.path, {})))
@@ -2996,8 +3235,11 @@ func TestDiagnosticClosedStdout(t *testing.T) {
 	report := filepath.Join(f.root, "report.json")
 	cmd := exec.Command(python(t), "-I", "-B", script(t, "mutate-sandboxed.py"), "--diagnostic", "--tree", f.tree,
 		"--shared-modcache", f.modcache, "--shared-gocache", f.gocache, "--workdir-root", f.workRoot,
-		"--docker", f.docker, "--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image",
+		"--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image",
+		"--docker-test-double", f.docker, "--docker-socket", endpointOf(t, f.docker).sock,
+		"--docker-config-dir", endpointOf(t, f.docker).config, "--docker-daemon-id-file", endpointOf(t, f.docker).idFile,
 		"--", "sh", "check.sh")
+	cmd.Env = runnerEnv(t, f.docker)
 	cmd.Stdout = w
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
@@ -3093,9 +3335,11 @@ func (f fixture) runnerWith(t *testing.T, stdout, stderr *os.File, mode []string
 	_ = os.Remove(report)
 	args := append([]string{"-I", "-B", script(t, "mutate-sandboxed.py")}, mode...)
 	args = append(append(args, "--tree", f.tree, "--shared-modcache", f.modcache, "--shared-gocache", f.gocache,
-		"--workdir-root", f.workRoot, "--docker", f.docker, "--no-seed", "--report", report, "--timeout", "60",
-		"--image", "fixture-image"), extra...)
+		"--workdir-root", f.workRoot, "--no-seed", "--report", report, "--timeout", "60",
+		"--image", "fixture-image"), dockerFlags(t, f.docker)...)
+	args = append(args, extra...)
 	cmd := exec.Command(python(t), append(args, "--", "sh", "check.sh")...)
+	cmd.Env = runnerEnv(t, f.docker)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
 	code := 0
@@ -3315,23 +3559,23 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("ms", sys.argv[1])
 ms = importlib.util.module_from_spec(spec); sys.modules["ms"] = ms; spec.loader.exec_module(ms)
 docker, log, root, tree = sys.argv[2], sys.argv[3], Path(sys.argv[4]), sys.argv[5]
+` + pinPy + `
 def calls():
     return sum(1 for _ in open(log)) if Path(log).exists() else 0
-args = ms.parse(["--diagnostic", "--image", "img", "--tree", tree, "--docker", docker, "--deadline", "100", "--", "true"])
-runner = ms.Runner(args, ms.Watch({}), {}, ms.WorkDir(root), docker, [])
+args = ms.parse(["--diagnostic", "--image", "img", "--tree", tree, "--deadline", "100", "--", "true"])
+runner = ms.Runner(args, ms.Watch({}), {}, ms.WorkDir(root), EP, [])
 cid, name = "a" * 64, "mutate-sandboxed-plumb-001"
 json.dump({cid: [name, runner.work.token]}, open(log + ".containers", "w"))
 cidfile = root / "c.cid"; cidfile.write_text(cid)
 open(log + ".slowrm", "w").write("3")
-env = ms.docker_client_env()
 t0 = time.monotonic(); end = t0 + 1.5
 try:
-    ms.remove_owned_container(docker, cidfile, name, runner.work.token, env, end); print("finished")
+    ms.remove_owned_container(EP, cidfile, name, runner.work.token, end); print("finished")
 except subprocess.TimeoutExpired:
     print("cut", time.monotonic() - t0 < 2.5)
 n = calls()
 try:
-    ms.remove_owned_container(docker, cidfile, name, runner.work.token, env, end); print("started")
+    ms.remove_owned_container(EP, cidfile, name, runner.work.token, end); print("started")
 except subprocess.TimeoutExpired:
     print("refused", calls() == n)
 runner.pending[name] = cidfile
@@ -3342,7 +3586,9 @@ print("active", runner.remove_pending(), calls() == n)
 t1 = time.monotonic()
 print("emergency", runner.remove_pending(emergency=True), calls() > n, time.monotonic() - t1 < 2.5)
 `
-	out, err := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "mutate-sandboxed.py"), docker, log, root, tree).CombinedOutput()
+	cmd := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "mutate-sandboxed.py"), docker, log, root, tree)
+	cmd.Env = pinEnv(t, docker)
+	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
 	// cut: the slow rm ends at the budget, well before its 3 s; refused: nothing started past it;
 	// active: past hard_end nothing starts; emergency: it draws on cleanup_end, starts, and is cut.
@@ -3412,9 +3658,10 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("ms", sys.argv[1])
 ms = importlib.util.module_from_spec(spec); sys.modules["ms"] = ms; spec.loader.exec_module(ms)
 docker, image, view, digest, tree, root = sys.argv[2:8]
-args = ms.parse(["--diagnostic", "--image", image, "--tree", tree, "--docker", docker, "--", "true"])
+` + pinPy + `
+args = ms.parse(["--diagnostic", "--image", image, "--tree", tree, "--", "true"])
 work = ms.WorkDir(Path(root))
-runner = ms.Runner(args, ms.Watch({}), {}, work, docker, [])
+runner = ms.Runner(args, ms.Watch({}), {}, work, EP, [])
 m = ms.parse_ro_mounts([view + ":/work/src/.git:" + digest])[0]
 ms.prepare_ro_mount(m, work.path, 0, {}, runner.ro_limits)
 runner.ro_mounts = [m]
@@ -3428,8 +3675,10 @@ print("pending", len(runner.pending))
 runner.cleanup_end = time.monotonic() + 10
 print("confirmed", runner.remove_pending(emergency=True), runner.cleanup_log[-1].split(":")[-1].strip())
 `
-			out, err := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "mutate-sandboxed.py"), docker, image, view,
-				goManifest(t, view), tree, root).CombinedOutput()
+			cmd := exec.Command(python(t), "-I", "-B", "-c", prog, script(t, "mutate-sandboxed.py"), docker, image, view,
+				goManifest(t, view), tree, root)
+			cmd.Env = pinEnv(t, docker)
+			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(out))
 			assert.Equal(t, "stopped\npending 1\nconfirmed True "+strings.TrimPrefix(want, ": ")+"\n", string(out))
 		})

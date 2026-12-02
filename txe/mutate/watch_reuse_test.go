@@ -92,10 +92,10 @@ func (f fixture) simulate(t *testing.T, target string, nobirth bool) outcome {
 	args := []string{"-I", "-B", "-c", reuseSimulator, script(t, "mutate-sandboxed.py"), target, birth,
 		"--mutants", f.mutants(t, []map[string]any{cleanupMutant}), "--tree", f.tree,
 		"--shared-modcache", f.modcache, "--shared-gocache", f.gocache, "--workdir-root", f.workRoot,
-		"--docker", f.docker, "--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image",
-		"--", "sh", "check.sh"}
+		"--no-seed", "--report", report, "--timeout", "60", "--image", "fixture-image"}
+	args = append(append(args, dockerFlags(t, f.docker)...), "--", "sh", "check.sh")
 	cmd := exec.Command(python(t), args...)
-	cmd.Env = append(os.Environ(), "HOME="+filepath.Join(f.root, "fixture-home"),
+	cmd.Env = append(runnerEnv(t, f.docker), "HOME="+filepath.Join(f.root, "fixture-home"),
 		"GOPATH="+filepath.Dir(filepath.Dir(f.modcache)))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb

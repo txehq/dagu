@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -136,7 +137,7 @@ class Demo:
         report = self.evidence / f"{self.args.step}.report.json"
         argv = [sys.executable, "-I", str(HERE / "mutate-sandboxed.py"), "--mutants", str(root / "fixture" / "mutants.json"),
                 "--tree", str(root / "fixture"), "--shared-modcache", str(modcache), "--shared-gocache", str(gocache),
-                "--workdir-root", str(root / "work"), "--image", self.args.image, "--docker", self.args.docker,
+                "--workdir-root", str(root / "work"), "--image", self.args.image, *endpoint_flags(self.args),
                 "--no-seed", "--memory", "2g", "--cpus", "2", "--pids", "512", "--timeout", "600",
                 "--deadline", str(runner_deadline), "--report", str(report), "--", "go", "test", "-v", "./..."]
         self.say("runner: " + " ".join(argv))
@@ -175,19 +176,22 @@ class Demo:
         for name in ("mutate-sandboxed.py", "negative-in-outer.sh"):
             shutil.copy2(HERE / name, runner_copy / name)
         shutil.copytree(HERE / "testdata", runner_copy / "testdata", symlinks=True)
+        fakehost = root / "fakehost"  # the outer container's only writable path (its root is read-only)
+        fakehost.mkdir(mode=0o700)
         name = f"{OUTER_PREFIX}-{self.root.token[:12]}"
         cidfile = root / "outer.cid"  # outside the read-only mount's source
-        argv = [self.args.docker, "run", "--rm", "--pull", "never", "--log-driver", "none", "--name", name,
-                "--cidfile", str(cidfile),
-                "--label", f"{ms.OWNER_LABEL}={self.root.token}", "--network", "none", "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "2g", "--cpus", "2",
-                "--mount", f"type=bind,source={runner_copy},target=/runner,readonly", "--workdir", "/",
-                *[x for k in sorted(ms.CLEARED_PROXY_ENV) for x in ("--env", f"{k}=")],
-                "--entrypoint", "", self.args.image, "bash", "/runner/negative-in-outer.sh"]
+        # Through the pinned endpoint like every container (TXE-9403): the same literal flags as a
+        # sandboxed run, including --read-only, --tmpfs /tmp and --user, with docker's configured
+        # proxies cleared on the command line.
+        spec = ms.RunSpec(name=name, cidfile=cidfile, owner_token=self.root.token, network="none", pids=512,
+                          memory="2g", cpus="2", user=(os.getuid(), os.getgid()), workdir="/",
+                          mounts=((runner_copy, "/runner", True), (fakehost, "/fakehost", False)),
+                          env=tuple(sorted(ms.CLEARED_PROXY_ENV.items())), image=self.args.image,
+                          command=("bash", "/runner/negative-in-outer.sh"))
         self.outer = (name, cidfile)
-        self.say("outer: " + " ".join(argv))
+        self.say(f"outer: {spec}")
         with open(self.evidence / f"{self.args.step}.outer.log", "wb") as out:
-            proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=ms.docker_client_env())
+            proc = self.endpoint.run_container(spec).popen(stdout=out, stderr=subprocess.STDOUT)
             rc = self.wait_bounded(proc, self.left() - self.margin)
         self.say(f"outer container exit {rc} (expected 0: the runner inside exited 3)")
         return rc == 0
@@ -196,7 +200,6 @@ class Demo:
         """Remove every container recorded as started under the demo root, and only those."""
         if not self.root:
             return
-        env = ms.docker_client_env()
         targets = []
         if getattr(self, "outer", None):
             targets.append((self.outer[1], self.outer[0], self.root.token))
@@ -210,11 +213,22 @@ class Demo:
         for cidfile, name, token in targets:
             try:
                 # One emergency budget past the demo's deadline, consumed by every call (TXE-8053).
-                self.cleanup.append(ms.remove_owned_container(self.args.docker, cidfile, name, token, env,
+                self.cleanup.append(ms.remove_owned_container(self.endpoint, cidfile, name, token,
                                                               self.end + ms.EMERGENCY_CLEANUP_S))
-            except (OSError, subprocess.TimeoutExpired) as e:
+            except (OSError, subprocess.TimeoutExpired, ms.Refused) as e:
                 self.cleanup.append(f"{name}: cleanup error {e}")
         self.say(f"container sweep: {self.cleanup or 'nothing recorded'}")
+
+
+def endpoint_flags(args) -> list[str]:
+    """The endpoint options as given to the demo, for the runner it starts."""
+    out = []
+    for flag, value in (("--docker-test-double", args.docker_test_double), ("--docker-client", args.docker_client),
+                        ("--docker-socket", args.docker_socket), ("--docker-config-dir", args.docker_config_dir),
+                        ("--docker-daemon-id-file", args.docker_daemon_id_file)):
+        if value is not None:
+            out += [flag, value]
+    return out
 
 
 def parse(argv):
@@ -223,7 +237,12 @@ def parse(argv):
     p.add_argument("evidence", type=Path)
     p.add_argument("image")
     p.add_argument("--deadline", type=int, help="seconds for the whole demo (default 300 / 180)")
-    p.add_argument("--docker", default="docker")
+    # The runner's endpoint options (TXE-9403), checked by the demo's own pin and passed to the runner.
+    p.add_argument("--docker-client", metavar="ABS")
+    p.add_argument("--docker-socket", metavar="PATH")
+    p.add_argument("--docker-config-dir", metavar="DIR")
+    p.add_argument("--docker-daemon-id-file", metavar="FILE")
+    p.add_argument("--docker-test-double", metavar="PATH", help="tests only (see the runner)")
     args = p.parse_args(argv)
     if args.deadline is None:
         args.deadline = 300 if args.step == "sandboxed" else 180
@@ -239,23 +258,23 @@ def main(argv) -> int:
     if args.deadline < 30:
         print("--deadline must be at least 30 seconds", file=sys.stderr)
         return 2
+    args.deadline_at = end
     try:
-        inspected = subprocess.run([args.docker, "image", "inspect", "--format", "{{json .Config.Volumes}}",
-                                    args.image], capture_output=True, text=True,
-                                   env=ms.docker_client_env(), timeout=min(60.0, (end - time.monotonic()) / 3))
+        endpoint = ms.pin_docker_endpoint(ms.endpoint_inputs(args, os.environ))
+        image = endpoint.image_config(args.image).run(timeout=min(60.0, (end - time.monotonic()) / 3))
+        ms.refuse_declared_volumes(args.image, image.volumes)
     except subprocess.TimeoutExpired:
         print("docker image inspect did not answer inside the deadline's preflight budget", file=sys.stderr)
         return 1
-    if inspected.returncode != 0:
-        print(f"image {args.image} is not present locally; this demonstration pulls nothing", file=sys.stderr)
-        return 2
-    try:
-        ms.refuse_declared_volumes(args.image, inspected.stdout)
+    except ms.Stopped as e:
+        print(f"stopped: {e}", file=sys.stderr)
+        return 1
     except ms.Refused as e:
-        print(f"refused: {e}", file=sys.stderr)
+        print(f"refused: {e}; this demonstration pulls nothing", file=sys.stderr)
         return 2
     args.evidence.mkdir(parents=True, exist_ok=True)
     demo = Demo(args, end)
+    demo.endpoint = endpoint
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, ms.stop_on_signal)
     ok = False
