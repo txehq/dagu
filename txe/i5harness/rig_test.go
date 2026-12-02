@@ -68,7 +68,7 @@ func newFakeRig(t *testing.T) fakeRig {
 		}
 	}
 	f.manifest = filepath.Join(dir, "manifest.json")
-	prompt, _ := json.Marshal(passingPrompt(sha(t, f.reviewer)))
+	prompt, _ := json.Marshal(passingPrompt(sha(t, f.reviewer), sha(t, f.worker)))
 	args := []string{"manifest", "--out", f.manifest, "--harness-dir", ".",
 		"--extra", "prompt=" + write(t, filepath.Join(dir, "records", "prompt.json"), string(prompt))}
 	for _, r := range records {
@@ -79,11 +79,12 @@ func newFakeRig(t *testing.T) fakeRig {
 	return f
 }
 
-// passingPrompt is a pin.py prompt record for a reviewer binary with sha256 rsha.
-func passingPrompt(rsha string) map[string]any {
+// passingPrompt is a pin.py prompt record (install_differs) for a reviewer binary
+// with sha256 rsha and the control C, the pinned W/C, with sha256 csha.
+func passingPrompt(rsha, csha string) map[string]any {
 	return map[string]any{"role": "prompt", "ok": true, "expected_rendered_sha256": "p-A",
 		"reviewer": map[string]any{"binary_sha256": rsha, "rendered_prompt_sha256": "p-A"},
-		"base":     map[string]any{"binary_sha256": "c", "rendered_prompt_sha256": "p-base"}}
+		"base":     map[string]any{"binary_sha256": csha, "rendered_prompt_sha256": "p-base"}}
 }
 
 func (f fakeRig) init(t *testing.T, override ...string) (string, int) {
@@ -283,4 +284,190 @@ func TestRigEntersTheKeyThroughThePty(t *testing.T) {
 	assert.NotRegexp(t, `json 'd\["key"\]'`, text, "the key is never read into the shell")
 	add := regexp.MustCompile(`(?s)ttykey\.py" --key-json "\$RIG/apikey\.json" --field key [^\n]*\\\n[^\n]*\\\n[^\n]*context add txe `)
 	assert.Regexp(t, add, text, "context add runs under ttykey.py")
+}
+
+// rigIn runs rig.sh from dir, so a relative argument resolves there.
+func rigIn(t *testing.T, dir string, args ...string) (string, int) {
+	t.Helper()
+	script, err := filepath.Abs("rig.sh")
+	require.NoError(t, err)
+	cmd := exec.Command("bash", append([]string{script}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "I5_PYTHON="+python(t))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit, string(out))
+		return string(out), exit.ExitCode()
+	}
+	return string(out), 0
+}
+
+// newReleaseRig is newFakeRig in a_in_release mode: H, R and W/C are copies of
+// one release binary under one receipt, C0 is a historical release's binary
+// under its own receipt, and pin.py manifest writes the release_identity block
+// against a repository whose release tag carries A's prompt.
+func newReleaseRig(t *testing.T) (fakeRig, string) {
+	t.Helper()
+	rel := releaseRepo(t)
+	dir := shortDir(t)
+	f := fakeRig{root: filepath.Join(dir, "rig"), profile: filepath.Join(dir, "profile"), claudeDir: filepath.Join(dir, "claude-bin")}
+	repo, err := filepath.Abs("../..")
+	require.NoError(t, err)
+	f.repo = repo
+	require.NoError(t, os.MkdirAll(f.profile, 0o700))
+	write(t, filepath.Join(f.claudeDir, "claude"), "#!/bin/sh\nexit 0\n")
+	require.NoError(t, os.Chmod(filepath.Join(f.claudeDir, "claude"), 0o755))
+	shas := map[string]string{}
+	var c0, records []string
+	for _, role := range []string{"H", "W/C", "R", "C0"} {
+		name := strings.ReplaceAll(role, "/", "")
+		body, tag, commit, version := "#!/bin/sh\necho release\n", "txe-v2.18.2-21", rel.c21, "2.18.2-txe.21"
+		if role == "C0" {
+			body, tag, commit, version = "#!/bin/sh\necho historical\n", "txe-v2.18.2-18", rel.c18, "2.18.2-txe.18"
+		}
+		bin := write(t, filepath.Join(dir, "bin", "dagu-"+name), body)
+		shas[role] = sha(t, bin)
+		rcpt := receipt(t, tag, commit, version, shas[role])
+		rec, _ := json.Marshal(map[string]any{"role": role, "path": bin, "sha256": shas[role], "commit_evidence": "receipt+tag",
+			"receipt": map[string]string{"path": rcpt, "sha256": sha(t, rcpt), "tag": tag, "commit": commit, "version": version}})
+		records = append(records, write(t, filepath.Join(dir, "records", name+".json"), string(rec)))
+		switch role {
+		case "H":
+			f.hub = bin
+		case "W/C":
+			f.worker = bin
+		case "R":
+			f.reviewer = bin
+		default:
+			c0 = append(c0, bin)
+		}
+	}
+	a := sha256Hex("A's prompt")
+	prompt, _ := json.Marshal(map[string]any{"role": "prompt", "ok": true, "mode": "a_in_release", "expected_rendered_sha256": a,
+		"reviewer": map[string]any{"binary_sha256": shas["R"], "rendered_prompt_sha256": a},
+		"worker":   map[string]any{"binary_sha256": shas["W/C"], "rendered_prompt_sha256": a},
+		"base":     map[string]any{"binary_sha256": shas["C0"], "rendered_prompt_sha256": sha256Hex("the base prompt")}})
+	f.manifest = filepath.Join(dir, "manifest.json")
+	args := []string{"manifest", "--out", f.manifest, "--harness-dir", ".", "--repo", rel.dir,
+		"--extra", "prompt=" + write(t, filepath.Join(dir, "records", "prompt.json"), string(prompt))}
+	for _, r := range records {
+		args = append(args, "--record", r)
+	}
+	out, code := tool(t, "pin.py", args...)
+	require.Equal(t, 0, code, out)
+	return f, c0[0]
+}
+
+// TXE-9486: a release that already carries A's prompt is pinned truthfully, and
+// init runs it with each binary in its own role.
+func TestRigInitReleaseModeSucceeds(t *testing.T) {
+	f, _ := newReleaseRig(t)
+	raw, err := os.ReadFile(f.manifest)
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(raw, &m))
+	ident := m["release_identity"].(map[string]any)
+	assert.Equal(t, "txe-v2.18.2-21", ident["release_tag"])
+	assert.Equal(t, "txe-v2.18.2-18", ident["control_tag"])
+	assert.Equal(t, "receipt+tag", ident["commit_evidence"])
+
+	out, code := f.init(t)
+	require.Equal(t, 0, code, out)
+	assert.Contains(t, out, "PREFLIGHT OK (a_in_release)")
+	assert.Contains(t, out, "hub=H, worker/CLI=W/C, reviewer=R")
+	link, err := os.Readlink(filepath.Join(f.root, "machine-home", "bin", "dagu"))
+	require.NoError(t, err)
+	assert.Equal(t, f.worker, link, "the machine CLI is the pinned W/C binary")
+}
+
+// The manifest step refuses a release identity the receipts and the repository do not support.
+func TestPinManifestReleaseIdentity(t *testing.T) {
+	rel := releaseRepo(t)
+	dir := t.TempDir()
+	a := sha256Hex("A's prompt")
+	build := func(c0Commit, workerSha string) (string, int) {
+		var args []string
+		shas := map[string]string{}
+		for _, role := range []string{"H", "W/C", "R", "C0"} {
+			name := strings.ReplaceAll(role, "/", "")
+			commit, body, tag := rel.c21, "release", "txe-v2.18.2-21"
+			if role == "C0" {
+				commit, body, tag = c0Commit, "historical", "txe-v2.18.2-18"
+			}
+			bin := write(t, filepath.Join(dir, "bin", "dagu-"+name), body)
+			shas[role] = sha(t, bin)
+			rec, _ := json.Marshal(map[string]any{"role": role, "path": bin, "sha256": shas[role],
+				"receipt": map[string]string{"commit": commit, "tag": tag, "version": "v"}})
+			args = append(args, "--record", write(t, filepath.Join(t.TempDir(), name+".json"), string(rec)))
+		}
+		if workerSha == "" {
+			workerSha = shas["W/C"]
+		}
+		prompt, _ := json.Marshal(map[string]any{"ok": true, "mode": "a_in_release", "expected_rendered_sha256": a,
+			"reviewer": map[string]any{"binary_sha256": shas["R"]}, "worker": map[string]any{"binary_sha256": workerSha},
+			"base": map[string]any{"binary_sha256": shas["C0"]}})
+		out := filepath.Join(t.TempDir(), "manifest.json")
+		return tool(t, "pin.py", append([]string{"manifest", "--out", out, "--harness-dir", ".", "--repo", rel.dir,
+			"--extra", "prompt=" + write(t, filepath.Join(t.TempDir(), "prompt.json"), string(prompt))}, args...)...)
+	}
+	out, code := build(rel.c18, "")
+	require.Equal(t, 0, code, out)
+	out, code = build(rel.c21, "")
+	assert.NotEqual(t, 0, code, out)
+	assert.Contains(t, out, "C0's commit is the release commit")
+	out, code = build(rel.c18, "0000")
+	assert.NotEqual(t, 0, code, out)
+	assert.Contains(t, out, "the prompt record's worker is not the W/C record's binary")
+}
+
+// TXE-9486: each runtime argument is the manifest's binary for its own role; a
+// pinned binary in another role, or the render-only control C0, is refused.
+func TestRigInitRejectsSwappedRoles(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flag string
+		bin  func(f fakeRig) string
+		role string
+	}{
+		"the reviewer as worker": {"--worker-bin", func(f fakeRig) string { return f.reviewer }, "W/C"},
+		"the worker as hub":      {"--hub-bin", func(f fakeRig) string { return f.worker }, "H"},
+		"the hub as reviewer":    {"--reviewer-bin", func(f fakeRig) string { return f.hub }, "R"},
+	} {
+		f := newFakeRig(t) // a fresh rig each: an accepted swap must not mask the next case
+		out, code := f.init(t, tc.flag, tc.bin(f))
+		assert.NotEqual(t, 0, code, name)
+		assert.Contains(t, out, tc.flag+" "+tc.bin(f)+" is not the manifest's "+tc.role, name)
+		assert.NoDirExists(t, f.root, "%s: nothing is created", name)
+	}
+
+	rf, c0 := newReleaseRig(t)
+	out, code := rf.init(t, "--worker-bin", c0)
+	assert.NotEqual(t, 0, code)
+	assert.Contains(t, out, "--worker-bin "+c0+" is not the manifest's W/C")
+	assert.Contains(t, out, "--worker-bin is the historical control C0, which never runs")
+	assert.NoDirExists(t, rf.root)
+}
+
+// TXE-9486: rig.sh links the machine CLI to --worker-bin as given, so a relative
+// path that names the right pinned file is refused, not normalised.
+func TestRigInitRejectsRelativeRuntimePaths(t *testing.T) {
+	f := newFakeRig(t)
+	dir := filepath.Dir(f.root)
+	for flag, bin := range map[string]string{"--worker-bin": f.worker, "--hub-bin": f.hub, "--reviewer-bin": f.reviewer} {
+		rel, err := filepath.Rel(dir, bin)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(dir, rel))
+		opts := map[string]string{"--rig": f.root, "--manifest": f.manifest, "--hub-bin": f.hub, "--worker-bin": f.worker,
+			"--reviewer-bin": f.reviewer, "--profile": f.profile, "--claude-bin-dir": f.claudeDir, "--repo": f.repo}
+		opts[flag] = rel
+		args := []string{"init"}
+		for k, v := range opts {
+			args = append(args, k, v)
+		}
+		out, code := rigIn(t, dir, args...)
+		assert.NotEqual(t, 0, code, flag)
+		assert.Contains(t, out, rel+" is not an absolute path", flag)
+		assert.NoFileExists(t, filepath.Join(f.root, "machine-home", "bin", "dagu"), flag)
+		assert.NoDirExists(t, f.root, flag)
+	}
 }

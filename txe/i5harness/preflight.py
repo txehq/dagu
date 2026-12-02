@@ -22,6 +22,7 @@ state: it reads files, lsof output and the local port table only.
   logs     --forbid PORT[,..] FILE..
   ports    --free PORT[,..]
   pins     --manifest F
+  roles    --manifest F --hub-bin H --worker-bin W --reviewer-bin R
   prompt   --manifest F --reviewer-bin R
 """
 
@@ -262,8 +263,80 @@ def cmd_pins(a):
     return 0
 
 
+def cmd_roles(a):
+    """--hub-bin is H, --worker-bin is W/C, --reviewer-bin is R: the argument AS GIVEN equals the manifest's pinned
+    path for that role, and its bytes hash to that pin. No runtime argument may be the C0 pin (path or bytes)."""
+    m = json.load(open(a.manifest))
+    bins, errs = m.get("binaries", {}), []
+    pinned_paths = {v.get("path") for v in bins.values() if isinstance(v, dict)}
+    for flag, role, path in (("--hub-bin", "H", a.hub_bin), ("--worker-bin", "W/C", a.worker_bin),
+                             ("--reviewer-bin", "R", a.reviewer_bin)):
+        # No abspath() normalisation: rig.sh links the argument as given.
+        if not os.path.isabs(path):
+            errs.append(f"{flag} {path} is not an absolute path")
+            continue
+        if path not in pinned_paths:
+            errs.append(f"{path} is not a binary the manifest pins")
+            continue
+        pin = bins.get(role)
+        if not isinstance(pin, dict):
+            errs.append(f"{flag}: the manifest pins no {role}")
+            continue
+        if path != pin.get("path"):
+            errs.append(f"{flag} {path} is not the manifest's {role} ({pin.get('path')})")
+        elif sha256(path) != pin.get("sha256"):
+            errs.append(f"{flag} {path} does not hash to the manifest's {role}")
+        c0 = bins.get("C0")
+        if isinstance(c0, dict) and (path == c0.get("path") or sha256(path) == c0.get("sha256")):
+            errs.append(f"{flag} is the historical control C0, which never runs")
+    if errs:
+        return fail(errs)
+    print("PREFLIGHT OK: hub=H, worker/CLI=W/C, reviewer=R; C0 not used at runtime")
+    return 0
+
+
+def release_identity_errors(m, r):
+    """a_in_release: the manifest's release_identity block (pin.py manifest) agrees with the records and pins
+    in the same manifest. Offline: no git call at init."""
+    ident = m.get("release_identity")
+    if not isinstance(ident, dict):
+        return ["a_in_release: the manifest has no release_identity block"]
+    errs, bins, by_role = [], m.get("binaries", {}), {}
+    for x in (m.get("records") or {}).values():
+        if isinstance(x, dict) and x.get("role") in ("H", "R", "W/C", "C0"):
+            by_role[x["role"]] = x
+    receipts = {}
+    for role in ("H", "R", "W/C", "C0"):
+        pin = (bins.get(role) or {}).get("sha256")
+        if not pin or (ident.get("binaries") or {}).get(role) != pin:
+            errs.append(f"a_in_release: release_identity's {role} is not the manifest's pinned {role}")
+        rc = (by_role.get(role) or {}).get("receipt")
+        if not isinstance(rc, dict) or (by_role.get(role) or {}).get("sha256") != pin:
+            errs.append(f"a_in_release: the manifest's {role} record carries no receipt for its pin")
+        else:
+            receipts[role] = rc
+    release = ident.get("release_commit")
+    for role in ("H", "R", "W/C"):
+        if role in receipts and receipts[role].get("commit") != release:
+            errs.append(f"a_in_release: the {role} receipt's commit is not the release commit")
+    if "C0" in receipts and receipts["C0"].get("commit") != ident.get("control_commit"):
+        errs.append("a_in_release: the C0 receipt's commit is not the control commit")
+    if not release or ident.get("control_commit") == release:
+        errs.append("a_in_release: C0's commit is the release commit")
+    if ident.get("release_prompt_sha256") != r:
+        errs.append("a_in_release: the release commit's prompt is not the pinned one")
+    if ident.get("control_prompt_sha256") in (None, r):
+        errs.append("a_in_release: C0's commit carries the pinned prompt")
+    if ident.get("commit_evidence") not in ("receipt+tag", "vcs+receipt+tag"):
+        errs.append("a_in_release: release_identity states no commit evidence")
+    return errs
+
+
 def cmd_prompt(a):
-    """The manifest's prompt record (pin.py prompt) is a pass for this exact R."""
+    """The manifest's prompt record (pin.py prompt) is a pass for this exact R, bound to the manifest's pins:
+    install_differs: the control C is the manifest's W/C;
+    a_in_release:    the worker W is the manifest's W/C and renders the pinned prompt too, the control is the
+                     manifest's C0, and the release_identity block holds. A comparison of rendered text only."""
     m = json.load(open(a.manifest))
     rec = m.get("prompt")
     if not isinstance(rec, dict):
@@ -275,17 +348,37 @@ def cmd_prompt(a):
     got = sha256(a.reviewer_bin)
     if want != got:
         errs.append(f"the prompt record was made for reviewer sha256 {str(want)[:12]}, not {got[:12]}")
-    pinned = (m.get("binaries", {}).get("R") or {}).get("sha256")
+    bins = m.get("binaries", {})
+    pinned = (bins.get("R") or {}).get("sha256")
     if pinned != got:
         errs.append(f"the manifest pins R at {str(pinned)[:12]}, not {got[:12]}")
     r = (rec.get("reviewer") or {}).get("rendered_prompt_sha256")
     if not r or r != rec.get("expected_rendered_sha256"):
         errs.append("R's rendered prompt is not the pinned one")
-    if (rec.get("base") or {}).get("rendered_prompt_sha256") == r:
+    base = rec.get("base") or {}
+    if base.get("rendered_prompt_sha256") == r:
         errs.append("C renders the same prompt as R, so the install binary is not shown to matter")
+    mode = rec.get("mode", "install_differs")
+    # An absent pin never matches: None == None is not a binding.
+    wc_pin = (bins.get("W/C") or {}).get("sha256") or "(no W/C pin)"
+    if mode == "a_in_release":
+        w = rec.get("worker") or {}
+        if w.get("binary_sha256") != wc_pin:
+            errs.append("a_in_release: the prompt record's worker is not the manifest's W/C")
+        if w.get("rendered_prompt_sha256") != r:
+            errs.append("a_in_release: the release worker W does not render the pinned prompt")
+        if base.get("binary_sha256") != ((bins.get("C0") or {}).get("sha256") or "(no C0 pin)"):
+            errs.append("a_in_release: the control is not the manifest's pinned C0")
+        errs += release_identity_errors(m, r)
+    elif mode != "install_differs":
+        errs.append(f"unknown prompt mode {mode!r}")
+    elif base.get("binary_sha256") != wc_pin:
+        errs.append("install_differs: the control C is not the manifest's W/C")
     if errs:
         return fail(errs)
-    print(f"PREFLIGHT OK: R renders the pinned prompt {r[:12]}; C does not")
+    print(f"PREFLIGHT OK ({mode}): R renders the pinned prompt {r[:12]}; "
+          + ("W renders it too; the historical control C0 does not (text comparison, not causal proof)"
+             if mode == "a_in_release" else "C does not"))
     return 0
 
 
@@ -318,9 +411,15 @@ def main(argv):
     c.add_argument("--reviewer-bin", required=True)
     c = sub.add_parser("pins")
     c.add_argument("--manifest", required=True)
+    c = sub.add_parser("roles")
+    c.add_argument("--manifest", required=True)
+    c.add_argument("--hub-bin", required=True)
+    c.add_argument("--worker-bin", required=True)
+    c.add_argument("--reviewer-bin", required=True)
     a = p.parse_args(argv)
     fn = {"config": cmd_config, "hub-log": cmd_hub_log, "registry": cmd_registry, "conns": cmd_conns,
-          "logs": cmd_logs, "ports": cmd_ports, "pins": cmd_pins, "prompt": cmd_prompt}[a.cmd]
+          "logs": cmd_logs, "ports": cmd_ports, "pins": cmd_pins, "roles": cmd_roles,
+          "prompt": cmd_prompt}[a.cmd]
     try:
         return fn(a)
     except (Failed, OSError, ValueError) as err:
