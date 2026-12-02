@@ -694,3 +694,38 @@ func TestOutcomesCopyKeepsWholeRunNumber(t *testing.T) {
 	require.NoError(t, err, string(out)+stderr.String())
 	assert.Equal(t, "100.json 100-m\n1000.json 1000-m\n1001.json 1001-m--again-\n100.json 1000.json 1001.json\n", string(out))
 }
+
+// readIDListFlagsProg loads the runner as a module and calls read_id_list on argv[2] with os.open
+// replaced by a recorder, then prints how many times that path was opened, whether the flags of the
+// first open include O_CLOEXEC, and the ids read.
+const readIDListFlagsProg = `
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("ms", sys.argv[1])
+ms = importlib.util.module_from_spec(spec); sys.modules["ms"] = ms; spec.loader.exec_module(ms)
+target, seen, real = sys.argv[2], [], os.open
+def recorder(path, flags, *a, **k):
+    if str(path) == target:
+        seen.append(flags)
+    return real(path, flags, *a, **k)
+os.open = recorder
+try:
+    ids, _ = ms.read_id_list(Path(target), "--expect-tests")
+finally:
+    os.open = real
+print(len(seen), bool(seen) and bool(seen[0] & os.O_CLOEXEC), ",".join(ids))
+`
+
+// TXE-9626: read_id_list names O_CLOEXEC in its open, as read_outcomes does. Since PEP 446 a
+// descriptor from os.open is non-inheritable anyway, so this cannot be seen in behaviour: the test
+// records the flags the runner passes.
+func TestReadIDListOpensCloseOnExec(t *testing.T) {
+	ids := filepath.Join(t.TempDir(), "ids.json")
+	require.NoError(t, os.WriteFile(ids, []byte(`["subject.Guard.test_guard"]`), 0o644))
+	cmd := exec.Command(python(t), "-I", "-B", "-c", readIDListFlagsProg, script(t, "mutate-sandboxed.py"), ids)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	require.NoError(t, err, string(out)+stderr.String())
+	assert.Equal(t, "1 True subject.Guard.test_guard\n", string(out), "read_id_list opens its file once, with O_CLOEXEC")
+}
