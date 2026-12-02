@@ -48,7 +48,7 @@ Everything lives under `~/.local/share/txe-dagu`, outside every git worktree.
 | `packages/` | job packages (written by the CLI, TXE-3408) | kept |
 | `outputs/` | job outputs and deliverables, `outputs/<job id>/` | kept |
 | `receipts/`, `client/`, `skill/` | registration receipts, the CLI's context store with its API key, the shared skill (all owned by the CLI, TXE-3408) | kept |
-| `tunnel/kubeconfig`, `tunnel/kubeconfig.expires` | the tunnel's ServiceAccount token, bound to Secret `dagu/dagu-tunnel-binding-<utc>` (TXE-9528), mode 0600, and its expiry | renewed by `tunnel-credential.sh` |
+| `tunnel/kubeconfig`, `tunnel/kubeconfig.expires` | the tunnel's ServiceAccount token, bound to Secret `dagu/dagu-tunnel-binding-<utc>-<8 hex>` (TXE-9528), mode 0600, and its expiry | renewed by `tunnel-credential.sh` |
 | `tunnel/kubeconfig.bak-<UTC>`, `tunnel/kubeconfig.expires.bak-<UTC>` | what each renewal replaced, mode 0600; once the renewal proved the previous token revoked, that token is dead | kept; yours to remove once the new credential works |
 | `tunnel/tunnel-supervise.py`, `tunnel/supervise-state.json` | the tunnel supervisor, and the times it replaced the forward in the last hour | the script is replaced by each install |
 | `worker-credential.json`, `worker-credential.json.lock` | the worker's machine credential, mode 0600, and the lock the worker holds while renewing it | written by `dagu txe enrol`; the worker, and a job step presenting the credential, rewrite it when the provider rotates the refresh token. Every write, failed ones included, logs one `txe.machine_credential.write` event in the writing process's log (the worker's in `logs/`, a step's in its run log): the writer, the operation, the outcome, the time, the pid and the machine, never a token |
@@ -111,7 +111,7 @@ rollback command. No token is printed, old or new.
 
 #### Bound to its own Secret, so one token can be revoked (TXE-9528)
 
-Each run creates an empty Opaque Secret, `dagu/dagu-tunnel-binding-<utc>`, labelled
+Each run creates an empty Opaque Secret, `dagu/dagu-tunnel-binding-<utc>-<8 hex>`, labelled
 `txe.dev/dagu-tunnel-binding=true`, and asks for the token bound to it
 (`kubectl create token dagu-tunnel --bound-object-kind Secret --bound-object-name … --bound-object-uid …`).
 The Secret holds no data. The API server accepts the token only while that Secret, with that UID,
@@ -119,7 +119,10 @@ exists, so **deleting the Secret revokes that one token and no other**. A token 
 (every token minted before this change) can be revoked only by recreating the ServiceAccount, which
 kills every token it has (TXE-9524). The script refuses a token whose claims do not name its own
 Secret, by name, UID and namespace, before it writes anything. Any run that does not leave its token
-in place deletes the Secret it made. The Secret is created and deleted through your context, the
+in place deletes the Secret it made. Every delete the script makes carries the Secret's UID as a
+precondition (`DeleteOptions.preconditions.uid`), so it removes only the Secret whose UID it was
+given and never another of the same name; the name also carries 8 random hex digits, because the
+renewal lock is per machine. The Secret is created and deleted through your context, the
 same one that already asks for the token (only `txe:cluster-admins` may); the `dagu-tunnel` Role
 is unchanged, and txehq/txe `kubernetes/dagu` still declares no Secret, because these are made at
 run time.
@@ -154,7 +157,7 @@ tunnel with no working credential until the script runs again):
 ```sh
 kubectl --context <ctx> -n dagu get secrets -l txe.dev/dagu-tunnel-binding=true   # the newest is the current token's
 kubectl --kubeconfig ~/.local/share/txe-dagu/tunnel/kubeconfig auth whoami; echo rc=$?            # before: the username, rc=0
-kubectl --context <ctx> -n dagu delete secret dagu-tunnel-binding-<utc>
+kubectl --context <ctx> -n dagu delete secret dagu-tunnel-binding-<utc>-<8 hex>
 kubectl --kubeconfig ~/.local/share/txe-dagu/tunnel/kubeconfig auth whoami; echo rc=$?            # after: "(Unauthorized)", rc=1
 ```
 

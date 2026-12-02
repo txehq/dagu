@@ -22,7 +22,7 @@
 #   4. kube-system's UID equals the contract's;                    your context
 #   5. svc/dagu has at least one ready endpoint, so a hub is there; your context
 # Then your context creates the token's binding object, an empty Opaque Secret
-# dagu/dagu-tunnel-binding-<UTC> that holds no data, and asks the API server for a
+# dagu/dagu-tunnel-binding-<utc>-<8 hex> that holds no data, and asks the API server for a
 # token for ServiceAccount dagu/dagu-tunnel BOUND to that Secret (TokenRequest,
 # --bound-object-kind Secret, its name and UID). The API server accepts such a token
 # only while that Secret, with that UID, exists, so deleting the Secret revokes this
@@ -129,7 +129,20 @@ umask 077
 mkdir -p "$TXE_DAGU_HOME/tunnel"
 out="$TXE_DAGU_HOME/tunnel/kubeconfig"
 lock="$TXE_DAGU_HOME/tunnel/renew.lock"
-made_bak=() cand="" locked=0 changed=0 swapped=0 restored=0 binding=""
+made_bak=() cand="" locked=0 changed=0 swapped=0 restored=0 binding="" binding_uid=""
+# delete_owned NAME UID: delete Secret NAME only if its UID is still UID, in one request
+# (DeleteOptions preconditions), so a Secret of the same name that another run or
+# machine made is never touched. The body file is this function's own mktemp.
+delete_owned() {
+  local body rc=0
+  body="$(mktemp "$TXE_DAGU_HOME/tunnel/delete.XXXXXX")" || return 1
+  printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"}}' "$2" >"$body" || rc=1
+  if [ "$rc" = 0 ]; then
+    kubectl --context "$ctx" delete --raw "/api/v1/namespaces/$TXE_DAGU_NAMESPACE/secrets/$1" -f "$body" >/dev/null || rc=$?
+  fi
+  rm -f "$body"
+  return "$rc"
+}
 # put_back FILE COPY HAD: FILE as it was before the swap: COPY's bytes when there was a
 # FILE (HAD=1), or no FILE at all. The copy itself is kept.
 put_back() {
@@ -162,14 +175,22 @@ cleanup() {
     fi
   fi
   # This run's binding Secret, when its token is not the one in place: deleting it
-  # revokes a token nobody uses. It stays when a failed swap could not put the previous
-  # files back, because the live kubeconfig may then hold that token.
-  if [ -n "$binding" ] && [ "$swapped" = 0 ] && { [ "$changed" = 0 ] || [ "$restored" = 1 ]; }; then
-    if kubectl --context "$ctx" -n "$TXE_DAGU_NAMESPACE" delete secret "$binding" --ignore-not-found >/dev/null 2>&1; then
-      printf 'txe-dagu: deleted this run'\''s binding Secret %s/%s\n' "$TXE_DAGU_NAMESPACE" "$binding" >&2
-    else
-      printf 'txe-dagu: could not delete this run'\''s binding Secret %s/%s; delete it: kubectl --context %s -n %s delete secret %s\n' \
-        "$TXE_DAGU_NAMESPACE" "$binding" "$(shell_word "$ctx")" "$TXE_DAGU_NAMESPACE" "$binding" >&2
+  # revokes a token nobody uses. Only a Secret whose UID this run was given is deleted,
+  # and only with that UID as a precondition: a create that failed (AlreadyExists: a
+  # Secret of that name is someone else's) deletes nothing. It stays when a failed swap
+  # could not put the previous files back, because the live kubeconfig may then hold
+  # that token.
+  if [ "$swapped" = 0 ] && { [ "$changed" = 0 ] || [ "$restored" = 1 ]; }; then
+    if [ -n "$binding_uid" ]; then
+      if delete_owned "$binding" "$binding_uid"; then
+        printf 'txe-dagu: deleted this run'\''s binding Secret %s/%s (UID %s)\n' "$TXE_DAGU_NAMESPACE" "$binding" "$binding_uid" >&2
+      else
+        printf 'txe-dagu: could not delete this run'\''s binding Secret %s/%s (UID %s); check its UID, then delete it: kubectl --context %s -n %s delete secret %s\n' \
+          "$TXE_DAGU_NAMESPACE" "$binding" "$binding_uid" "$(shell_word "$ctx")" "$TXE_DAGU_NAMESPACE" "$binding" >&2
+      fi
+    elif [ -n "$binding" ]; then
+      printf 'txe-dagu: this run has no UID for Secret %s/%s, so it deleted nothing; if that Secret carries this run'\''s creation time and no token uses it, delete it by hand\n' \
+        "$TXE_DAGU_NAMESPACE" "$binding" >&2
     fi
   fi
   [ "$locked" = 0 ] || rmdir "$lock"
@@ -192,9 +213,13 @@ cand="$(mktemp "$out.XXXXXX")"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 
 # Your context: the binding object. It holds no data; its only use is that the token
-# minted for it dies when it is deleted. Its name is set before the create, so the
-# exit cleanup deletes it even when the create was accepted and kubectl then failed.
-binding="$binding_prefix$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')"
+# minted for it dies when it is deleted. The name carries 32 random bits beside the
+# stamp: the lock is this machine's only, and two machines may renew in one second.
+# The exit cleanup deletes it only by the UID the create returned; a create that
+# kubectl reports as failed leaves no UID, and the cleanup names the Secret instead.
+rand="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+[ "${#rand}" = 8 ] || die "could not read 4 random bytes for the binding Secret's name; nothing replaced"
+binding="$binding_prefix$(printf '%s' "$stamp" | tr '[:upper:]' '[:lower:]')-$rand"
 binding_uid="$(printf '{"apiVersion":"v1","kind":"Secret","type":"Opaque","metadata":{"name":"%s","namespace":"%s","labels":{"app.kubernetes.io/name":"dagu","app.kubernetes.io/part-of":"txe","txe.dev/dagu-tunnel-binding":"true"},"annotations":{"txe.dev/purpose":"binds one dagu-tunnel token; deleting this Secret revokes that token (TXE-9528)"}}}' \
   "$binding" "$TXE_DAGU_NAMESPACE" \
   | kubectl --context "$ctx" create -f - -o jsonpath='{.metadata.uid}')" \
@@ -382,7 +407,7 @@ elif [ "$live_uid" != "$prev_uid" ]; then
     "$TXE_DAGU_NAMESPACE" "$prev_name" "$live_uid" "$prev_uid" >&2
   exit 3
 else
-  kubectl --context "$ctx" -n "$TXE_DAGU_NAMESPACE" delete secret "$prev_name" --wait=true >/dev/null \
+  delete_owned "$prev_name" "$prev_uid" \
     || { printf 'txe-dagu: the new credential is in place; could not delete the previous binding Secret; revoke by hand: %s\n' "$revoke_cmd" >&2; exit 3; }
   printf 'revoke   deleted Secret %s/%s (UID %s), the previous token'\''s binding\n' "$TXE_DAGU_NAMESPACE" "$prev_name" "$prev_uid"
 fi

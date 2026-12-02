@@ -125,6 +125,7 @@ func newTCRig(t *testing.T) tcRig {
 	r.set(t, "can-i-secrets", "no")
 	r.set(t, "get-url", tcOrigin)
 	r.set(t, "remote-path", r.remote)
+	r.set(t, "rand", " a1 b2 c3 d4\n")
 	// The fake answers each call the script makes and records its argv. It fails
 	// loudly on anything else. A file fail-<read> makes that read print its usual
 	// answer and still exit 1, as a kubectl that half-fails would. Without --raw,
@@ -168,9 +169,11 @@ case "$a" in
     name="$(printf '%s' "$m" | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4)"
     printf '%s' "$m" >"$s/manifest-$name"
     [ ! -e "$s/fail-binding-create" ] || { echo "Error from server (Forbidden): secrets is forbidden" >&2; exit 1; }
-    [ ! -e "$s/secrets/$name" ] || { echo "Error from server (AlreadyExists)" >&2; exit 1; }
+    [ ! -e "$s/secrets/$name" ] || { echo "Error from server (AlreadyExists): secrets \"$name\" already exists" >&2; exit 1; }
     uid="uid-$name"
     printf '%s' "$uid" >"$s/secrets/$name"
+    # The create was accepted, then kubectl failed: the Secret exists, no UID came back.
+    [ ! -e "$s/fail-binding-create-after" ] || { echo "error: unexpected EOF" >&2; exit 1; }
     printf '%s' "$uid" ;;
   "--context $ctx -n dagu create token dagu-tunnel --duration "*)
     [ ! -e "$s/fail-token" ] || { echo "error: failed to create token" >&2; exit 1; }
@@ -201,11 +204,17 @@ case "$a" in
   "--context $ctx -n dagu get secret "*" --ignore-not-found -o jsonpath={.metadata.uid}")
     name="$(printf '%s' "$a" | cut -d' ' -f7)"
     if [ -e "$s/secrets/$name" ]; then cat "$s/secrets/$name"; fi ;;
-  "--context $ctx -n dagu delete secret "*)
+  "--context $ctx delete --raw /api/v1/namespaces/dagu/secrets/"*" -f "*)
+    # A delete with DeleteOptions preconditions: it removes the Secret only when its UID
+    # is the precondition's, as the API server does (409 Conflict otherwise).
     [ ! -e "$s/fail-delete" ] || { echo "error: delete failed" >&2; exit 1; }
-    name="$(printf '%s' "$a" | cut -d' ' -f7)"
-    if [ -e "$s/secrets/$name" ]; then rm -f "$s/secrets/$name"
-    elif [ "${a% --ignore-not-found}" = "$a" ]; then echo "Error from server (NotFound)" >&2; exit 1; fi ;;
+    name="${5##*/}"
+    want="$(sed -n 's/.*"preconditions":{"uid":"\([^"]*\)"}.*/\1/p' "$7")"
+    printf '%s %s\n' "$name" "$want" >>"$s/raw-deletes"
+    [ -n "$want" ] || { echo "fake kubectl: delete without a UID precondition" >&2; exit 98; }
+    [ -e "$s/secrets/$name" ] || { echo "Error from server (NotFound)" >&2; exit 1; }
+    [ "$(cat "$s/secrets/$name")" = "$want" ] || { echo "Error from server (Conflict): Precondition failed: UID in precondition: $want" >&2; exit 1; }
+    rm -f "$s/secrets/$name" ;;
   "--kubeconfig "*" -n dagu auth can-i create pods --subresource=portforward") echo yes ;;
   "--kubeconfig "*" -n dagu auth can-i get secrets")
     case "$(cat "$s/can-i-secrets")" in
@@ -230,9 +239,16 @@ esac
 	require.NoError(t, err)
 	realDate, err := exec.LookPath("date")
 	require.NoError(t, err)
+	realOd, err := exec.LookPath("od")
+	require.NoError(t, err)
 	wrappers := map[string]string{
 		// The run's UTC stamp is date-stamp when that exists, so a test can run the
 		// script twice in one second.
+		// The binding name's random part is rand when that exists.
+		"od": `#!/usr/bin/env bash
+if [ "$*" = "-An -N4 -tx1 /dev/urandom" ] && [ -e "$FAKE_KUBECTL_STATE/rand" ]; then cat "$FAKE_KUBECTL_STATE/rand"; exit 0; fi
+exec ` + realOd + ` "$@"
+`,
 		"date": `#!/usr/bin/env bash
 if [ "$*" = "-u +%Y%m%dT%H%M%SZ" ] && [ -e "$FAKE_KUBECTL_STATE/date-stamp" ]; then cat "$FAKE_KUBECTL_STATE/date-stamp"; exit 0; fi
 exec ` + realDate + ` "$@"
@@ -287,6 +303,7 @@ exec ` + realCp + ` "$@"
 
 func (r tcRig) set(t *testing.T, name, value string) {
 	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(r.dir, name)), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(r.dir, name), []byte(value), 0o600))
 }
 
@@ -1009,7 +1026,7 @@ func TestTunnelCredentialMintsABoundToken(t *testing.T) {
 	r.set(t, "date-stamp", "20261202T134000Z")
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.NoError(t, err, out)
-	const name = "dagu-tunnel-binding-20261202t134000z"
+	const name = "dagu-tunnel-binding-20261202t134000z-a1b2c3d4"
 
 	calls := r.calls(t)
 	assert.Contains(t, calls, "--context txe-staging -n dagu create token dagu-tunnel --duration 336h "+
@@ -1042,7 +1059,7 @@ func TestTunnelCredentialMintsABoundToken(t *testing.T) {
 // name none at all, is refused before anything is written, and the run deletes the
 // binding Secret it made.
 func TestTunnelCredentialRefusesATokenNotBoundToItsSecret(t *testing.T) {
-	const name = "dagu-tunnel-binding-20261202t134000z"
+	const name = "dagu-tunnel-binding-20261202t134000z-a1b2c3d4"
 	for label, claims := range map[string]string{
 		"unbound":         `{"exp":1893456000,"sub":"system:serviceaccount:dagu:dagu-tunnel"}`,
 		"other secret":    `{"exp":1893456000,"kubernetes.io":{"namespace":"dagu","secret":{"name":"other","uid":"uid-` + name + `"}}}`,
@@ -1085,8 +1102,8 @@ func TestTunnelCredentialRefusalDeletesItsBinding(t *testing.T) {
 
 // The binding Secrets of tcRotate's first and second runs.
 const (
-	tcFirstBinding  = "dagu-tunnel-binding-20261202t134000z"
-	tcSecondBinding = "dagu-tunnel-binding-20261202t134100z"
+	tcFirstBinding  = "dagu-tunnel-binding-20261202t134000z-a1b2c3d4"
+	tcSecondBinding = "dagu-tunnel-binding-20261202t134100z-a1b2c3d4"
 )
 
 // tcRotate mints a first credential (stamp 1), then rotates it (stamp 2), with extra
@@ -1117,7 +1134,7 @@ func TestTunnelCredentialRotationRevokesThePreviousToken(t *testing.T) {
 
 	// The order: swap, then delete, then the 401 proof against the backup.
 	calls := r.calls(t)
-	del := strings.Index(calls, "delete secret "+first)
+	del := strings.Index(calls, "delete --raw /api/v1/namespaces/dagu/secrets/"+first+" ")
 	require.GreaterOrEqual(t, del, 0, calls)
 	assert.Less(t, strings.LastIndex(calls, "create token"), del)
 	assert.Greater(t, strings.LastIndex(calls, "auth whoami"), del)
@@ -1136,7 +1153,7 @@ func TestTunnelCredentialRevocationProofNeeds401(t *testing.T) {
 			r.set(t, "date-stamp", "20261202T134000Z")
 			out, err := r.run(t, nil, "--expect-server", tcServer)
 			require.NoError(t, err, out)
-			first := "dagu-tunnel-binding-20261202t134000z"
+			first := "dagu-tunnel-binding-20261202t134000z-a1b2c3d4"
 			// The previous token answers before the delete, then the given way after it.
 			fake := filepath.Join(r.bin, "kubectl")
 			b, err := os.ReadFile(fake)
@@ -1153,7 +1170,7 @@ func TestTunnelCredentialRevocationProofNeeds401(t *testing.T) {
 			assert.Equal(t, 3, ee.ExitCode(), out)
 			assert.Contains(t, out, "revocation is NOT proven: the API server answered it with "+
 				map[string]string{"ok": "ok", "403": "forbidden", "network": "network", "timeout": "timeout"}[answer]+", not 401 Unauthorized")
-			assert.Equal(t, "dagu-tunnel-binding-20261202t134100z",
+			assert.Equal(t, "dagu-tunnel-binding-20261202t134100z-a1b2c3d4",
 				tcBoundName(t, r.kubeconfig()))
 		})
 	}
@@ -1163,7 +1180,7 @@ func TestTunnelCredentialRevocationProofNeeds401(t *testing.T) {
 // 401 afterwards cannot show that the delete revoked it.
 func TestTunnelCredentialRevocationNeedsALiveBaseline(t *testing.T) {
 	r := newTCRig(t)
-	r.set(t, "whoami-dagu-tunnel-binding-20261202t134000z", "401")
+	r.set(t, "whoami-dagu-tunnel-binding-20261202t134000z-a1b2c3d4", "401")
 	out, err := tcRotate(t, r, nil)
 	require.NoError(t, err, out)
 	assert.Contains(t, out, "previous token was already refused before revocation (unauthorized)")
@@ -1177,7 +1194,7 @@ func TestTunnelCredentialKeepPrevious(t *testing.T) {
 	require.NoError(t, err, out)
 	first, second := tcFirstBinding, tcSecondBinding
 	assert.ElementsMatch(t, []string{first, second}, r.tcSecrets(t))
-	assert.NotContains(t, r.calls(t), "delete secret")
+	assert.NotContains(t, r.calls(t), "delete --raw")
 	assert.Contains(t, out, "revoke it with: kubectl --context txe-staging -n dagu delete secret "+first)
 	assert.Regexp(t, `(?m)^rollback mv -f `, out)
 }
@@ -1189,7 +1206,7 @@ func TestTunnelCredentialRevocationChecksTheBindingUID(t *testing.T) {
 	r.set(t, "date-stamp", "20261202T134000Z")
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.NoError(t, err, out)
-	first := "dagu-tunnel-binding-20261202t134000z"
+	first := "dagu-tunnel-binding-20261202t134000z-a1b2c3d4"
 	r.set(t, filepath.Join("secrets", first), "uid-recreated")
 	r.set(t, "date-stamp", "20261202T134100Z")
 	out, err = r.run(t, []string{"TXE_DAGU_REVOKE_WAIT=0"}, "--expect-server", tcServer)
@@ -1198,7 +1215,7 @@ func TestTunnelCredentialRevocationChecksTheBindingUID(t *testing.T) {
 	assert.Equal(t, 3, ee.ExitCode(), out)
 	assert.Contains(t, out, "has UID uid-recreated, not the previous token's uid-"+first)
 	assert.Contains(t, r.tcSecrets(t), first)
-	assert.NotContains(t, r.calls(t), "delete secret "+first)
+	assert.NotContains(t, r.calls(t), "delete --raw /api/v1/namespaces/dagu/secrets/"+first+" ")
 }
 
 // A previous token with no binding object (minted before TXE-9528) cannot be revoked
@@ -1214,7 +1231,63 @@ func TestTunnelCredentialLeavesAnUnboundPreviousToken(t *testing.T) {
 	out, err := r.run(t, nil, "--expect-server", tcServer)
 	require.NoError(t, err, out)
 	assert.Contains(t, out, "previous token has no binding object (minted before TXE-9528)")
-	assert.NotContains(t, r.calls(t), "delete secret")
+	assert.NotContains(t, r.calls(t), "delete --raw")
 	assert.NotContains(t, out, "LEGACY-NEVER-PRINTED")
 	assert.Regexp(t, `(?m)^rollback mv -f `, out)
+}
+
+// TXE-9528 review (PR 331, P1): the renewal lock is per machine, so another machine may
+// hold a Secret of the same name. A create that fails because the name exists deletes
+// nothing, and every delete carries the UID this run was given as a precondition.
+func TestTunnelCredentialNeverDeletesASecretItDidNotCreate(t *testing.T) {
+	const name = "dagu-tunnel-binding-20261202t134000z-a1b2c3d4"
+	r := newTCRig(t)
+	r.set(t, "date-stamp", "20261202T134000Z")
+	r.set(t, filepath.Join("secrets", name), "uid-other-machine")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "could not create the binding Secret dagu/"+name)
+	assert.Contains(t, out, "AlreadyExists")
+	assert.NotContains(t, r.calls(t), "delete --raw")
+	b, err := os.ReadFile(filepath.Join(r.dir, "secrets", name))
+	require.NoError(t, err)
+	assert.Equal(t, "uid-other-machine", string(b))
+
+	// A create kubectl reports as failed after the API server accepted it leaves no UID:
+	// the run deletes nothing and names the Secret.
+	r = newTCRig(t)
+	r.set(t, "date-stamp", "20261202T134000Z")
+	r.set(t, "fail-binding-create-after", "")
+	out, err = r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "this run has no UID for Secret dagu/"+name+", so it deleted nothing")
+	assert.NotContains(t, r.calls(t), "delete --raw")
+	assert.Equal(t, []string{name}, r.tcSecrets(t))
+
+	// A refused candidate deletes its own Secret by its UID.
+	r = newTCRig(t)
+	r.set(t, "date-stamp", "20261202T134000Z")
+	r.set(t, "can-i-secrets", "yes")
+	out, err = r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "deleted this run's binding Secret dagu/"+name+" (UID uid-"+name+")")
+	d, err := os.ReadFile(filepath.Join(r.dir, "raw-deletes"))
+	require.NoError(t, err)
+	assert.Equal(t, name+" uid-"+name+"\n", string(d))
+}
+
+// Two runs in the same second get different binding names from the random part.
+func TestTunnelCredentialBindingNameIsRandom(t *testing.T) {
+	r := newTCRig(t)
+	require.NoError(t, os.Remove(filepath.Join(r.dir, "rand")))
+	r.set(t, "date-stamp", "20261202T134000Z")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	r.set(t, "can-i-secrets", "yes")
+	out, err = r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.NotContains(t, out, "AlreadyExists")
+	names := regexp.MustCompile(`create token dagu-tunnel --duration 336h --bound-object-kind Secret --bound-object-name (dagu-tunnel-binding-20261202t134000z-[0-9a-f]{8}) `).FindAllStringSubmatch(r.calls(t), -1)
+	require.Len(t, names, 2)
+	assert.NotEqual(t, names[0][1], names[1][1])
 }
