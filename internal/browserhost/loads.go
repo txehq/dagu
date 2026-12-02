@@ -138,6 +138,14 @@ func (w *FrameLoadWatcher) PageLoad(targetID string) PageLoad {
 	return PageLoad{Loading: w.pageLoading(page), Began: page.began, Ended: page.ended}
 }
 
+// Open reports whether the page with targetID is open, as far as the
+// watcher has seen: a page it never saw attach, or saw detach, is not.
+func (w *FrameLoadWatcher) Open(targetID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pageWithTarget(targetID) != nil
+}
+
 // Close stops watching.
 func (w *FrameLoadWatcher) Close() error {
 	w.cancel()

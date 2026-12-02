@@ -60,12 +60,13 @@ const (
 	// runtime failed to start, so a slow request cannot use up the next one's
 	// time.
 	unstartedCallTimeout = 5 * time.Second
-	// settleQuiet is how long a page goes without a request in flight or a
-	// change to its document before what an action started counts as done;
-	// settleTimeout bounds the wait, and settlePoll spaces its checks.
-	settleQuiet   = 500 * time.Millisecond
-	settleTimeout = 5 * time.Second
-	settlePoll    = 100 * time.Millisecond
+	// defaultSettleQuiet is how long a page goes without a request in
+	// flight or a change to its document before what an action started
+	// counts as done; settleTimeout bounds the wait, and settlePoll spaces
+	// its checks.
+	defaultSettleQuiet = 500 * time.Millisecond
+	settleTimeout      = 5 * time.Second
+	settlePoll         = 100 * time.Millisecond
 	// writeGrace is how much longer than the wait it is part of a page read
 	// may take; see waitContext.
 	writeGrace = time.Second
@@ -108,10 +109,13 @@ const watchExpression = `(() => {
   return true;
 })()`
 
-// quietExpression reports whether the page has gone settleQuiet without a
-// request in flight or a change to its document, or null when the document
-// was never watched, as one an action navigated to is not.
-var quietExpression = fmt.Sprintf(`(() => { const s = window.__daguSettle; return s ? s.pending <= 0 && Date.now() - s.changed >= %d : null; })()`, settleQuiet.Milliseconds())
+// quietExpression returns an expression that reports whether the page has
+// gone quiet long without a request in flight or a change to its document,
+// or null when the document was never watched, as one an action navigated
+// to is not.
+func quietExpression(quiet time.Duration) string {
+	return fmt.Sprintf(`(() => { const s = window.__daguSettle; return s ? s.pending <= 0 && Date.now() - s.changed >= %d : null; })()`, quiet.Milliseconds())
+}
 
 // shownDocumentsFunction declares shownDocuments, which returns a document
 // and the documents of the frames it shows, nested ones too, each with the
@@ -574,6 +578,7 @@ func startEngine(ctx context.Context, browser *stagehand.Browser, cdpURL string,
 		handle:          browserHandle{CDPURL: cdpURL},
 		pageCallTimeout: pageCallTimeout,
 		settleWait:      settleTimeout,
+		settleQuiet:     defaultSettleQuiet,
 		botCheckWait:    botCheckWait,
 	}
 	// An unanswered dialog blocks its page, and the runtime does not answer
@@ -634,6 +639,9 @@ type stagehandEngine struct {
 	pageCallTimeout time.Duration
 	// settleWait bounds the wait for a document to settle.
 	settleWait time.Duration
+	// settleQuiet is how long a page goes without a request in flight or a
+	// change to its document before what an action started counts as done.
+	settleQuiet time.Duration
 	// botCheckWait bounds the wait for a bot check to pass.
 	botCheckWait time.Duration
 	// certificateEventsSeen is the last certificate proxy event taken.
@@ -727,8 +735,8 @@ func (e *stagehandEngine) heldWindows() map[string]string {
 		if !hold.released {
 			// A load begun a quiet period after the held one ended is
 			// another.
-			anotherLoad := load.Ended.After(hold.began) && load.Began.Sub(load.Ended) >= settleQuiet
-			hold.released = anotherLoad || !load.Loading && time.Since(load.Ended) >= settleQuiet
+			anotherLoad := load.Ended.After(hold.began) && load.Began.Sub(load.Ended) >= e.settleQuiet
+			hold.released = anotherLoad || !load.Loading && time.Since(load.Ended) >= e.settleQuiet
 		}
 		holds[window.TargetID] = hold
 		if !hold.released {
@@ -990,7 +998,7 @@ func (e *stagehandEngine) settleDocument(ctx context.Context, deadline, limit ti
 	}
 	ctx, cancel := waitContext(ctx, heldEnd)
 	defer cancel()
-	watched := time.Now().Add(settleQuiet)
+	watched := time.Now().Add(e.settleQuiet)
 	for {
 		held := len(e.heldWindows()) > 0
 		end := deadline
@@ -1006,7 +1014,7 @@ func (e *stagehandEngine) settleDocument(ctx context.Context, deadline, limit ti
 			if err != nil {
 				return
 			}
-			quiet, err := page.Evaluate(ctx, quietExpression)
+			quiet, err := page.Evaluate(ctx, quietExpression(e.settleQuiet))
 			switch {
 			case err == nil && string(quiet) == "true":
 				if !time.Now().Before(watched) {
@@ -1017,14 +1025,43 @@ func (e *stagehandEngine) settleDocument(ctx context.Context, deadline, limit ti
 			default:
 				// A page that can't be read may be between documents, and one
 				// that reports no quiet state shows a document watch never
-				// readied; both wait as a newly loaded page does.
-				if wait := time.Until(deadline); wait > 0 {
-					_ = page.WaitForLoadState(ctx, stagehand.LoadStateNetworkIdle, new(int(wait.Milliseconds())))
+				// readied; both wait as a newly loaded page does. A page that
+				// closes meanwhile, as a window does that the page behind it
+				// closes late, leaves that page in front to settle.
+				if e.awaitNetworkIdle(ctx, page, deadline) {
+					return
 				}
-				return
+				continue
 			}
 		}
 		pause(ctx, settlePoll, end)
+	}
+}
+
+// awaitNetworkIdle waits, until deadline, for page to have no network
+// requests, as a newly loaded page is waited for. It reports false when it
+// stopped because the page closed, and true otherwise, including when the
+// wait failed for another reason, which leaves the page as it is. The
+// runtime's own wait does not end when its page closes, so it waits in
+// slices of settleQuiet and looks for the page between them.
+func (e *stagehandEngine) awaitNetworkIdle(ctx context.Context, page *stagehand.Page, deadline time.Time) bool {
+	for {
+		// A timeout of 0 would wait without end.
+		wait := min(time.Until(deadline), e.settleQuiet)
+		if wait < time.Millisecond || ctx.Err() != nil {
+			return true
+		}
+		began := time.Now()
+		err := page.WaitForLoadState(ctx, stagehand.LoadStateNetworkIdle, new(int(wait.Milliseconds())))
+		switch {
+		case err == nil:
+			return true
+		case !e.loads.Open(page.PageID()):
+			return false
+		case time.Since(began) < wait:
+			// The wait failed before its time ended.
+			return true
+		}
 	}
 }
 
