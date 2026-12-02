@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -2921,18 +2922,26 @@ func TestDiagnosticIntegrityOverridesSeven(t *testing.T) {
 }
 
 // An exception the runner does not expect is a finding, never a pass: the sandboxed command leaves
-// a directory the host cannot empty (0500 with a file in it, readable, so the disk bound still
-// measures it), and the runner's discard of the run directory raises. The run exits 5, the report
-// says exit 5 and names the error, and a diagnostic is marked incomplete.
+// a directory the host cannot empty, and the runner's discard of the run directory raises. The run
+// exits 5, the report says exit 5 and names the error, and a diagnostic is marked incomplete.
+// Making directories writable is part of removal (TXE-9551), so the trigger is one chmod cannot
+// undo. On macOS it is a file with the user-immutable flag, readable, so the disk bound still
+// measures it and the discard is what raises. Elsewhere it is a directory with no permissions:
+// the runner never changes a directory it cannot open (TestCleanupLeavesAnUnopenableDirectory),
+// and the exception comes from whichever host step reads it first (the disk bound or the discard).
 func TestUnexpectedErrorIsFinding(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root removes through permissions")
 	}
-	check := "#!/bin/sh\n: CLEANUP\nmkdir -p ../x && touch ../x/f && chmod 500 ../x\nexit 0\n"
+	check := "#!/bin/sh\n: CLEANUP\nmkdir -p ../x && touch ../x/f\n" +
+		"if command -v chflags >/dev/null 2>&1; then chflags uchg ../x/f; else chmod 000 ../x; fi\nexit 0\n"
 	for name, diagnostic := range map[string]bool{"diagnostic": true, "mutation": false} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, check)
 			t.Cleanup(func() {
+				if runtime.GOOS == "darwin" {
+					_ = exec.Command("chflags", "-R", "nouchg", f.root).Run()
+				}
 				_ = filepath.Walk(f.root, func(p string, _ os.FileInfo, _ error) error { _ = os.Chmod(p, 0o755); return nil })
 			})
 			var o outcome
