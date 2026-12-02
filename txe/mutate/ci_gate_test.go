@@ -71,7 +71,7 @@ func TestCIMacOSGuardJobGate(t *testing.T) {
 		setsIt := false
 		for j := i - 1; j >= 0; j-- {
 			trimmed := strings.TrimSpace(lines[j])
-			word := strings.SplitN(trimmed, " ", 2)[0]
+			word, _, _ := strings.Cut(trimmed, " ")
 			if trimmed == "fi" || exitWord.MatchString(trimmed) || word == "else" || word == "elif" || word == "then" ||
 				strings.HasPrefix(word, "else;") || strings.HasSuffix(trimmed, "; else") {
 				break
