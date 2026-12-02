@@ -124,6 +124,30 @@ func TestClosedInNonTerminatingBranch(t *testing.T) {
 	dial(srv.URL) // want:closed-address-use
 }
 
+// A break leaves the loop, not the function: the server stays closed.
+func TestClosedBeforeBreak(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	for {
+		if flaky() {
+			srv.Close()
+			break
+		}
+	}
+	dial(srv.URL) // want:closed-address-use
+}
+
+// A continue does not end the function either.
+func TestClosedBeforeContinue(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	for i := 0; i < 2; i++ {
+		if flaky() {
+			srv.Close()
+			continue
+		}
+	}
+	dial(srv.URL) // want:closed-address-use
+}
+
 func flaky() bool { return true }
 
 type config struct{ URL string }

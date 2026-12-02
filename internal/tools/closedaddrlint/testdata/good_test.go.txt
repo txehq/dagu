@@ -93,6 +93,14 @@ func TestResultIsNotTheAddress(t *testing.T) {
 	check(result)
 }
 
+// A result computed while the server is still open is not a released
+// address, even though the server closes in a deferred call.
+func runAgainst(t *testing.T) int {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	return run(srv.URL)
+}
+
 type thing struct{ URL string }
 
 func ready() bool { return true }

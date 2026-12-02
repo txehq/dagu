@@ -238,7 +238,6 @@ type bodyState struct {
 	// deferred; deferred records servers closed by a deferred call.
 	closedLine map[string]int
 	deferred   map[string]bool
-	inReturn   bool
 	findings   []Finding
 	reported   map[string]bool
 }
@@ -319,11 +318,18 @@ func (st *bodyState) walk(n ast.Node) {
 			st.branch(&ast.BlockStmt{List: x.Body})
 			return false
 		case *ast.ReturnStmt:
-			st.inReturn = true
 			for _, r := range x.Results {
+				// A returned value that is itself the address of a server
+				// this function closes is a released port. Anything else
+				// returned is checked like any other expression.
+				if k := st.addressSource(r); k != "" {
+					if _, closed := st.closedLine[k]; closed || st.deferred[k] {
+						st.report(st.line(r.Pos()), ruleReturn, fmt.Sprintf("returns the address of %s, which this function closes: whoever binds that port later races every other test for it", k))
+						continue
+					}
+				}
 				st.walk(r)
 			}
-			st.inReturn = false
 			return false
 		case *ast.AssignStmt:
 			for _, r := range x.Rhs {
@@ -481,8 +487,9 @@ func isAddressFormatter(fun ast.Expr) bool {
 }
 
 // branch walks a block that may end the function. When it does (its last
-// statement returns, branches, panics or fails the test), a server it closes
-// stays open for the statements after it.
+// statement returns, panics or fails the test), a server it closes stays
+// open for the statements after it. A break, continue or goto only moves
+// within the function, so a server closed before one stays closed.
 func (st *bodyState) branch(b *ast.BlockStmt) {
 	saved := maps.Clone(st.closedLine)
 	for _, stmt := range b.List {
@@ -498,7 +505,7 @@ func terminates(list []ast.Stmt) bool {
 		return false
 	}
 	switch s := list[len(list)-1].(type) {
-	case *ast.ReturnStmt, *ast.BranchStmt:
+	case *ast.ReturnStmt:
 		return true
 	case *ast.ExprStmt:
 		call, ok := s.X.(*ast.CallExpr)
@@ -520,12 +527,6 @@ func terminates(list []ast.Stmt) bool {
 
 func (st *bodyState) use(server string, pos token.Pos) {
 	line := st.line(pos)
-	if st.inReturn {
-		if _, closed := st.closedLine[server]; closed || st.deferred[server] {
-			st.report(line, ruleReturn, fmt.Sprintf("returns the address of %s, which this function closes: whoever binds that port later races every other test for it", server))
-		}
-		return
-	}
 	closed, ok := st.closedLine[server]
 	if !ok || st.reported["use:"+server] {
 		return
