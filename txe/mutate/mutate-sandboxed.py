@@ -1152,6 +1152,9 @@ def strict_json(raw: bytes):
         raise
     except ValueError as e:
         raise BadOutcomes(f"not JSON: {e}") from None
+    except RecursionError:
+        # Nesting below the byte cap can exhaust the decoder's recursion: invalid, never a crash.
+        raise BadOutcomes("not JSON: nested too deeply") from None
 
 
 def valid_test_id(v) -> bool:
@@ -1417,7 +1420,9 @@ class Runner:
         """The bytes read, in a new file outside every mount: the copy the classification parsed."""
         d = self.work.path / "outcomes"
         d.mkdir(exist_ok=True)
-        dest = d / f"{Path(result.dir).name[:3]}.json"
+        # The run's whole sequence number: "{seq:03d}-label" has a minimum width, not a maximum,
+        # so run 1000 must not become 100.json (O_EXCL would refuse it and stop the campaign).
+        dest = d / f"{Path(result.dir).name.split('-', 1)[0]}.json"
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                      | getattr(os, "O_CLOEXEC", 0), 0o644)
         with os.fdopen(fd, "wb") as f:

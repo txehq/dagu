@@ -292,7 +292,8 @@ existing `work directory kept: <path>`.
   is over the bound or unreadable, are each `invalid outcomes: …` (fail closed). The file is
   never opened by name a second time.
 - **The kept copy.** The bytes read are written to `<work>/outcomes/<seq>.json`, outside every
-  mount. The file is new (`O_CREAT | O_EXCL | O_NOFOLLOW`), mode 0644 and owned by the runner. It
+  mount. `<seq>` is the run's whole sequence number, never truncated: run 1000 is `1000.json`,
+  not `100.json` (Codex #334). The file is new (`O_CREAT | O_EXCL | O_NOFOLLOW`), mode 0644 and owned by the runner. It
   outlives the run's directory, and it is the copy the classification parsed.
 
 ## Not changed

@@ -327,6 +327,10 @@ func TestInvalidOutcomesFailClosed(t *testing.T) {
 		"control char": {writeOutcomes(`{"id":"subject.Guard.test_guard\u0007","outcome":"failed"}`), "id"},
 		"over size":    {`head -c 4194305 /dev/zero > "$MUTATE_OUTCOMES"`, "over 4194304 bytes"},
 		"over entries": {many, "over 100000 entries"},
+		// Codex #334 P2: nesting far below the byte cap exhausts the decoder's recursion; that is
+		// invalid outcomes, never an unexpected error that ends the campaign.
+		"deep nesting": {`awk 'BEGIN { for (i = 0; i < 100000; i++) printf "["; for (i = 0; i < 100000; i++) printf "]" }' > "$MUTATE_OUTCOMES"`,
+			"nested too deeply"},
 		"wrong version": {`printf '{"version":2,"complete":true,"tests":[` + subjectFailed + `]}' > "$MUTATE_OUTCOMES"`,
 			"version"},
 	}
@@ -464,6 +468,19 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 			"--harness-tests", f.idList(t, "harness-tests.json", "suite.HarnessReap.*"))
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "not in the expected selection")
+		noDockerCall(t, f.log)
+	})
+	// Codex #334 P2: a selection nested past the decoder's recursion is refused in argument
+	// validation with its reason, never a traceback.
+	t.Run("deeply nested selection refused", func(t *testing.T) {
+		f := newFixture(t, outcomesCheck)
+		deep := filepath.Join(f.root, "deep.json")
+		require.NoError(t, os.WriteFile(deep, []byte(strings.Repeat("[", 100000)+strings.Repeat("]", 100000)), 0o644))
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes", "--outcomes-adapter", "unittest",
+			"--expect-tests", deep)
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "nested too deeply")
+		assert.NotContains(t, o.stderr, "Traceback")
 		noDockerCall(t, f.log)
 	})
 	t.Run("outcomes need a selection", func(t *testing.T) {
