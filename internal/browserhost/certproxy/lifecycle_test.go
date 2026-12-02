@@ -22,32 +22,86 @@ const testPollInterval = 20 * time.Millisecond
 // watch is tested on its own terms: no socket and no clock but the poll
 // interval. The probes over a real address are browserhost.BrowserID's, and
 // what it makes of a fake browser's answers is checked once each below.
+//
+// The tests wait on the watch's probes, never on a span of wall-clock time:
+// a runner that holds the process off the CPU for longer than any such span
+// would otherwise fail a watch that did nothing wrong (TXE-9627).
 type scriptedBrowser struct {
-	mu     sync.Mutex
-	id     string
-	err    error
-	probes int
+	mu  sync.Mutex
+	id  string
+	err error
+	// answers counts the answers a test set; seen is the last of them a
+	// probe returned, and first is the number of the probe that returned it
+	// first.
+	answers, seen, first int
+	probes               int
+	// probed is closed and replaced at every probe.
+	probed chan struct{}
+}
+
+func newScriptedBrowser(id string, err error) *scriptedBrowser {
+	return &scriptedBrowser{id: id, err: err, probed: make(chan struct{})}
 }
 
 func (b *scriptedBrowser) probe(context.Context, string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.probes++
+	if b.seen != b.answers || b.first == 0 {
+		b.seen, b.first = b.answers, b.probes
+	}
+	close(b.probed)
+	b.probed = make(chan struct{})
 	return b.id, b.err
 }
 
-// answer sets what the next probes get.
-func (b *scriptedBrowser) answer(id string, err error) {
+// answer sets what the next probes get, and returns once a probe has
+// returned it, so the watch has seen it before the test goes on.
+func (b *scriptedBrowser) answer(t *testing.T, done <-chan struct{}, id string, err error) {
+	t.Helper()
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.answers++
 	b.id, b.err = id, err
+	b.mu.Unlock()
+	b.waitFor(t, done, "a probe returns the new answer", func() bool {
+		return b.seen == b.answers
+	})
 }
 
-func (b *scriptedBrowser) probed() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.probes
+// waitFor returns once cond holds, as it stands after a probe. It fails the
+// test if the watch ends first, or if no probe makes cond hold within
+// hangBound.
+func (b *scriptedBrowser) waitFor(t *testing.T, done <-chan struct{}, what string, cond func() bool) {
+	t.Helper()
+	hang := time.NewTimer(hangBound)
+	defer hang.Stop()
+	for {
+		b.mu.Lock()
+		ok, probed := cond(), b.probed
+		b.mu.Unlock()
+		if ok {
+			return
+		}
+		select {
+		case <-probed:
+		case <-done:
+			b.mu.Lock()
+			ok = cond()
+			b.mu.Unlock()
+			if !ok {
+				t.Fatalf("the watch ended before %s", what)
+			}
+			return
+		case <-hang.C:
+			t.Fatalf("no probe in %s: waiting until %s", hangBound, what)
+		}
+	}
 }
+
+// hangBound only stops a watch that hangs from holding the test until the
+// package times out. No assertion depends on it: every check waits for a
+// probe or for the watch to end, so a slow runner only makes it take longer.
+const hangBound = time.Minute
 
 // errGone is what a probe returns when no browser answers at the address:
 // a refused connection, or a server that is not a browser.
@@ -73,24 +127,24 @@ func watch(t *testing.T, browser *scriptedBrowser, grace time.Duration) <-chan s
 	return done
 }
 
-// assertRunning checks that the watch goes on probing for a while without
-// ending.
+// assertRunning checks that the watch goes on probing on the current
+// answer: a probe starts after one that returned it, so the watch decided on
+// that answer and did not end.
 func assertRunning(t *testing.T, browser *scriptedBrowser, done <-chan struct{}) {
 	t.Helper()
-	before := browser.probed()
-	select {
-	case <-done:
-		t.Fatal("the watch ended while the browser was running")
-	case <-time.After(10 * testPollInterval):
-	}
-	assert.Greater(t, browser.probed(), before, "the watch keeps probing")
+	browser.waitFor(t, done, "the watch probes again on the current answer", func() bool {
+		return browser.seen == browser.answers && browser.probes > browser.first
+	})
 }
 
+// assertEnds checks that the watch returns. It returns from the probe that
+// told it the browser is gone, with no clock in between, so hangBound only
+// catches a watch that hangs.
 func assertEnds(t *testing.T, done <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hangBound):
 		t.Fatal("the watch did not end")
 	}
 }
@@ -100,29 +154,29 @@ func TestWatchBrowser(t *testing.T) {
 
 	t.Run("EndsWhenBrowserStops", func(t *testing.T) {
 		t.Parallel()
-		browser := &scriptedBrowser{id: "first"}
+		browser := newScriptedBrowser("first", nil)
 		done := watch(t, browser, time.Minute)
 		assertRunning(t, browser, done)
-		browser.answer("", browserhost.ErrUnreachable)
+		browser.answer(t, done, "", browserhost.ErrUnreachable)
 		assertEnds(t, done)
 	})
 
 	t.Run("EndsWhenAnotherBrowserAnswers", func(t *testing.T) {
 		t.Parallel()
-		browser := &scriptedBrowser{id: "first"}
+		browser := newScriptedBrowser("first", nil)
 		done := watch(t, browser, time.Minute)
 		assertRunning(t, browser, done)
-		browser.answer("second", nil)
+		browser.answer(t, done, "second", nil)
 		assertEnds(t, done)
 	})
 
 	// Another server can take the port of a browser that closed.
 	t.Run("EndsWhenSomethingElseAnswers", func(t *testing.T) {
 		t.Parallel()
-		browser := &scriptedBrowser{id: "first"}
+		browser := newScriptedBrowser("first", nil)
 		done := watch(t, browser, time.Minute)
 		assertRunning(t, browser, done)
-		browser.answer("", errGone)
+		browser.answer(t, done, "", errGone)
 		assertEnds(t, done)
 	})
 
@@ -130,21 +184,21 @@ func TestWatchBrowser(t *testing.T) {
 	// many probes run out of time, and ends when an answer says it is gone.
 	t.Run("WaitsForABusyBrowser", func(t *testing.T) {
 		t.Parallel()
-		browser := &scriptedBrowser{id: "first"}
+		browser := newScriptedBrowser("first", nil)
 		done := watch(t, browser, time.Minute)
 		assertRunning(t, browser, done)
-		browser.answer("", errBusy)
+		browser.answer(t, done, "", errBusy)
 		assertRunning(t, browser, done)
-		browser.answer("", &net.OpError{Op: "dial", Err: timeoutError{}})
+		browser.answer(t, done, "", &net.OpError{Op: "dial", Err: timeoutError{}})
 		assertRunning(t, browser, done)
-		browser.answer("", errGone)
+		browser.answer(t, done, "", errGone)
 		assertEnds(t, done)
 	})
 
 	t.Run("EndsWhenNoBrowserAnswersInTime", func(t *testing.T) {
 		t.Parallel()
 		const grace = 300 * time.Millisecond
-		browser := &scriptedBrowser{err: browserhost.ErrUnreachable}
+		browser := newScriptedBrowser("", browserhost.ErrUnreachable)
 		began := time.Now()
 		done := watch(t, browser, grace)
 		assertEnds(t, done)
@@ -154,18 +208,18 @@ func TestWatchBrowser(t *testing.T) {
 	// A browser that answers within grace is pinned, however late.
 	t.Run("PinsABrowserThatAnswersWithinGrace", func(t *testing.T) {
 		t.Parallel()
-		browser := &scriptedBrowser{err: browserhost.ErrUnreachable}
+		browser := newScriptedBrowser("", browserhost.ErrUnreachable)
 		done := watch(t, browser, time.Minute)
 		assertRunning(t, browser, done)
-		browser.answer("first", nil)
+		browser.answer(t, done, "first", nil)
 		assertRunning(t, browser, done)
-		browser.answer("second", nil)
+		browser.answer(t, done, "second", nil)
 		assertEnds(t, done)
 	})
 
 	t.Run("EndsWithContext", func(t *testing.T) {
 		t.Parallel()
-		browser := &scriptedBrowser{id: "first"}
+		browser := newScriptedBrowser("first", nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() {
