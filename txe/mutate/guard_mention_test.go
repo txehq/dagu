@@ -18,6 +18,7 @@ package mutate_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -370,7 +372,10 @@ func inertParseWords(t *testing.T) []string {
 // control reads a compiled-in system bashrc where the build defines one (Debian and ubuntu:
 // /etc/bash.bashrc; Apple's bash-144 defines none). bash has no option that skips those and keeps
 // the owned dotfile. The test logs their identities, a control fails if one changes the outcome
-// (exact marks, exit 0), and it logs anything left in the owned HOME. The entry itself is
+// (exact marks, exit 0), and it logs any top-level entry added to the owned HOME; other side
+// effects of system startup code are not recorded. Every run is bounded and its process group
+// killed past the bound; that holds only while the test process lives, so a caller that kills the
+// test must clean up its runs' groups itself. The entry itself is
 // non-interactive and non-login, so it reads none of them (run_startup_files returns first).
 //
 // The bash facts the controls rest on, read in both sources (shell.c, run_startup_files):
@@ -455,8 +460,8 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		return f
 	}
 	ownedDotfiles := []string{".bash_login", ".bash_profile", ".bashrc", ".profile"}
-	// residue logs anything a run left in the owned HOME besides the owned dotfiles: system
-	// startup code that writes there is recorded rather than trusted.
+	// residue logs any top-level entry a run added to the owned HOME besides the owned dotfiles.
+	// That is all it observes: other side effects of system startup code are not recorded.
 	residue := func(t *testing.T, f fixture) {
 		t.Helper()
 		entries, err := os.ReadDir(f.home)
@@ -480,21 +485,32 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 	// run executes path with exactly argv (argv[0] included) and exactly env, in the fixture's own
 	// directory: a nil env is refused, so nothing is inherited from the test process. It returns
 	// the exit code (-1 for a signal) and the combined output, which every assertion message keeps.
+	// Each run is bounded: past runBound its whole process group is killed and the run fails as
+	// not completed.
+	const runBound = 60 * time.Second
 	run := func(t *testing.T, f fixture, env []string, path string, argv ...string) (int, string) {
 		t.Helper()
 		require.NotNil(t, env, "every run states its whole environment")
-		cmd := exec.Command(path)
+		ctx, cancel := context.WithTimeout(context.Background(), runBound)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, path)
 		cmd.Args = argv
 		cmd.Env = env
 		cmd.Dir = f.dir
 		cmd.Stdin = strings.NewReader("")
 		// Its own session, with no controlling terminal (review D2): an interactive control then
 		// cannot open /dev/tty, take the terminal's foreground, or SIGTTIN-stop the test process
-		// group when run from a terminal (the Mac activation run), exactly as on CI.
+		// group when run from a terminal (the Mac activation run), exactly as on CI. The session
+		// leader's pid is also its process group's id, so the bound kills the group, not only bash.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 5 * time.Second
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		err := cmd.Run()
+		if ctx.Err() != nil {
+			return -1, out.String() + "\n[killed: the run passed its " + runBound.String() + " bound]"
+		}
 		if ee, ok := err.(*exec.ExitError); ok {
 			return ee.ExitCode(), out.String() + "\n[" + ee.Error() + "]"
 		}

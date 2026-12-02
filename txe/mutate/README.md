@@ -814,7 +814,10 @@ and process substitution, redirections, here-documents) and judges only what wou
     first: Apple's managed profile or `/etc/profile`, and a compiled-in system bashrc where the
     build defines one, such as Debian's `/etc/bash.bashrc`. bash cannot skip those and still read
     the owned dotfile, so the dependency is stated, not removed. The test logs the sha256 of those
-    files, of `/bin/bash` and of `/usr/bin/env`, and anything a run left in the owned HOME. The
+    files, of `/bin/bash` and of `/usr/bin/env`, and any top-level entry a run added to the owned
+    HOME. Other side effects of system startup code are not recorded. Each run is bounded to 60 s,
+    and past that its whole process group is killed. That holds only while the test process lives:
+    a caller that kills the test owns the cleanup of its runs' process groups. The
     entry itself reads none of them.
 
     The test reads the entry's words from `guard-hook.py`'s `INERT_PARSE`. `-n` alone already stops
@@ -828,8 +831,12 @@ and process substitution, redirections, here-documents) and judges only what wou
     non-login invocation on an owned absolute file. Only the parity check against the grammar
     tests, and the shape check, catch their removal.
 
-    CI runs the test on ubuntu's bash 5 and GNU env only. That is NOT proof for the Mac's
-    `/bin/bash` 3.2 and BSD env, which are checked before activation (below).
+    CI runs the test on ubuntu's bash 5 and GNU env. Its `test-txe-mutate-macos` job runs every
+    `TestGuardMention` test on macos-15's Apple bash and BSD env, and logs their sha256. That job
+    is gated on `txe/mutate`, `go.mod`, `go.sum` and `ci.yaml` itself, which
+    `TestCIMacOSGuardJobGate` holds. macos-15 names an OS generation, not this Mac's binary. So a
+    CI pass is NOT proof for this Mac's `/bin/bash` 3.2 unless the hashes match, and this Mac is
+    still checked before activation (below).
   - **The registry query:** `~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...`
     is `guard-hook.py`'s read-only mode, run from the pinned bytes the wrapper verifies. It prints
     one JSON document (`"query": 1`):
