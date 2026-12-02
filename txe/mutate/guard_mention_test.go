@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -121,8 +122,10 @@ for f in ["` + mergePR + `", "ops/flux/pre-adoption-check.py"]:
 	// reporter's description: `python3 - "<dagu worktree>"` with an unquoted here-document that reads
 	// txe/mutate/guard-hook.py and runs `git show 9d755d7c:txe/mutate/guard-hook.py` through
 	// subprocess. Stdin Python outside the python3 -I grammar that calls subprocess and names a path
-	// with the word "mutate": the NAME rule. It stays refused (C struck); the comparison it wanted
-	// is a plain git read, allowed as always.
+	// with the word "mutate": the NAME rule, triggered by CODE_RUNS (`subprocess`) together with
+	// MUTANT_FILE's `mutates?` matching the `mutate` path segment (review D4: keep both terms in this
+	// text, or the case stops saying anything about refusal 5's class). It stays refused (C struck);
+	// the comparison it wanted is a plain git read, allowed as always.
 	refusal5 := `python3 - "` + w.wt + `" <<PY
 import subprocess, sys
 root = sys.argv[1]
@@ -369,6 +372,10 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		cmd := exec.Command(name, args...)
 		cmd.Env = env
 		cmd.Stdin = strings.NewReader("")
+		// Its own session, with no controlling terminal (review D2): an interactive control then
+		// cannot open /dev/tty, take the terminal's foreground, or SIGTTIN-stop the test process
+		// group when run from a terminal (the Mac activation run), exactly as on CI.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		err := cmd.Run()
@@ -378,6 +385,8 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		require.NoError(t, err, out.String())
 		return 0
 	}
+	// The post-Shellshock export format (bash 4.3 patch 27, bash32-054). If this control fails on
+	// the Mac at activation, re-derive Apple's format before treating it as a bash defect (D3).
 	funcExport := func(f fixture) string {
 		return "BASH_FUNC_cat%%=() { : > '" + filepath.Join(f.marks, "function") + "'; }"
 	}
@@ -696,22 +705,34 @@ func TestGuardMentionQueryRefNoTransport(t *testing.T) {
 	w.git(t, partial, "config", "remote.origin.url", origin)
 	w.git(t, partial, "config", "remote.origin.uploadpack", tripwire)
 
-	// Positive control: an ordinary read of the missing blob starts the lazy fetch, which runs the
-	// tripwire. Without this, a fixture whose fetch never happened would pass silently.
-	ctl := exec.Command("git", "-C", partial, "cat-file", "-t", "HEAD:ops/ci/mutant-consumers.json")
-	ctl.Env = append(w.env(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
-	out, err := ctl.CombinedOutput()
-	require.Error(t, err, "the blob should be missing and its fetch should fail: %s", out)
-	_, statErr := os.Stat(mark)
-	require.NoError(t, statErr, "positive control: the lazy fetch did not run the tripwire, so the negative case proves nothing (%s)", out)
-	require.NoError(t, os.Remove(mark))
+	// Each variant adds repository config that would re-allow the transport (review D1): a
+	// per-protocol key outranks protocol.allow in git's lookup, so only the query's own per-key
+	// denials and --no-lazy-fetch keep the tripwire untouched.
+	for _, variant := range [][]string{
+		nil,
+		{"protocol.file.allow", "always"},
+		{"protocol.allow", "always"},
+	} {
+		if variant != nil {
+			w.git(t, partial, "config", variant[0], variant[1])
+		}
+		// Positive control: an ordinary read of the missing blob starts the lazy fetch, which runs
+		// the tripwire. Without it, a fixture whose fetch never happened would pass silently.
+		ctl := exec.Command("git", "-C", partial, "cat-file", "-t", "HEAD:ops/ci/mutant-consumers.json")
+		ctl.Env = append(w.env(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+		out, err := ctl.CombinedOutput()
+		require.Error(t, err, "%q: the blob should be missing and its fetch should fail: %s", variant, out)
+		_, statErr := os.Stat(mark)
+		require.NoError(t, statErr, "%q: positive control: the lazy fetch did not run the tripwire, so the negative case proves nothing (%s)", variant, out)
+		require.NoError(t, os.Remove(mark))
 
-	code, q := w.query(t, partial, nil, "--ref", "HEAD", "--", mergePR)
-	assert.Equal(t, 3, code)
-	assert.NotEmpty(t, q.Error)
-	assert.Empty(t, q.Results)
-	_, statErr = os.Stat(mark)
-	assert.True(t, os.IsNotExist(statErr), "--query started a transport (the tripwire ran)")
+		code, q := w.query(t, partial, nil, "--ref", "HEAD", "--", mergePR)
+		assert.Equal(t, 3, code, "%q", variant)
+		assert.NotEmpty(t, q.Error, "%q", variant)
+		assert.Empty(t, q.Results, "%q", variant)
+		_, statErr = os.Stat(mark)
+		assert.True(t, os.IsNotExist(statErr), "%q: --query started a transport (the tripwire ran)", variant)
+	}
 }
 
 func realPath(t *testing.T, p string) string {

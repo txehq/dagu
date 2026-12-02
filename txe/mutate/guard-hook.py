@@ -3022,6 +3022,9 @@ QUERY_SCHEMA = 1
 # would name another revision's file), and may not start with `-` (option confusion).
 QUERY_PATH_BAD = re.compile(r"[\x00-\x1f\x7f:]")
 QUERY_GIT_TIMEOUT_S = 5
+# Every transport git knows by name; a remote helper for another scheme is not reached at all,
+# because --no-lazy-fetch starts no fetch.
+QUERY_GIT_PROTOCOLS = ("file", "ext", "fd", "ssh", "git", "http", "https", "ftp", "ftps")
 QUERY_DEADLINE_S = 30
 QUERY_NOTE = ("A registry answer describes classification, never permission: authorizes_execution is "
               "always false. The guard judges a command by the registries it reads when that command "
@@ -3036,16 +3039,22 @@ class QueryError(Exception):
 def _query_git(root: str, *args: str) -> bytes:
     """One bounded, local-only git read in `root`. No stdin; no inherited GIT_* variable (GIT_DIR,
     GIT_WORK_TREE or GIT_OBJECT_DIRECTORY would read another repository); no system config; no
-    replace refs; no lazy fetch of a missing object in a partial clone (GIT_NO_LAZY_FETCH), and no
-    transport at all (protocol.allow=never), so a missing object fails the read instead of starting
-    a fetch, an upload-pack or a configured ssh command; a timeout; and output over the registry cap
-    is refused. Callers check a blob's size first."""
+    replace refs; a timeout; and output over the registry cap is refused. Callers check a blob's
+    size first.
+    A missing object in a partial clone must fail the read, never start a fetch, an upload-pack, a
+    configured ssh command or a remote helper. `--no-lazy-fetch` (git 2.44+) does that; an older
+    git rejects the option, so --ref cannot answer there (exit 3), rather than relying on protocol
+    policy. As defence in depth, every transport is also denied by key: a per-protocol key
+    (`protocol.file.allow`) outranks `protocol.allow` in git's lookup, and a command-line `-c`
+    outranks repository and global config for the same key."""
     import subprocess  # only in --query: the hook path never starts a process
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1",
                GIT_CONFIG_NOSYSTEM="1", GIT_PROTOCOL_FROM_USER="0")
+    deny = [a for p in QUERY_GIT_PROTOCOLS for a in ("-c", f"protocol.{p}.allow=never")]
     try:
-        r = subprocess.run(["git", "-c", "protocol.allow=never", "-C", root, *args],
+        argv = ["git", "--no-lazy-fetch", "-c", "protocol.allow=never", *deny, "-C", root, *args]
+        r = subprocess.run(argv,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, env=env, timeout=QUERY_GIT_TIMEOUT_S, check=False)
     except (OSError, subprocess.SubprocessError) as e:

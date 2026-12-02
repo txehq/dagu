@@ -812,10 +812,15 @@ and process substitution, redirections, here-documents) and judges only what wou
     `REV:ops/ci/mutant-consumers.json` as a git blob in the repository holding the working
     directory:
     - git must agree that this is its top level, and the registry machinery must be on disk;
-    - git runs local-only: no inherited `GIT_*` variable, no system config, no replace refs, no
-      lazy fetch (`GIT_NO_LAZY_FETCH=1`) and no transport (`-c protocol.allow=never`), so an object
-      missing from a partial clone fails the query instead of starting a fetch. Each read has a
-      5 s timeout, and the blob's type and size (at most 4 MiB) are checked before it is read;
+    - git runs local-only: no inherited `GIT_*` variable, no system config and no replace refs;
+    - an object missing from a partial clone fails the query instead of starting a fetch, because
+      git runs with `--no-lazy-fetch` (git 2.44 or later). An older git rejects that option, so
+      `--ref` cannot answer there (exit 3);
+    - every transport is also denied by key: `-c protocol.allow=never`, plus
+      `-c protocol.<name>.allow=never` for each named transport, because a per-protocol key in the
+      repository's or the user's config would otherwise outrank `protocol.allow`;
+    - each read has a 5 s timeout, and the blob's type and size (at most 4 MiB) are checked before
+      it is read;
     - REV may not start with `-` or contain `:`;
     - a PATH may not start with `-` or contain `:` or a control character, and with `--ref` it must
       lie inside that repository.
@@ -836,7 +841,8 @@ and process substitution, redirections, here-documents) and judges only what wou
     - **The Mac's bash first.** Before the new pin is installed, run
       `TestGuardMentionParseEntryNoExecution`, or the same owned, isolated fixture commands with
       their positive controls, on the Mac's own `/bin/bash` 3.2 and `/usr/bin/env`, and record the
-      result. A failure there blocks activation.
+      result. A failure there blocks activation. Record the `git --version` the wrapper resolves
+      too: below 2.44, `--query --ref` always exits 3.
     - **One atomic commit.** The pin bump and the wrapper's `--query` pass-through land in one
       commit, never one without the other. Without the pass-through, the allowed query would run
       the wrapper in hook mode, which prints a misleading DEGRADED line.
