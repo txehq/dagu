@@ -150,12 +150,12 @@ func TestEndpointMatrix(t *testing.T) {
 			want: []string{"DOCKER_CONTEXT does not name the pinned socket", "scheme tcp"}, zeroCalls: true},
 		"7 DOCKER_CONFIG currentContext remote": {code: 2, probes: 1, zeroCalls: true,
 			want: []string{"DOCKER_CONFIG currentContext does not name the pinned socket"},
-			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
+			setup: func(t *testing.T, _ fixture, ep *fakeEndpoint) {
 				writeConfig(t, ep.callerStore, map[string]any{"currentContext": "remote-dev"})
 			}},
 		"8 home store currentContext remote": {code: 2, probes: 1, zeroCalls: true,
 			want: []string{"currentContext does not name the pinned socket"},
-			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
+			setup: func(t *testing.T, f fixture, _ *fakeEndpoint) {
 				writeConfig(t, filepath.Join(f.root, "home", ".docker"), map[string]any{"currentContext": "remote-dev"})
 				writeContext(t, filepath.Join(f.root, "home", ".docker"), "remote-dev", remote)
 			}},
@@ -164,7 +164,7 @@ func TestEndpointMatrix(t *testing.T) {
 		"9 both set, remote host": {env: []string{"DOCKER_HOST=" + remote, "DOCKER_CONTEXT=local"}, code: 2,
 			zeroCalls: true, want: []string{"both set"}},
 		"10 losing source disagrees": {code: 2, probes: 1, zeroCalls: true, want: []string{"currentContext"},
-			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
+			setup: func(t *testing.T, _ fixture, ep *fakeEndpoint) {
 				writeConfig(t, ep.callerStore, map[string]any{"currentContext": "remote-dev"})
 			}},
 		"11 DOCKER_TLS_VERIFY": {env: []string{"DOCKER_TLS_VERIFY=1"}, code: 2, zeroCalls: true, want: []string{"DOCKER_TLS_VERIFY is set"}},
@@ -179,7 +179,7 @@ func TestEndpointMatrix(t *testing.T) {
 		"16 probe past the deadline": {env: []string{"DOCKER_CONTEXT=local"}, code: 6, probes: 1, zeroCalls: true,
 			want: []string{"deadline"}, setup: probeMode("hang")},
 		"20 daemon id mismatch": {code: 2, want: []string{"is not the pinned daemon"},
-			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
+			setup: func(t *testing.T, f fixture, _ *fakeEndpoint) {
 				require.NoError(t, os.WriteFile(f.log+".info", []byte(`"OTHER:DAEMON"`+"\t"+`"x"`+"\n"), 0o644))
 			}},
 		"26 info id only":     {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\n")},
@@ -188,7 +188,7 @@ func TestEndpointMatrix(t *testing.T) {
 		"26 info empty name":  {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"ID"` + "\t\"\"\n")},
 		"26 info bad id":      {code: 2, want: []string{"cannot identify the daemon"}, setup: infoLine(`"a b"` + "\t\"n\"\n")},
 		"29 caller HOME store wins": {code: 2, probes: 1, zeroCalls: true, want: []string{"currentContext"},
-			setup: func(t *testing.T, f fixture, ep *fakeEndpoint) {
+			setup: func(t *testing.T, f fixture, _ *fakeEndpoint) {
 				writeConfig(t, filepath.Join(f.root, "home", ".docker"), map[string]any{"currentContext": "remote-dev"})
 				writeContext(t, filepath.Join(f.root, "home", ".docker"), "remote-dev", remote)
 			}},
