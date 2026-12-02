@@ -136,8 +136,13 @@ func ids(v any) []string {
 // docker at all, so the fake docker's log may not exist (red run 1 found dockerRuns fails then).
 func noDockerRun(t *testing.T, log string) {
 	t.Helper()
-	if _, err := os.Stat(log); os.IsNotExist(err) {
+	raw, err := os.ReadFile(log)
+	if os.IsNotExist(err) {
 		return
+	}
+	require.NoError(t, err)
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return // an empty log: no docker call of any kind
 	}
 	assert.Empty(t, dockerRuns(t, log), "refused before any docker run")
 }

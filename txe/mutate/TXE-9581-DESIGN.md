@@ -1,9 +1,14 @@
 # TXE-9581 design: non-discriminating kills and retained evidence
 
-Status: revision 3, for review. Nothing here is implemented, activated or pinned.
+Status: revision 4, for review. Nothing here is implemented, activated or pinned.
 - Revision 2 answered root's five conditions and the first Codex design review (P1 FIFO, P2
   lifecycle tests).
-- Revision 3 answers the second Codex review:
+- Revision 4 answers the third Codex review:
+  - the id granularity and discovery adapters (unittest and pytest only), with Go structured
+    outcomes declared unsupported in this ticket;
+  - `noDockerRun` handles an empty log explicitly;
+  - the first-run retention accounting is corrected (7, not 8, with confirmations on).
+- Revision 3 answered the second Codex review:
   - the refusal tests' docker-log helper;
   - retention capacity is reserved for a mutant and its confirmation;
   - how `--expect-tests` is produced;
@@ -103,9 +108,27 @@ that for an exception from harness code, such as a fixture, an injector or a rea
 
 **How the campaign produces `--expect-tests` (Codex r2, P2-3).**
 - The campaign GENERATES the list from the same discovery and selection that invokes the tests:
-  the same command, the same filters, the same tree. Examples: `go test -list` with the same
-  `-run`; `pytest --collect-only -q` with the same arguments and markers; unittest's loader over
-  the same modules.
+  the same command, the same filters, the same tree.
+- **The id granularity is the reporter's, and discovery must produce exactly that granularity.**
+  The ids in `--expect-tests` and in the outcomes file are the same strings, one per test the
+  reporter reports.
+- **Supported adapters in this ticket (Python only):**
+  - unittest: ids are `module.Class.test_method`, as `TestCase.id()` gives them. Discovery is the
+    same `unittest` loader call (same start directory, pattern and names) walking the suite and
+    collecting each `id()`. A unittest `subTest` is not a separate id: its failure is reported
+    on the enclosing test's id.
+  - pytest: ids are node ids (`path::Class::test[param]`), from `pytest --collect-only -q` with
+    the same arguments, markers and `-k`.
+- **Go structured outcomes are UNSUPPORTED in this ticket (Codex r3, P2).** `go test -list` takes
+  its own regexp (it is not filtered by `-run`), lists only top-level tests and never subtests,
+  and does not qualify names by package. So a recipe built on it could fail a healthy baseline's
+  selection equality, and the matching adapter (package qualification, subtest ids from
+  `go test -json`) is a design of its own. No current campaign needs it: lane C's suites are
+  Python unittest (B26's ids are `__main__.HarnessReap.*` and `__main__.L3B.*`), and every
+  campaign on record classifies by exit status, since structured outcomes do not exist yet. A
+  Go campaign uses the exit-only rules (§1) until a reviewed Go adapter exists. With
+  `--outcomes`, the runner does not try to detect a Go suite; the frozen list and the baseline's
+  equality check are what fail a mismatched one.
 - It does this BEFORE any mutation, on the unmutated tree, and FREEZES the result: the file is
   written once, its sha256 is recorded in the campaign's evidence, and the runner records the
   same sha256 in `report["expect_tests_sha256"]`.
@@ -210,9 +233,11 @@ existing `work directory kept: <path>`.
 - With `--retain-runs all` and confirmations, the default 8 allows 4 killed mutants. The 5th
   mutant then does not start, and the campaign ends with exit 6 and no after baseline.
 - With the default `flagged` policy, a clean KILLED retains nothing, so the cap limits only
-  flagged mutants. Up to 8 are kept: 8 flagged on their first run (one directory each, not
-  re-run), or 4 flagged by their confirmation (two each). The next mutant starts only while two
-  places are free.
+  flagged mutants. A mutant starts only while two places are free (Codex r3, P3), so with
+  confirmations on, 8 places allow at most 7 consecutive first-run findings (one directory
+  each, not re-run): after the 7th, one place is left, and the 8th mutant cannot reserve two.
+  Or they allow 4 mutants flagged by their confirmation (two directories each). Eight first-run
+  findings fit only with `--no-confirm-kills`, where the reservation is one place.
 - A forensic campaign raises `--max-retained-runs` and `--max-work-mib` together.
 
 **Scope of "not deleted":**
