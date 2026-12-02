@@ -235,13 +235,13 @@ func TestEndpointMatrix(t *testing.T) {
 }
 
 func probeMode(mode string) func(t *testing.T, f fixture, ep *fakeEndpoint) {
-	return func(t *testing.T, f fixture, ep *fakeEndpoint) {
+	return func(t *testing.T, f fixture, _ *fakeEndpoint) {
 		require.NoError(t, os.WriteFile(f.log+".probe-mode", []byte(mode), 0o644))
 	}
 }
 
 func infoLine(line string) func(t *testing.T, f fixture, ep *fakeEndpoint) {
-	return func(t *testing.T, f fixture, ep *fakeEndpoint) {
+	return func(t *testing.T, f fixture, _ *fakeEndpoint) {
 		require.NoError(t, os.WriteFile(f.log+".info", []byte(line), 0o644))
 	}
 }
@@ -250,9 +250,9 @@ func infoLine(line string) func(t *testing.T, f fixture, ep *fakeEndpoint) {
 // fake's own checks; any unpinned call fails the test at cleanup).
 func TestEndpointPassesAndRecords(t *testing.T) {
 	for name, env := range map[string]func(ep *fakeEndpoint) []string{
-		"1 none":                 func(ep *fakeEndpoint) []string { return nil },
+		"1 none":                 func(_ *fakeEndpoint) []string { return nil },
 		"4 DOCKER_HOST local":    func(ep *fakeEndpoint) []string { return []string{"DOCKER_HOST=unix://" + ep.sock} },
-		"6 DOCKER_CONTEXT local": func(ep *fakeEndpoint) []string { return []string{"DOCKER_CONTEXT=local"} },
+		"6 DOCKER_CONTEXT local": func(_ *fakeEndpoint) []string { return []string{"DOCKER_CONTEXT=local"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, passingCheck)
