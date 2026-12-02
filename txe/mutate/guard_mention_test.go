@@ -443,13 +443,13 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			name: "without --norc an interactive shell reads .bashrc",
 			want: "bashrc",
 			env:  func(f fixture) []string { return base(f) },
-			args: func(f fixture) []string { return []string{"-i", "-c", ":"} },
+			args: func(_ fixture) []string { return []string{"-i", "-c", ":"} },
 		},
 		{
 			name: "without --noprofile a login shell reads .bash_profile",
 			want: "bash_profile",
 			env:  func(f fixture) []string { return base(f) },
-			args: func(f fixture) []string { return []string{"-l", "-c", ":"} },
+			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
 		},
 		{
 			name: "a login shell reads .bash_login when there is no .bash_profile",
@@ -458,7 +458,7 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_profile")))
 			},
 			env:  func(f fixture) []string { return base(f) },
-			args: func(f fixture) []string { return []string{"-l", "-c", ":"} },
+			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
 		},
 		{
 			name: "a login shell reads .profile when there is neither",
@@ -468,31 +468,31 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_login")))
 			},
 			env:  func(f fixture) []string { return base(f) },
-			args: func(f fixture) []string { return []string{"-l", "-c", ":"} },
+			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
 		},
 		{
 			name: "without env -i BASH_ENV runs",
 			want: "bash_env",
 			env:  func(f fixture) []string { return base(f, "BASH_ENV="+f.bashEnv) },
-			args: func(f fixture) []string { return []string{"-c", ":"} },
+			args: func(_ fixture) []string { return []string{"-c", ":"} },
 		},
 		{
 			name: "without env -i BASH_ENV's value is expanded",
 			want: "bash_env_expansion",
 			env:  func(f fixture) []string { return base(f, "BASH_ENV="+expanding(f)) },
-			args: func(f fixture) []string { return []string{"-c", ":"} },
+			args: func(_ fixture) []string { return []string{"-c", ":"} },
 		},
 		{
 			name: "without env -i an interactive POSIX shell reads ENV",
 			want: "env",
 			env:  func(f fixture) []string { return base(f, "ENV="+f.posixEnv) },
-			args: func(f fixture) []string { return []string{"--posix", "-i", "-c", ":"} },
+			args: func(_ fixture) []string { return []string{"--posix", "-i", "-c", ":"} },
 		},
 		{
 			name: "without env -i an exported function is imported",
 			want: "function",
 			env:  func(f fixture) []string { return base(f, funcExport(f)) },
-			args: func(f fixture) []string { return []string{"-c", "cat"} },
+			args: func(_ fixture) []string { return []string{"-c", "cat"} },
 		},
 	}
 	for _, c := range controls {
