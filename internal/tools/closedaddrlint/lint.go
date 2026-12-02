@@ -296,26 +296,39 @@ func (st *bodyState) walk(n ast.Node) {
 				st.walk(x.Init)
 			}
 			st.walk(x.Cond)
-			st.branch(x.Body)
-			if x.Else != nil {
-				if b, ok := x.Else.(*ast.BlockStmt); ok {
-					st.branch(b)
-				} else {
-					st.walk(x.Else)
-				}
-			}
-			return false
-		case *ast.CaseClause:
-			for _, e := range x.List {
+			pre := maps.Clone(st.closedLine)
+			exits := []map[string]int{st.alternative(pre, x.Body.List)}
+			switch e := x.Else.(type) {
+			case nil:
+				exits = append(exits, pre)
+			case *ast.BlockStmt:
+				exits = append(exits, st.alternative(pre, e.List))
+			default:
+				// else if: its own alternatives, from the same state.
+				st.closedLine = maps.Clone(pre)
 				st.walk(e)
+				exits = append(exits, st.closedLine)
 			}
-			st.branch(&ast.BlockStmt{List: x.Body})
+			st.closedLine = merge(pre, exits)
 			return false
-		case *ast.CommClause:
-			if x.Comm != nil {
-				st.walk(x.Comm)
+		case *ast.SwitchStmt:
+			if x.Init != nil {
+				st.walk(x.Init)
 			}
-			st.branch(&ast.BlockStmt{List: x.Body})
+			if x.Tag != nil {
+				st.walk(x.Tag)
+			}
+			st.clauses(x.Body)
+			return false
+		case *ast.TypeSwitchStmt:
+			if x.Init != nil {
+				st.walk(x.Init)
+			}
+			st.walk(x.Assign)
+			st.clauses(x.Body)
+			return false
+		case *ast.SelectStmt:
+			st.clauses(x.Body)
 			return false
 		case *ast.ReturnStmt:
 			for _, r := range x.Results {
@@ -486,18 +499,78 @@ func isAddressFormatter(fun ast.Expr) bool {
 	return false
 }
 
-// branch walks a block that may end the function. When it does (its last
-// statement returns, panics or fails the test), a server it closes stays
-// open for the statements after it. A break, continue or goto only moves
-// within the function, so a server closed before one stays closed.
-func (st *bodyState) branch(b *ast.BlockStmt) {
-	saved := maps.Clone(st.closedLine)
-	for _, stmt := range b.List {
+// alternative walks one of several mutually exclusive paths (a branch of an
+// if, a case of a switch or select) from the state before them, and returns
+// the state it leaves for the statements after them, or nil when it cannot
+// reach them: its last statement returns, panics or fails the test. A break,
+// continue or goto only moves within the function, so a server closed before
+// one stays closed.
+func (st *bodyState) alternative(pre map[string]int, list []ast.Stmt) map[string]int {
+	st.closedLine = maps.Clone(pre)
+	for _, stmt := range list {
 		st.walk(stmt)
 	}
-	if terminates(b.List) {
-		st.closedLine = saved
+	if terminates(list) {
+		return nil
 	}
+	return st.closedLine
+}
+
+// clauses walks the cases of a switch or select as alternatives. Without a
+// default case, no case may run, so the state before them also reaches the
+// statements after them.
+func (st *bodyState) clauses(body *ast.BlockStmt) {
+	pre := maps.Clone(st.closedLine)
+	var exits []map[string]int
+	hasDefault := false
+	for _, c := range body.List {
+		switch cl := c.(type) {
+		case *ast.CaseClause:
+			st.closedLine = maps.Clone(pre)
+			for _, e := range cl.List {
+				st.walk(e)
+			}
+			if cl.List == nil {
+				hasDefault = true
+			}
+			exits = append(exits, st.alternative(st.closedLine, cl.Body))
+		case *ast.CommClause:
+			st.closedLine = maps.Clone(pre)
+			if cl.Comm != nil {
+				st.walk(cl.Comm)
+			} else {
+				hasDefault = true
+			}
+			exits = append(exits, st.alternative(st.closedLine, cl.Body))
+		}
+	}
+	if !hasDefault {
+		exits = append(exits, pre)
+	}
+	st.closedLine = merge(pre, exits)
+}
+
+// merge is the state after a set of alternatives: a server is closed if any
+// alternative that reaches the next statement leaves it closed. When none
+// does, the statements after are unreachable and the state before is kept.
+func merge(pre map[string]int, exits []map[string]int) map[string]int {
+	out := map[string]int{}
+	reached := false
+	for _, e := range exits {
+		if e == nil {
+			continue
+		}
+		reached = true
+		for k, line := range e {
+			if old, ok := out[k]; !ok || line < old {
+				out[k] = line
+			}
+		}
+	}
+	if !reached {
+		return maps.Clone(pre)
+	}
+	return out
 }
 
 func terminates(list []ast.Stmt) bool {

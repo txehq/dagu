@@ -101,6 +101,54 @@ func runAgainst(t *testing.T) int {
 	return run(srv.URL)
 }
 
+// The branches of an if are alternatives: what one closes is open in the
+// other.
+func TestExclusiveIfBranches(t *testing.T, stop bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	if stop {
+		srv.Close()
+	} else {
+		dial(srv.URL)
+		srv.Close()
+	}
+}
+
+func TestExclusiveElseIf(t *testing.T, mode int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	if mode == 0 {
+		srv.Close()
+	} else if mode == 1 {
+		dial(srv.URL)
+		srv.Close()
+	} else {
+		dial(srv.URL)
+	}
+}
+
+// So are the cases of a switch and a select.
+func TestExclusiveSwitchCases(t *testing.T, mode int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	switch mode {
+	case 0:
+		srv.Close()
+	case 1:
+		dial(srv.URL)
+	default:
+		dial(srv.URL)
+		srv.Close()
+	}
+}
+
+func TestExclusiveSelectCases(t *testing.T, a, b chan int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	select {
+	case <-a:
+		srv.Close()
+	case <-b:
+		dial(srv.URL)
+	}
+}
+
 type thing struct{ URL string }
 
 func ready() bool { return true }

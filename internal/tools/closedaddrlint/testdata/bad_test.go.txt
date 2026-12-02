@@ -148,6 +148,29 @@ func TestClosedBeforeContinue(t *testing.T) {
 	dial(srv.URL) // want:closed-address-use
 }
 
+// After an if/else, a server either branch closed may be closed.
+func TestClosedInOneAlternativeThenUsed(t *testing.T, stop bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	if stop {
+		srv.Close()
+	} else {
+		dial(srv.URL)
+	}
+	dial(srv.URL) // want:closed-address-use
+}
+
+// After a switch, likewise, including a switch with no default.
+func TestClosedInOneCaseThenUsed(t *testing.T, mode int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	switch mode {
+	case 0:
+		srv.Close()
+	case 1:
+		dial(srv.URL)
+	}
+	dial(srv.URL) // want:closed-address-use
+}
+
 func flaky() bool { return true }
 
 type config struct{ URL string }
