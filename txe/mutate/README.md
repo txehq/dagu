@@ -796,17 +796,40 @@ and process substitution, redirections, here-documents) and judges only what wou
       `set +n`.
 
     Each tripwire has a positive control that fires it when bash runs without the entry's
-    protections. A control owns its inputs: `/bin/bash` by absolute path, its `argv[0]`, its
-    arguments and its whole environment. It asserts the exact set of marks, so a host whose bash
-    takes another startup path fails the control and names what fired (TXE-9429). The ENV control
-    runs an interactive shell invoked as `sh`, because Apple's bash 3.2 (bash-144) reads `~/.bashrc`
-    and not `ENV` for `bash --posix -i`, against its own manual. The test reads the entry's words
-    from `guard-hook.py`'s `INERT_PARSE`. For each tripwire carried by the environment it also
-    runs each protection on its own, in that control's environment: `env -i` without `-n`, and
-    `-n` without `env -i`. `-n` alone already stops those tripwires, so without the first of these
-    runs, removing `env -i` from the entry would go unnoticed. CI runs the test on ubuntu's bash 5
-    and GNU env only. That is NOT proof for the Mac's `/bin/bash` 3.2 and BSD env, which are
-    checked before activation (below).
+    protections. What the test shows is that none of these execution tripwires fires for the
+    commands it runs. It is not a sandbox guarantee, and a mark that did not fire does not prove a
+    file was never opened or parsed.
+
+    Each control is built so that a different host cannot pass it by accident (TXE-9429):
+    - **It owns its inputs:** `/bin/bash` by absolute path, its `argv[0]`, its arguments, its whole
+      environment and its working directory.
+    - **It must exit 0, and it keeps its output.** A shell error or a signal never passes as
+      "nothing fired".
+    - **It asserts the exact set of marks.** A host whose bash takes another startup path fails the
+      control and names what fired.
+    - **The ENV control runs an interactive shell invoked as `sh`.** Apple's bash 3.2 (bash-144)
+      reads `~/.bashrc` and not `ENV` for `bash --posix -i`, against its own manual.
+
+    The login controls, and the interactive `.bashrc` control, read the host's system startup files
+    first: Apple's managed profile or `/etc/profile`, and a compiled-in system bashrc where the
+    build defines one, such as Debian's `/etc/bash.bashrc`. bash cannot skip those and still read
+    the owned dotfile, so the dependency is stated, not removed. The test logs the sha256 of those
+    files, of `/bin/bash` and of `/usr/bin/env`, and anything a run left in the owned HOME. The
+    entry itself reads none of them.
+
+    The test reads the entry's words from `guard-hook.py`'s `INERT_PARSE`. `-n` alone already stops
+    the tripwires carried by the environment, so the full entry would still run nothing with
+    `env -i` removed. For each of those tripwires that a non-interactive shell can fire, the test
+    therefore runs each protection on its own (`env -i` without `-n`, then `-n` without `env -i`),
+    each beside a twin that lacks that one protection too. The twin must fire its mark. Removing
+    `env -i` or `-n` from `INERT_PARSE` then fails a run that completed and fired.
+
+    `--norc`, `--noprofile` and `--` change nothing a tripwire can see for this non-interactive,
+    non-login invocation on an owned absolute file. Only the parity check against the grammar
+    tests, and the shape check, catch their removal.
+
+    CI runs the test on ubuntu's bash 5 and GNU env only. That is NOT proof for the Mac's
+    `/bin/bash` 3.2 and BSD env, which are checked before activation (below).
   - **The registry query:** `~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...`
     is `guard-hook.py`'s read-only mode, run from the pinned bytes the wrapper verifies. It prints
     one JSON document (`"query": 1`):

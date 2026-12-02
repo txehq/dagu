@@ -18,7 +18,9 @@ package mutate_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -346,16 +348,30 @@ func inertParseWords(t *testing.T) []string {
 
 // The shells this test runs, on test-owned tripwire fixtures only, never a registered consumer: in
 // CI, ubuntu's bash 5 and GNU env; on the Mac, Apple's /bin/bash 3.2 (PROJECT bash-144) and BSD env,
-// checked by running this test before the pin is installed. The controlled entry runs no startup
-// file, no BASH_ENV (even one whose value expands a command substitution), no ENV, no exported
-// function and nothing in the script.
+// checked by running this test before the pin is installed. The test logs the sha256 of the
+// binaries it runs and of the system startup files a control may read, so every run names them.
+//
+// What it shows, and no more: none of the execution tripwires below fires when the tested commands
+// run. That is not a sandbox guarantee, and an execution mark that did not fire does not prove a
+// file was never opened or parsed. The tripwires: the four dotfiles, BASH_ENV as a file and as a
+// value holding a command substitution, ENV, an exported function, and five kinds of execution in
+// the script.
 //
 // Every tripwire has a positive control that fires it when bash runs without the protection that
-// stops it, so a fixture that could never fire cannot pass silently. A control owns all of its
-// inputs: the binary (/bin/bash, by absolute path), argv[0], the arguments and the whole
-// environment, never the test process's. It asserts the EXACT set of marks, so on a host whose
-// bash takes another startup path the control fails and names what fired; a different mark never
-// stands in for the one the control is about (TXE-9429).
+// stops it, so a fixture that could never fire cannot pass silently. A control owns its inputs:
+// the binary (/bin/bash, by absolute path), argv[0], the arguments, the whole environment and the
+// working directory, never the test process's. Every run must complete with the exit status it
+// expects, keeping its output for the message, so a shell error or a signal never passes as
+// "nothing fired". A control asserts the EXACT set of marks: on a host whose bash takes another
+// startup path it fails and names what fired; a different mark never stands in (TXE-9429).
+//
+// Host dependency, stated, not removed: a login control reads the system profile before the owned
+// dotfiles (Apple: its managed profile if present, else /etc/profile), and an interactive bash
+// control reads a compiled-in system bashrc where the build defines one (Debian and ubuntu:
+// /etc/bash.bashrc; Apple's bash-144 defines none). bash has no option that skips those and keeps
+// the owned dotfile. The test logs their identities, a control fails if one changes the outcome
+// (exact marks, exit 0), and it logs anything left in the owned HOME. The entry itself is
+// non-interactive and non-login, so it reads none of them (run_startup_files returns first).
 //
 // The bash facts the controls rest on, read in both sources (shell.c, run_startup_files):
 //   - An interactive shell invoked with the name sh reads ENV, on GNU bash and on Apple's bash 3.2
@@ -369,9 +385,14 @@ func inertParseWords(t *testing.T) []string {
 //   - Under -n a non-interactive bash executes nothing it parses (builtins/evalstring.c:
 //     parse_and_execute skips execution while read_but_dont_execute is set), BASH_ENV's file and a
 //     command substitution in its value included. -n alone would therefore stop every env-borne
-//     tripwire, and the full entry would still run nothing with env -i removed. So each
-//     protection against an env-borne tripwire is also run on its own, in the exact environment
-//     whose positive control fires that tripwire: env -i without -n, and -n without env -i.
+//     tripwire, and the full entry would still run nothing with env -i removed.
+//
+// So each protection against an env-borne tripwire is run on its own, against a twin that differs
+// by exactly that one word: env -i without -n (twin: neither), and -n without env -i (twin:
+// neither). Removing env -i or -n from INERT_PARSE then fails a run that completed and fired its
+// own mark: a behavioural failure, not a setup one. --norc, --noprofile and -- are structural only:
+// for this non-interactive, non-login invocation with an owned absolute FILE they change nothing a
+// tripwire can see, so only the parity and shape checks catch their removal.
 func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 	t.Parallel()
 	for _, p := range []string{"/usr/bin/env", "/bin/bash"} {
@@ -380,12 +401,23 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		}
 	}
 	entry := inertParseWords(t)
-	// without is the guard's entry with one word taken out: one protection removed.
-	without := func(t *testing.T, word string) []string {
-		t.Helper()
-		i := slices.Index(entry, word)
-		require.GreaterOrEqual(t, i, 0, "the guard's entry %q has no %s", entry, word)
-		return slices.Delete(slices.Clone(entry), i, i+1)
+	t.Logf("entry (guard-hook.py INERT_PARSE): %q", entry)
+	for _, p := range []string{"/bin/bash", "/usr/bin/env"} {
+		t.Logf("binary %s", fileIdentity(p))
+	}
+	// The system startup files a login or interactive control may read (see the comment above).
+	systemStartup := []string{
+		"/etc/profile", "/private/var/db/ManagedConfigurationFiles/com.apple.bash/etc/profile",
+		"/etc/bash.bashrc", "/etc/bashrc",
+	}
+	for _, p := range systemStartup {
+		t.Logf("system startup file %s", fileIdentity(p))
+	}
+	// drop is the guard's entry with the named words taken out: protections removed. A word that is
+	// absent is simply not there to remove, so a mutated INERT_PARSE reaches the behavioural runs
+	// instead of failing here; the parity subtest is what pins the words.
+	drop := func(words ...string) []string {
+		return slices.DeleteFunc(slices.Clone(entry), func(w string) bool { return slices.Contains(words, w) })
 	}
 	type fixture struct{ dir, marks, home, script, probe, bashEnv, posixEnv string }
 	scriptMarks := []string{"after-set-plus-n", "arithmetic", "heredoc", "script", "substitution"}
@@ -415,10 +447,25 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			"set +n\n" + mark("after-set-plus-n")
 		require.NoError(t, os.WriteFile(f.script, []byte(body), 0o755))
 		// The probe runs only where -n is taken away. It calls cat, so an imported function named
-		// cat would fire; it writes nothing itself.
+		// cat would fire; it writes nothing itself. It sets its own PATH first: under env -i bash
+		// falls back to a compiled default PATH that can include /usr/local/bin and ".". A function
+		// is found before PATH is searched, so the assignment does not hide the tripwire.
 		f.probe = filepath.Join(f.dir, "owned-probe.sh")
-		require.NoError(t, os.WriteFile(f.probe, []byte("cat </dev/null\n"), 0o755))
+		require.NoError(t, os.WriteFile(f.probe, []byte("PATH=/usr/bin:/bin\ncat </dev/null\n"), 0o755))
 		return f
+	}
+	ownedDotfiles := []string{".bash_login", ".bash_profile", ".bashrc", ".profile"}
+	// residue logs anything a run left in the owned HOME besides the owned dotfiles: system
+	// startup code that writes there is recorded rather than trusted.
+	residue := func(t *testing.T, f fixture) {
+		t.Helper()
+		entries, err := os.ReadDir(f.home)
+		require.NoError(t, err)
+		for _, e := range entries {
+			if !slices.Contains(ownedDotfiles, e.Name()) {
+				t.Logf("residue in the owned HOME: %s", e.Name())
+			}
+		}
 	}
 	marks := func(t *testing.T, f fixture) []string {
 		t.Helper()
@@ -430,14 +477,16 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		}
 		return out
 	}
-	// run executes path with exactly argv (argv[0] included) and exactly env: nil is refused, so
-	// nothing is inherited from the test process.
-	run := func(t *testing.T, env []string, path string, argv ...string) int {
+	// run executes path with exactly argv (argv[0] included) and exactly env, in the fixture's own
+	// directory: a nil env is refused, so nothing is inherited from the test process. It returns
+	// the exit code (-1 for a signal) and the combined output, which every assertion message keeps.
+	run := func(t *testing.T, f fixture, env []string, path string, argv ...string) (int, string) {
 		t.Helper()
 		require.NotNil(t, env, "every run states its whole environment")
 		cmd := exec.Command(path)
 		cmd.Args = argv
 		cmd.Env = env
+		cmd.Dir = f.dir
 		cmd.Stdin = strings.NewReader("")
 		// Its own session, with no controlling terminal (review D2): an interactive control then
 		// cannot open /dev/tty, take the terminal's foreground, or SIGTTIN-stop the test process
@@ -447,10 +496,16 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		cmd.Stdout, cmd.Stderr = &out, &out
 		err := cmd.Run()
 		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode()
+			return ee.ExitCode(), out.String() + "\n[" + ee.Error() + "]"
 		}
 		require.NoError(t, err, out.String())
-		return 0
+		return 0, out.String()
+	}
+	// completed requires a run to have exited 0: a shell error or a signal that left no mark must
+	// fail, never read as a protection that held.
+	completed := func(t *testing.T, what string, code int, out string) {
+		t.Helper()
+		assert.Equal(t, 0, code, "%s did not complete (exit %d), so its marks prove nothing; output:\n%s", what, code, out)
 	}
 	// The post-Shellshock export format (bash 4.3 patch 27, bash32-054). If this control fails on
 	// the Mac at activation, re-derive Apple's format before treating it as a bash defect (D3).
@@ -468,14 +523,16 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		return append([]string{"HOME=" + f.home, "PATH=/usr/bin:/bin"}, extra...)
 	}
 
-	// parse runs the guard's entry, or the entry with one protection removed, on file.
-	parse := func(t *testing.T, env []string, words []string, file string) int {
+	// parse runs the guard's entry, or the entry with protections removed, on file.
+	parse := func(t *testing.T, f fixture, env []string, words []string, file string) (int, string) {
 		t.Helper()
-		return run(t, env, words[0], append(slices.Clone(words), file)...)
+		return run(t, f, env, words[0], append(slices.Clone(words), file)...)
 	}
 
 	t.Run("the entry is the one the grammar tests allow", func(t *testing.T) {
 		t.Parallel()
+		// Structural: this, and the shape checks in inertParseWords, are what catch a removed
+		// --norc, --noprofile or --, which no tripwire here can see.
 		assert.Equal(t, inertParse, strings.Join(entry, " ")+" ")
 	})
 	t.Run("the entry runs nothing", func(t *testing.T) {
@@ -483,8 +540,8 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		for _, which := range []string{"none", "file", "expansion"} {
 			f := setup(t)
 			value := map[string]string{"none": "", "file": f.bashEnv, "expansion": expanding(f)}[which]
-			code := parse(t, hostile(f, value), entry, f.script)
-			assert.Equal(t, 0, code, "bash -n should parse the owned script cleanly")
+			code, out := parse(t, f, hostile(f, value), entry, f.script)
+			completed(t, "the entry in the combined hostile environment (BASH_ENV: "+which+")", code, out)
 			assert.Empty(t, marks(t, f), "the controlled parse entry executed something (BASH_ENV: %s)", which)
 		}
 	})
@@ -493,18 +550,23 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		f := setup(t)
 		bad := filepath.Join(f.dir, "bad.sh")
 		require.NoError(t, os.WriteFile(bad, []byte("if then fi (\n"), 0o644))
-		assert.NotEqual(t, 0, parse(t, base(f), entry, bad))
+		code, out := parse(t, f, base(f), entry, bad)
+		assert.Positive(t, code, "a syntax error must exit non-zero, and not by a signal; output:\n%s", out)
 		assert.Empty(t, marks(t, f))
 	})
 	// Positive controls: one per tripwire, each with bash run WITHOUT the protection that stops it.
 	// envBorne marks a tripwire carried by the environment, which env -i removes; its negative runs
-	// below use the control's own env function, so the two cannot drift apart.
+	// below use the control's own env function, so the two cannot drift apart. layers marks the
+	// env-borne tripwires a NON-interactive shell can fire, so a single-protection run can show
+	// them; ENV is read only by an interactive shell, so its layer runs would prove nothing.
+	// system marks a control that reads host system startup files first (see the function comment).
 	controls := []struct {
-		name, want string
-		envBorne   bool
-		prep       func(t *testing.T, f fixture) // removes earlier profile files, so a later one is read
-		env        func(f fixture) []string
-		argv       func(f fixture) []string // argv[0] first; the binary is always /bin/bash
+		name, want       string
+		envBorne, layers bool
+		system           bool
+		prep             func(t *testing.T, f fixture) // removes earlier profile files, so a later one is read
+		env              func(f fixture) []string
+		argv             func(f fixture) []string // argv[0] first; the binary is always /bin/bash
 	}{
 		{
 			name: "without -n the script runs",
@@ -513,20 +575,23 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			argv: func(f fixture) []string { return []string{"bash", "--norc", "--noprofile", "--", f.script} },
 		},
 		{
-			name: "without --norc an interactive shell reads .bashrc",
-			want: "bashrc",
-			env:  func(f fixture) []string { return base(f) },
-			argv: func(_ fixture) []string { return []string{"bash", "-i", "-c", ":"} },
+			name:   "without --norc an interactive shell reads .bashrc",
+			want:   "bashrc",
+			system: true,
+			env:    func(f fixture) []string { return base(f) },
+			argv:   func(_ fixture) []string { return []string{"bash", "-i", "-c", ":"} },
 		},
 		{
-			name: "without --noprofile a login shell reads .bash_profile",
-			want: "bash_profile",
-			env:  func(f fixture) []string { return base(f) },
-			argv: func(_ fixture) []string { return []string{"bash", "-l", "-c", ":"} },
+			name:   "without --noprofile a login shell reads .bash_profile",
+			want:   "bash_profile",
+			system: true,
+			env:    func(f fixture) []string { return base(f) },
+			argv:   func(_ fixture) []string { return []string{"bash", "-l", "-c", ":"} },
 		},
 		{
-			name: "a login shell reads .bash_login when there is no .bash_profile",
-			want: "bash_login",
+			name:   "a login shell reads .bash_login when there is no .bash_profile",
+			want:   "bash_login",
+			system: true,
 			prep: func(t *testing.T, f fixture) {
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_profile")))
 			},
@@ -534,8 +599,9 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			argv: func(_ fixture) []string { return []string{"bash", "-l", "-c", ":"} },
 		},
 		{
-			name: "a login shell reads .profile when there is neither",
-			want: "profile",
+			name:   "a login shell reads .profile when there is neither",
+			want:   "profile",
+			system: true,
 			prep: func(t *testing.T, f fixture) {
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_profile")))
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_login")))
@@ -546,16 +612,16 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		{
 			name:     "without env -i BASH_ENV runs",
 			want:     "bash_env",
-			envBorne: true,
-			env:      func(f fixture) []string { return base(f, "BASH_ENV="+f.bashEnv) },
-			argv:     func(_ fixture) []string { return []string{"bash", "-c", ":"} },
+			envBorne: true, layers: true,
+			env:  func(f fixture) []string { return base(f, "BASH_ENV="+f.bashEnv) },
+			argv: func(_ fixture) []string { return []string{"bash", "-c", ":"} },
 		},
 		{
 			name:     "without env -i BASH_ENV's value is expanded",
 			want:     "bash_env_expansion",
-			envBorne: true,
-			env:      func(f fixture) []string { return base(f, "BASH_ENV="+expanding(f)) },
-			argv:     func(_ fixture) []string { return []string{"bash", "-c", ":"} },
+			envBorne: true, layers: true,
+			env:  func(f fixture) []string { return base(f, "BASH_ENV="+expanding(f)) },
+			argv: func(_ fixture) []string { return []string{"bash", "-c", ":"} },
 		},
 		{
 			// argv[0] "sh", not --posix: see the function comment (Apple's bash-144 reads .bashrc
@@ -569,9 +635,9 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		{
 			name:     "without env -i an exported function is imported",
 			want:     "function",
-			envBorne: true,
-			env:      func(f fixture) []string { return base(f, funcExport(f)) },
-			argv:     func(_ fixture) []string { return []string{"bash", "-c", "cat"} },
+			envBorne: true, layers: true,
+			env:  func(f fixture) []string { return base(f, funcExport(f)) },
+			argv: func(_ fixture) []string { return []string{"bash", "-c", "cat"} },
 		},
 	}
 	for _, c := range controls {
@@ -581,34 +647,76 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			if c.prep != nil {
 				c.prep(t, f)
 			}
-			run(t, c.env(f), "/bin/bash", c.argv(f)...)
+			code, out := run(t, f, c.env(f), "/bin/bash", c.argv(f)...)
+			if c.system {
+				t.Logf("this control reads the host's system startup files first; their identities are logged above")
+			}
+			residue(t, f)
+			completed(t, "the control", code, out)
 			assert.ElementsMatch(t, strings.Split(c.want, ","), marks(t, f),
-				"the control must fire exactly its own tripwire; otherwise its negative case proves nothing")
+				"the control must fire exactly its own tripwire; otherwise its negative case proves nothing; output:\n%s", out)
 		})
 		if !c.envBorne {
 			continue
 		}
-		// Each protection against an env-borne tripwire, on its own, in the control's environment.
-		// The ENV tripwire never fires in a non-interactive shell; it is run here for uniformity.
 		t.Run("the entry runs nothing in the environment where "+c.want+" fires", func(t *testing.T) {
 			t.Parallel()
 			f := setup(t)
-			assert.Equal(t, 0, parse(t, c.env(f), entry, f.script))
-			assert.Empty(t, marks(t, f))
+			code, out := parse(t, f, c.env(f), entry, f.script)
+			completed(t, "the entry", code, out)
+			assert.Empty(t, marks(t, f), "output:\n%s", out)
 		})
-		t.Run("env -i alone, without -n, stops "+c.want, func(t *testing.T) {
-			t.Parallel()
-			f := setup(t)
-			parse(t, c.env(f), without(t, "-n"), f.probe)
-			assert.Empty(t, marks(t, f), "with -n taken away, the entry's env -i did not stop the %s tripwire", c.want)
-		})
-		t.Run("-n alone, without env -i, stops "+c.want, func(t *testing.T) {
-			t.Parallel()
-			f := setup(t)
-			parse(t, c.env(f), without(t, "-i"), f.script)
-			assert.Empty(t, marks(t, f), "with env -i taken away, the entry's -n did not stop the %s tripwire", c.want)
-		})
+		if !c.layers {
+			continue
+		}
+		// Each protection on its own, in the control's environment, beside a twin that differs from
+		// it by exactly that protection's word. The twin must complete and fire exactly its own
+		// marks, so the protected run's empty marks are an observable difference, not a failed start.
+		// If INERT_PARSE loses that word, the protected run becomes its twin and fails here.
+		layer := func(name, protection string, rest []string, file string, twinMarks []string) {
+			t.Run(name+" stops "+c.want, func(t *testing.T) {
+				t.Parallel()
+				f := setup(t)
+				fileFor := map[string]string{"probe": f.probe, "script": f.script}[file]
+				code, out := parse(t, f, c.env(f), drop(rest...), fileFor)
+				completed(t, "the run with only "+protection, code, out)
+				assert.Empty(t, marks(t, f), "the %s tripwire fired with only %s protecting: that protection did not hold; output:\n%s",
+					c.want, protection, out)
+			})
+			t.Run(name+" twin, without "+protection+" too, fires "+c.want, func(t *testing.T) {
+				t.Parallel()
+				f := setup(t)
+				fileFor := map[string]string{"probe": f.probe, "script": f.script}[file]
+				code, out := parse(t, f, c.env(f), drop(append(slices.Clone(rest), protection)...), fileFor)
+				completed(t, "the twin", code, out)
+				assert.ElementsMatch(t, twinMarks, marks(t, f), "output:\n%s", out)
+			})
+		}
+		// env -i alone: -n is taken away, so the owned probe (it writes nothing) runs instead of the
+		// script. -n alone: env's -i is taken away, on the script; its twin runs the script, so it
+		// fires the script's marks as well as the tripwire.
+		layer("env -i alone, without -n,", "-i", []string{"-n"}, "probe", []string{c.want})
+		layer("-n alone, without env -i,", "-n", []string{"-i"}, "script", append(slices.Clone(scriptMarks), c.want))
 	}
+}
+
+var appleBashProject = regexp.MustCompile(`PROJECT:bash-[0-9.]+`)
+
+// fileIdentity names a file by its sha256, and for a bash binary by Apple's PROJECT tag when the
+// binary carries one, so a run's log says exactly what it exercised. A missing file is "absent".
+func fileIdentity(path string) string {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return path + ": absent"
+	}
+	if err != nil {
+		return path + ": unreadable: " + err.Error()
+	}
+	id := fmt.Sprintf("%s: sha256 %x, %d bytes", path, sha256.Sum256(data), len(data))
+	if tag := appleBashProject.Find(data); tag != nil {
+		id += ", " + string(tag)
+	}
+	return id
 }
 
 // queryResult is --query's JSON document.
