@@ -1041,7 +1041,12 @@ var guardAllowed = []string{
 	// Observed false positive 2b (cc1, 16:10Z): reporting the refusal, a quoted heredoc to a file.
 	"S=/tmp/scratch; cat > $S/ask-guard.txt <<'EOF'\nVerbatim refusal: \"Refused: this runs a mutation test outside the sandboxed runner. Run it through mutate-sandboxed.\"\n- a read-only sweep: docker ps -a --format '{{.Names}}' | grep -ciE 'txe7522|rig|mutate|w10|cal'\nMy guess: the word \"mutate\"; python3 mutants.py was never run.\nEOF\norca orchestration ask --from term_x --question \"$(cat $S/ask-guard.txt)\" 2>&1 | tail -2",
 	// Observed false positive 3 (cc3, 16:11Z): a brief written with printf, naming the guard and runner.
-	"D=/home/u/briefs; GUARD='The mutant-run guard (TXE-7549) is live. Any mutant check runs ONLY through ~/.coding_global/bin/mutate-sandboxed: never python3 mutants.py on the host.'\n{ printf '%s\\n' \"Your ticket: TXE-7641.\" \"Repo: txehq/dagu: txe/mutate/guard-hook.py and its tests. Run bash scripts/run-mutations.sh only through mutate-sandboxed.\" \"$GUARD\"; } >| $D/spec-TXE-7641.md\ncd $D; bash launch.sh 7641 guard-exec-only 14",
+	// TXE-9375 (root's ruling A): the recorded form ended `cd $D; bash launch.sh`, a relative script
+	// run after a cd into a directory the shell expands. That is now an intended refusal, pinned by
+	// TestGuardExpandIntentionalChanges (txe9375CdVariableRow) and named in the README. This row
+	// keeps what it tests (the printf naming the guard and runner is data) in the remedy form: the
+	// directory written literally.
+	"D=/home/u/briefs; GUARD='The mutant-run guard (TXE-7549) is live. Any mutant check runs ONLY through ~/.coding_global/bin/mutate-sandboxed: never python3 mutants.py on the host.'\n{ printf '%s\\n' \"Your ticket: TXE-7641.\" \"Repo: txehq/dagu: txe/mutate/guard-hook.py and its tests. Run bash scripts/run-mutations.sh only through mutate-sandboxed.\" \"$GUARD\"; } >| $D/spec-TXE-7641.md\ncd /home/u/briefs; bash launch.sh 7641 guard-exec-only 14",
 	// Observed false positive 4 (cc14, 2026-11-17): a python3 script on a quoted heredoc that edits the guard.
 	"cd txe/mutate && python3 - <<'EOF'\np=\"guard-hook.py\"; s=open(p).read()\ns=s.replace(\"python3 mutants.py\", \"bash run-mutations.sh\")\nopen(p,\"w\").write(s)\nEOF",
 	// Observed on 2026-11-16 (the fixture check): a prompt and a printf naming mutants.py are data.

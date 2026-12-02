@@ -64,6 +64,7 @@ AGENTS.md rule is the policy.
 """
 import ast
 import builtins
+import copy
 import hashlib
 import io
 import json
@@ -119,6 +120,9 @@ DIGIT_VALUE = "l0TW"
 RUBY_LONG_VALUE = {"--encoding", "--external-encoding", "--internal-encoding", "--enable", "--disable",
                    "--dump", "--backtrace-limit", "--crash-report", "--parser"}
 SWITCH_DIGITS = re.compile(r"x[0-9A-Fa-f]*|[0-9]*")
+# env's long options this guard reads (TXE-9375): any other is unknown (Judge.env_option_unknown).
+ENV_LONG = {"--ignore-environment", "--null", "--unset", "--chdir", "--split-string", "--debug", "--block-signal",
+            "--default-signal", "--ignore-signal", "--list-signal-handling", "--help", "--version"}
 # Wrapper commands run their arguments as a command. Value: options that take a separate value,
 # and how many positional words come before the command (timeout's duration, chrt's priority).
 WRAPPERS = {
@@ -286,8 +290,21 @@ REASON = ("Refused: this runs a mutation test outside the sandboxed runner. A mu
 # pipeline, group, subshell, redirection, background `&`, comment, here-document or second line
 # around it). Anything else, bare `bash -n FILE` and every wrapper, prefix, option, cluster,
 # nesting or neighbouring command included, is judged by the rules above.
-# Not covered, and stated (TXE-9375): a script operand held in a variable (`bash "$V"`) and an env
-# assignment whose name is not an identifier are not refused today.
+#
+# ------------------------------------------- TXE-9375 (scope S3, root's ruling)
+# Two forms ran a registered consumer and were allowed; this change closes exactly those, and adds
+# no allowance (the literal judgement is a floor: nothing refused before is allowed now):
+# 1. a script operand the shell expands (`V=<c>; bash "$V"`, `python3 "$(x)"`, `--rcfile="$X"`,
+#    `source "$V"`, go run's files) is refused as UNKNOWN while a mutant-consumer registry is
+#    involved (Judge.operand). Nothing is resolved: no value is guessed, so none can be guessed
+#    wrong. A change into a directory the shell expands (`cd "$X"`, `env -C "$X"`) makes every
+#    relative file run after it unknown (Registries.dir_unknown);
+# 2. env and sudo take every word holding `=` before the program as an assignment, whatever its
+#    name: such a word, an env option this guard does not read, or a word the shell expands is
+#    judged by Judge.env_word_runs (an exported function's body as code, and every later start of
+#    the command), and then read as before.
+# Everything else the reviews found stays as it was, recorded in TXE-9375-COVERAGE.md and tracked
+# by TXE-9432.
 REGISTRY_REL = "ops/ci/mutant-consumers.json"
 REGISTRY_MARKERS = (REGISTRY_REL, "ops/ci/mutant_sandbox.py", "ops/ci/mutant-consumers-check.py")
 EXEC_KINDS = frozenset({"code", "seam"})
@@ -501,6 +518,12 @@ class Registries:
         self.errors = []  # (registry path, reason)
         self.hits = []  # (word, consumer entry, registry path)
         self.launcher_problems = []
+        self.unresolved = []  # TXE-9375: run operands the shell expands (Judge.unresolved)
+        self.added = 0  # TXE-9375: refusals this change adds, beyond main's (Judge.added)
+        self.home_ok = True  # TXE-9375 (F1): a leading `~/` here is the hook's home (home_exempt)
+        # TXE-9375: the command changed into a directory whose name the shell expands (`cd "$X"`), so
+        # a relative file run after it, and that directory's registry, cannot be found.
+        self.dir_unknown = False
         self.flag_set = False
         self.note = ""
         self.dirs = []  # directories the command changes into (cd, pushd, env -C), as parsed: chdir()
@@ -588,6 +611,7 @@ class Registries:
         self = cls.__new__(cls)
         self.cwd, self.home = cwd, os.path.expanduser("~")
         self.loaded, self.errors, self.hits, self.launcher_problems, self.dirs = {}, [], [], [], []
+        self.unresolved, self.dir_unknown, self.added, self.home_ok = [], False, 0, True
         self.flag_set, self.note, self.cwd_changes = False, "", False
         self.exec_index, self.data_index, self._verified = {}, {}, {}
         self.seen_roots, self.canonical = set(), os.path.join(self.home, "Projects", "txe")
@@ -722,6 +746,11 @@ class Registries:
         if self.errors and text not in ("", "-", "/dev/stdin"):
             self.hits.append((text, None, None, None))
             return True
+        if self.dir_unknown and text not in ("", "-", "/dev/stdin") and not text.startswith("/"):
+            # TXE-9375: run after a change into a directory the shell expands, a relative file and its
+            # registry cannot be found: refused as UNKNOWN, whether or not a registry was read.
+            self.unresolved.append(text)
+            return True
         return False
 
     def module(self, dotted: str) -> bool:
@@ -771,6 +800,15 @@ class Registries:
                     "so no script it runs can be judged: " + "; ".join(f"{p}: {e}" for p, e in self.errors)
                     + ". Commands that run no script (git, cat) still pass: restore the registry first (git "
                     "restore, or git show origin/main:" + REGISTRY_REL + "), then run again." + tail)
+        if self.unresolved:
+            return ("Refused (TXE-9375): this command runs a script whose name the guard cannot resolve from the "
+                    "command text: " + ", ".join(f"`{u}`" for u in dict.fromkeys(self.unresolved)) + ". A script "
+                    "operand the shell expands (a variable, a positional parameter, a command substitution, a "
+                    "pattern, `~`) can name a registered mutant consumer, and a mutant-consumer registry is "
+                    "involved here"
+                    + (", or the command first changes into a directory whose name the shell expands, so the file "
+                       "it runs and that directory's registry cannot be found" if self.dir_unknown else "")
+                    + ". Write the script's path and any directory literally, or ask your coordinator." + tail)
         return ""
 
     def _suite_cmd(self, reg_path: str, suite: str) -> list:
@@ -797,6 +835,10 @@ class Word:
         # unquoted * ? [ { ~), so that `text` is not what the program receives (TXE-8183: such
         # code is never cleared; TXE-8351: its strings are never blanked).
         self.expanded = False
+        # TXE-9375 (F1): its ONLY expansion is an unquoted `~/` that starts the word: the shell's
+        # home-directory expansion, which the hook resolves (Registries.resolve) while HOME is the
+        # hook's own (Registries.home_ok, Judge.home_word). `expanded` stays True.
+        self.home_tilde = False
 
 
 class Cmd:
@@ -812,6 +854,7 @@ class Cmd:
         # ("unknown", descriptor) for a duplication of a descriptor this command does not set.
         self.fds: dict = {}
         self.piped_from: "Cmd | None" = None
+        self.nested = False  # TXE-9375 (F1): read inside a command or process substitution
         self.group: "list[Cmd] | None" = None  # the commands of a `( ... )` this command is
 
     def source(self, key: str):
@@ -851,6 +894,14 @@ class Parser:
         # here-document. The trust-bit check reads these, not the raw command text.
         self.params = []
         self.ariths = []
+        self.functions = False  # TXE-9375 (F1): a function definition's `()` was read
+        self.compounds = False  # TXE-9375 (F1): a `( ... )` subshell or `(( ... ))` command was opened
+        self.fd_assign = False  # TXE-9375 (F1): a `{NAME}` redirection was read (it assigns NAME)
+        # TXE-9375 (round 20, a deliberate rule): an arithmetic body holding `(` was read
+        self.ariths_paren = False
+        # TXE-9375 (round 19): this reader is the arithmetic fallback (an arithmetic body read as
+        # commands), where `(` is numeric grouping, not a subshell or a function definition.
+        self.arith_mode = False
 
     def record(self, src: str, i: int):
         """At `${` in src: record the expansion's text up to its matching `}`."""
@@ -867,11 +918,17 @@ class Parser:
 
     def adopt(self, p: "Parser"):
         """Take a nested reader's findings."""
+        for c in p.cmds:
+            c.nested = True  # TXE-9375 (F1): inside a substitution, never a home-exempt command
         self.cmds.extend(p.cmds)
         self.writes.extend(p.writes)
         self.params.extend(p.params)
         self.ariths.extend(p.ariths)
         self.too_deep = self.too_deep or p.too_deep
+        self.functions = self.functions or p.functions
+        self.compounds = self.compounds or p.compounds
+        self.fd_assign = self.fd_assign or p.fd_assign
+        self.ariths_paren = self.ariths_paren or p.ariths_paren
 
     def parse(self) -> list:
         self.seq(None)
@@ -884,11 +941,13 @@ class Parser:
         self.too_deep = True
         return False
 
-    def sub(self, src: str) -> list:
-        """Commands in shell code found inside this one (backticks, here-document substitutions)."""
+    def sub(self, src: str, arith: bool = False) -> list:
+        """Commands in shell code found inside this one (backticks, here-document substitutions;
+        `arith` for an arithmetic body read as commands, TXE-9375 round 19)."""
         if not self.deeper():
             return []
         p = Parser(src, self.depth + 1)
+        p.arith_mode = arith
         found = p.parse()
         self.adopt(p)
         return found
@@ -947,6 +1006,12 @@ class Parser:
                 prev = done if op in ("|", "|&") else None
                 cur.piped_from = prev
             elif c == "(" and not cur.words:
+                # TXE-9375 (F1, step 1 on 67b0ceb8): a `( ... )` subshell or a `(( ... ))` command
+                # leaves a container that finish() does not append when it has no words or
+                # redirections, so home_exempt could not see it; it is flagged where it opens.
+                # Not in the arithmetic fallback, where `(` is grouping (round 19).
+                if not self.arith_mode:
+                    self.compounds = True
                 if s.startswith("((", self.i):
                     self.arithmetic("((")
                 else:
@@ -957,6 +1022,8 @@ class Parser:
                         self.depth -= 1
             elif c == "(":
                 self.i += 1  # a function definition's () or a stray bracket
+                if not self.arith_mode:  # `$(( 1 + (2) ))` is grouping (round 19)
+                    self.functions = True  # TXE-9375 (F1): code that may run later than its text
             elif s.startswith(("<(", ">("), self.i):
                 cur.words.append(self.word())
             elif (m := REDIRECT.match(s, self.i)) and (m.group(0)[0] in "<>&{" or not self.at_word_tail()):
@@ -975,6 +1042,9 @@ class Parser:
         op = op.lstrip("0123456789")
         if op.startswith("{"):
             fd, op = op[:op.index("}") + 1], op[op.index("}") + 1:]
+            # TXE-9375 (round 19): recorded where it is recognised, since a later `{X}>&-` removes
+            # the key from cur.fds; a `{NAME}` redirection assigns NAME in this shell.
+            self.fd_assign = True
         # The descriptor this redirection sets, as a number ("00" is stdin), a {name}, or the
         # operator's default: 0 for input, 1 for output.
         key = str(int(fd)) if fd.isdigit() else (fd or ("0" if op.startswith("<") else "1"))
@@ -1050,7 +1120,12 @@ class Parser:
             inner = inner.rstrip(" \t\n")
             inner = inner[:-1] if inner.endswith(")") else inner
         self.ariths.append(inner)
-        self.sub(inner)
+        if "(" in inner:
+            # TXE-9375 (round 20, root's ruling): a parenthesis in an arithmetic body withdraws the
+            # tilde exemption, deliberately: the fallback below reads it as a group, which this
+            # check will not tell apart from a real one.
+            self.ariths_paren = True
+        self.sub(inner, arith=True)
 
     def word(self) -> Word:
         s, w = self.s, Word()
@@ -1058,10 +1133,16 @@ class Parser:
             self.i += 2
             if self.deeper():
                 self.depth += 1
-                w.procsub = self.seq(")")
+                arith, self.arith_mode = self.arith_mode, False  # real shell code (round 19)
+                try:
+                    w.procsub = self.seq(")")
+                finally:
+                    self.arith_mode = arith
                 self.depth -= 1
+                for c in w.procsub:
+                    c.nested = True  # TXE-9375 (F1): inside a process substitution
             return w
-        start = self.expansions
+        start, begin, lead_tilde = self.expansions, self.i, False
         while self.i < len(s) and s[self.i] not in WORD_END:
             c = s[self.i]
             if c == "'":
@@ -1098,9 +1179,14 @@ class Parser:
                     # Pathname, brace or tilde expansion can replace the word (`python3 -c
                     # print\(\"x\ *\"\)` runs a file name as code), so it counts (TXE-8351 review).
                     self.expansions += 1
+                    if c == "~" and self.i == begin:
+                        # `~/`: not ~user, ~+, ~-, nor a bare `~`, which Registries.resolve does not
+                        # resolve to the home directory (plugin on 5a49d6fd)
+                        lead_tilde = s.startswith("~/", self.i)
                 w.text += c
                 self.i += 1
         w.expanded = self.expansions != start
+        w.home_tilde = lead_tilde and self.expansions == start + 1
         return w
 
     def substitution(self) -> str:
@@ -1115,7 +1201,13 @@ class Parser:
             self.i += 2
             if self.deeper():
                 self.depth += 1
-                self.seq(")")
+                # Real shell code, even inside an arithmetic body: its flags count (round 19).
+                arith, self.arith_mode = self.arith_mode, False
+                try:
+                    for c in self.seq(")"):
+                        c.nested = True  # TXE-9375 (F1): inside a command substitution (round 11)
+                finally:
+                    self.arith_mode = arith
                 self.depth -= 1
             return ""
         if s[self.i] == "`":
@@ -1821,6 +1913,7 @@ class Judge:
         self.env_assigned_names = []
         self.via = []  # wrappers and runners the current command was reached through
         self.nest = 0
+        self.pending = False  # TXE-9375 (F2): an UNKNOWN env or sudo word in this program() call
         # TXE-9373: set by refuses() at the top level of a tool call that the reader reads as ONE
         # simple command: shlex's tokens of the whole text (sole_command_tokens), which an inert
         # entry must equal word for word. None everywhere else.
@@ -1839,6 +1932,47 @@ class Judge:
         ctx = {**self.outer, **self.vars}
         ctx.update(n.partition("=")[::2] for n in self.env_assigned_names)
         return ctx
+
+    # ------------------------------------------- TXE-9375 (scope S3)
+    @staticmethod
+    def unresolved(w: Word) -> bool:
+        """A word the shell expands, in a position that runs it: refused (UNKNOWN) while a
+        mutant-consumer registry is involved in the call (one was read, one failed to read, or the
+        command changed into a directory the shell expands); elsewhere the literal judgement it
+        always had stays (README "Documented limits"). Nothing is resolved: no value is guessed.
+        The one exception is the hook's own home (F1): a word whose only expansion is a leading `~`
+        while the command cannot change HOME keeps the literal judgement, which resolves `~/`."""
+        if REG is None or not (REG.loaded or REG.errors or REG.dir_unknown):
+            return False
+        if Judge.home_word(w):
+            return False
+        REG.unresolved.append(w.text or "<an expanded word>")
+        return True
+
+    @staticmethod
+    def home_word(w: Word) -> bool:
+        """TXE-9375 (F1): `~/x` in a command home_exempt grants (only home_safe_command commands
+        before it, no construct, no HOME/BASH_ENV/ENV/PATH change, not nested). Not a
+        bare `~` (Registries.resolve resolves only `~/`), `"~/x"` or `\\~/x` (no expansion),
+        `~user`, `~+`, `~/x$Y` or `~/*` (more than the tilde), and not `$HOME/x` (a parameter
+        expansion, never exempt)."""
+        return getattr(w, "home_tilde", False) and w.procsub is None and REG is not None and REG.home_ok
+
+    def operand(self, w: Word, cmd=None, shell: bool = False, lang: str = "other") -> bool:
+        """An interpreter's script operand (also --rcfile, go run's files): today's judgement of its
+        text (the floor), then, when the shell expands it (`bash "$V"`, `python3 "$(x)"`,
+        `bash ~root/x`), UNKNOWN in a registry context (TXE-9375 decision A); `bash ~/x` while HOME
+        is the hook's keeps the literal judgement (Judge.home_word). A process substitution keeps its own
+        judgement (operand_is_mutant)."""
+        return operand_is_mutant(w, cmd, shell, self.depth, lang) or (
+            w.expanded and w.procsub is None and self.unresolved(w))
+
+    def change_dir(self, w) -> None:
+        """cd, pushd or env -C into a directory word the shell expands: the directory is unknown, so
+        every relative file run after it, and its registry, is unknown (Registries.dir_unknown)."""
+        if REG is not None and w is not None and (w.expanded or w.procsub is not None) and not self.home_word(w):
+            REG.cwd_changes = True
+            REG.dir_unknown = True
 
     def runs_mutation(self, cmd: Cmd) -> bool:
         self.env_assigned = []  # per command; never used to resolve a program
@@ -1886,10 +2020,15 @@ class Judge:
         """Runners and find -exec recurse here; past MAX_DEPTH levels the command is refused, so
         a deep chain cannot exhaust the stack and fail open."""
         self.nest += 1
+        outer_pending, self.pending = self.pending, False
         try:
-            return True if self.nest > MAX_DEPTH else self._program(words, cmd)
+            # TXE-9375 (F2): an UNKNOWN env or sudo word is recorded as pending while main's
+            # reading of the same command runs to its end (so main's own hit, and its message,
+            # come first), then joins the verdict here.
+            return True if self.nest > MAX_DEPTH else (self._program(words, cmd) or self.pending)
         finally:
             self.nest -= 1
+            self.pending = outer_pending
 
     def _program(self, words: list, cmd) -> bool:
         i = 0
@@ -1926,6 +2065,8 @@ class Judge:
                 # The target, quote-removed (`cd '/tmp/a b/txe'`), names a worktree whose registry
                 # judges what runs next, and the directory relative words run from (Registries.chdir).
                 REG.chdir(next((w.text for w in words[i + 1:] if not w.text.startswith("-")), ""))
+                # TXE-9375: a target the shell expands is an unknown directory (Judge.change_dir).
+                self.change_dir(next((w for w in words[i + 1:] if w.expanded or not w.text.startswith("-")), None))
             if prog == "let" and any(ARITH_SET.search(a.text) for a in words[i + 1:]):
                 if REG is not None:
                     REG.flag_set = True  # let evaluates its words as arithmetic
@@ -1938,7 +2079,7 @@ class Judge:
                 return self.ssh(words[i + 1:], cmd)
             if prog in WRAPPERS:
                 self.via.append(prog)
-                nxt = self.past_wrapper(prog, words, i + 1)
+                nxt = self.past_wrapper(prog, words, i + 1, cmd)
                 if isinstance(nxt, bool):
                     return nxt
                 i = nxt
@@ -1967,10 +2108,184 @@ class Judge:
                 return cand
         return None
 
-    def past_wrapper(self, prog: str, words: list, i: int) -> "int | bool":
+    @staticmethod
+    def env_option_unknown(t: str) -> bool:
+        """An env option word this guard does not read (TXE-9375): `-` (env -i), `-a`/`--argv0`,
+        an abbreviated or unknown long option, or a short cluster with a letter outside i, 0, v and
+        the value letters u, C, P, S."""
+        if t == "-":
+            return True
+        if t.startswith("--"):
+            return t.split("=", 1)[0] not in ENV_LONG
+        for ch in t[1:]:
+            if ch in "uCPS":
+                return False  # the rest of the cluster is its value
+            if ch not in "i0v":
+                return True
+        return False
+
+    def env_word_unknown(self, prog: str, w: Word) -> bool:
+        """A word before the program that env or sudo may read as an assignment, or that this guard
+        cannot read (TXE-9375): one the shell expands, a word holding `=` whose name is not an
+        identifier (env and sudo take EVERY such word as an assignment: `env 'BASH_FUNC_x%%=...'`,
+        `env 'A.B=1'`), or an env option this guard does not read."""
+        t = w.text
+        if w.expanded or w.procsub is not None:
+            return True
+        if "=" in t and not t.startswith("-") and not ASSIGN.match(t):
+            return True
+        return prog == "env" and t.startswith("-") and t != "--" and self.env_option_unknown(t)
+
+    def env_word_runs(self, words: list, i: int, cmd) -> bool:
+        """TXE-9375, for an env or sudo word env_word_unknown() names: refused when its value is an
+        exported bash function (BASH_FUNC_<name>%% or BASH_FUNC_<name>()) whose body is refused as
+        code, or whose body the shell expands (UNKNOWN in a registry context); when it, or any word
+        after it up to the word env certainly runs, is a word the shell expands (UNKNOWN there, with
+        no exception); or when the command started at any word from it on is refused (any_split),
+        so every reading of it is judged. The reading before TXE-9375 continues after it (the floor)."""
+        # Every exported function from this word on, not only this one (S3 review P1-1): env passes
+        # a whole chain of assignments (`env 'A%%=1' 'BASH_FUNC_x%%=...' bash -c x`).
+        for x in words[i:]:
+            name, eq, value = x.text.partition("=")
+            if eq and re.fullmatch(r"BASH_FUNC_.+(?:%%|\(\))", name):
+                if (x.expanded or x.procsub is not None) and self.unresolved(x):
+                    return True
+                if refuses(value, self.depth + 1, self.context()):
+                    return True
+        # Every word from this one on that the shell expands is UNKNOWN in a registry context, with
+        # no exception (S3 r3/r4, option A). It may be an exported function
+        # (`F='BASH_FUNC_x%%=...'; env 'A%%=1' "$F" bash -c x`), or itself an option that defines
+        # one and starts a shell (`X="-S 'BASH_FUNC_x%%=...' bash -c x"; env "$X" true`), so no
+        # program after it can be established. The scan ends only at a word env certainly runs:
+        # a literal word that is neither an option nor an assignment, with no option before it
+        # from this word on (an option may take it as its value: `env -a true "$F" ...`).
+        option = False
+        for x in words[i:]:
+            if x.expanded or x.procsub is not None:
+                if self.unresolved(x):
+                    return True
+            elif x.text.startswith("-"):
+                option = True
+            elif "=" not in x.text and not option:
+                break
+        return self.any_split(words, i, cmd)
+
+    def any_split(self, words: list, start: int, cmd) -> bool:
+        """The command may start at any word from `start` on: refused when any start is refused."""
+        return any(self.program(list(words[k:]), cmd) for k in range(start, len(words)))
+
+    def speculate(self, reading) -> bool:
+        """TXE-9375 (S3 r7): run a reading main never makes (every start of an env or sudo command,
+        an exported function's body as code) so that, when it does not refuse, it leaves no trace:
+        this Judge's state and the shared registry state are restored exactly as they were. A
+        candidate reading may assign (`env PATH=...`), change directory or load a registry, and
+        none of that may reach the reading main makes. Both are restored after a refusal too (S3
+        r8): a refusal under an approved launcher in its run form is allowed, and the commands
+        after it are judged on. Only the refusal's own records are kept, since the message and
+        the launcher read them: new hits, UNKNOWNs, launcher problems, registry errors and the
+        added count, and the flags that only make later judgement stricter (flag_set,
+        dir_unknown, cwd_changes). Its directory, registries and assignments are dropped."""
+        judge = copy.deepcopy(self.__dict__)
+        reg = copy.deepcopy(REG.__dict__) if REG is not None else None
+        verdict = reading()
+        kept = None
+        if verdict and REG is not None and reg is not None:
+            kept = {name: getattr(REG, name)[len(reg[name]):]
+                    for name in ("hits", "unresolved", "launcher_problems", "errors")}
+            kept.update(added=REG.added, flag_set=REG.flag_set, dir_unknown=REG.dir_unknown,
+                        cwd_changes=REG.cwd_changes)
+        self.__dict__.clear()
+        self.__dict__.update(judge)
+        if REG is not None and reg is not None:
+            REG.__dict__.clear()
+            REG.__dict__.update(reg)
+            if kept is not None:
+                for name in ("hits", "unresolved", "launcher_problems", "errors"):
+                    getattr(REG, name).extend(kept[name])
+                REG.added = kept["added"]
+                REG.flag_set = REG.flag_set or kept["flag_set"]
+                REG.dir_unknown = REG.dir_unknown or kept["dir_unknown"]
+                REG.cwd_changes = REG.cwd_changes or kept["cwd_changes"]
+        return verdict
+
+    @staticmethod
+    def added(verdict: bool) -> bool:
+        """TXE-9375 (S3 r6): count a refusal this change adds where main's reading would have gone
+        on. Any refusal ends the judgement of a command early, so a later literal consumer records
+        no hit; launcher_refuses() counts these (and every UNKNOWN) as a consumer, so no run-form
+        refusal main makes is lost."""
+        if verdict and REG is not None:
+            REG.added += 1
+        return verdict
+
+    def env_args_unknown(self, prog: str, words: list, i: int) -> bool:
+        """TXE-9375 (S3 r5): every argument position of env or sudo, checked before any is read, up
+        to the word it certainly runs: options and their values (attached or separate), `--` and
+        the words after it, and assignments. A word the shell expands is UNKNOWN in a registry
+        context (an expanded `-C`/`--chdir`/sudo `-D` value first marks the directory unknown, as
+        Judge.change_dir does); an exported function's literal body is judged as code. The
+        reading before TXE-9375 continues afterwards (the floor)."""
+        value_next = chdir_next = ended = False
+        for x in words[i:]:
+            t = x.text
+            if x.expanded or x.procsub is not None:
+                if self.unresolved(x):
+                    if chdir_next or (not ended and self.chdir_option(prog, t)):
+                        self.change_dir(x)  # so the refusal also names the unknown directory
+                    return True
+                value_next = chdir_next = False
+                continue
+            name, eq, value = t.partition("=")
+            if eq and re.fullmatch(r"BASH_FUNC_.+(?:%%|\(\))", name) and self.speculate(
+                    lambda body=value: refuses(body, self.depth + 1, self.context())):
+                return True  # the body, read as code main never reads, leaves no trace unless refused
+            if value_next:
+                value_next = chdir_next = False
+            elif t == "--" and not ended:
+                ended = True
+            elif not ended and t.startswith("-") and (len(t) > 1 or prog == "env"):
+                value_next = self.option_takes_value(prog, t)
+                chdir_next = value_next and self.chdir_option(prog, t)
+            elif not eq:
+                break  # the program: its own arguments are not env or sudo words
+        return False
+
+    # Short options that take a value (the rest of the cluster, or the next word), and the ones
+    # known to take none, for env and sudo (TXE-9375). A letter in neither may take a value.
+    VALUE_LETTERS = {"env": "uCPS", "sudo": "uaCcDghpRrtTU"}
+    FLAG_LETTERS = {"env": "i0v", "sudo": "AbBEeHiKklnPSsVv"}
+
+    @staticmethod
+    def chdir_option(prog: str, t: str) -> bool:
+        """env's -C/--chdir, or sudo's -D/--chdir and -R/--chroot, alone or in a short cluster."""
+        if t.startswith("--"):
+            return t.startswith("--chdir") or (prog == "sudo" and t.startswith("--chroot"))
+        letters = Judge.VALUE_LETTERS[prog]
+        k = next((n for n in range(1, len(t)) if t[n] in letters), None) if t.startswith("-") else None
+        return k is not None and t[k] in ("C" if prog == "env" else "DR")
+
+    @staticmethod
+    def option_takes_value(prog: str, t: str) -> bool:
+        """Whether option word `t` of env or sudo may take the next word as its value: a known
+        value option ending its cluster, or an option this guard does not know (which may)."""
+        if t.startswith("--"):
+            if "=" in t:
+                return False
+            return t in ("--unset", "--chdir", "--split-string") or t not in ENV_LONG if prog == "env" else True
+        if prog == "env" and t == "-":
+            return False
+        k = next((n for n in range(1, len(t)) if t[n] in Judge.VALUE_LETTERS[prog]), None)
+        if k is not None:
+            return k == len(t) - 1
+        return any(c not in Judge.FLAG_LETTERS[prog] for c in t[1:])  # a letter it does not know
+
+    def past_wrapper(self, prog: str, words: list, i: int, cmd=None) -> "int | bool":
         """Index of the wrapped command, or the verdict when the wrapper decides it: `command -v`
-        runs nothing, and `env -S STRING` runs STRING split into words."""
+        runs nothing, and `env -S STRING` runs STRING split into words. A word env_word_unknown()
+        names is also judged by env_word_runs() (TXE-9375) before it is read as before."""
         value_opts, positionals = WRAPPERS[prog]
+        if prog in ("env", "sudo") and self.added(self.env_args_unknown(prog, words, i)):
+            self.pending = True  # F2: refused, after main's reading below has run (Judge.program)
         while i < len(words):
             t = words[i].text
             if t == "--":
@@ -1982,6 +2297,10 @@ class Judge:
                     self.env_assigned.append(words[i].text.partition("=")[2])
                     self.env_assigned_names.append(words[i].text)
                     i += 1
+                if prog == "env" and i < len(words) and self.env_word_unknown(prog, words[i]) \
+                        and not words[i].text.startswith("-") \
+                        and self.added(self.speculate(lambda: self.env_word_runs(words, i, cmd))):
+                    self.pending = True  # `env -- 'A%%=1' bash X`; refused after main's reading (F2)
                 break
             if prog == "command" and t in ("-v", "-V"):
                 return False
@@ -1989,6 +2308,13 @@ class Judge:
                     t.startswith("-") and not t.startswith("--") and "C" in t[1:])):  # -C, -iC DIR
                 REG.cwd_changes = True  # env -C DIR: the wrapped command runs elsewhere (parsed form)
                 REG.chdir(env_chdir_value(t, words, i))  # TXE-9363: its decoded DIR, as cd's
+                # TXE-9375: a DIR the shell expands (its own word, or attached to this one) is unknown.
+                kc = next((n for n in range(1, len(t)) if t[n] in "uCPS"), None) if not t.startswith("--") else None
+                own = t == "--chdir" or (kc is not None and t[kc] == "C" and kc == len(t) - 1)
+                self.change_dir(words[i + 1] if own and i + 1 < len(words) else words[i])
+            if prog in ("env", "sudo") and self.env_word_unknown(prog, words[i]) \
+                    and self.added(self.speculate(lambda: self.env_word_runs(words, i, cmd))):
+                self.pending = True  # refused after main's reading of this command has run (F2)
             # env's short options, clustered or not, through one decoder (review 5): the first
             # value-taking letter (u, C, P, S) takes the rest of the cluster, or the next word.
             k = next((n for n in range(1, len(t)) if t[n] in "uCPS"), None) \
@@ -2158,7 +2484,31 @@ class Judge:
         if TOOLS.match(prog):
             return True
         if prog in ("source", "."):
-            return bool(args) and (mutant_named(args[0].text) or runs_unjudgeable(args[0].text))
+            # The file it reads; one the shell expands is UNKNOWN in a registry context (TXE-9375).
+            # `source [-p PATH] [--] FILE` (bash 5.3 adds -p): FILE is judged after the options (S3
+            # review P1-2, plugin on d2d4b7bf). A -p value the shell expands, or any other option
+            # word, is UNKNOWN in a registry context. The first word keeps the judgement it had.
+            if not args:
+                return False
+            if mutant_named(args[0].text) or runs_unjudgeable(args[0].text):
+                return True  # main's judgement first, so its hit and message lead (F2)
+            ops, k = [args[0]], 0
+            while k < len(args) and args[k].text.startswith("-") and args[k].text not in ("-", "--"):
+                if args[k].text == "-p" or args[k].text.startswith("-p"):
+                    value = args[k + 1] if args[k].text == "-p" and k + 1 < len(args) else args[k]
+                    if value.expanded and value.procsub is None and self.unresolved(value):
+                        return True
+                    k += 2 if args[k].text == "-p" else 1
+                elif self.unresolved(args[k]):
+                    return True  # an option this guard does not read
+                else:
+                    k += 1
+            if k < len(args) and args[k].text == "--":
+                k += 1
+            if 0 < k < len(args):
+                ops.append(args[k])
+            return self.added(any(mutant_named(a.text) or runs_unjudgeable(a.text) for a in ops[1:])) or any(
+                a.expanded and a.procsub is None and self.unresolved(a) for a in ops)
         if prog == "eval":
             return refuses(" ".join(a.text for a in args), self.depth + 1, self.context())
         if w0.procsub is None:
@@ -2210,7 +2560,7 @@ class Judge:
         is_approved = w0.procsub is None and w0.text in approved
         texts = [a.text for a in args]
         dd = texts.index("--") if "--" in texts else None
-        before = len(REG.hits)
+        before, before_unknown, before_added = len(REG.hits), len(REG.unresolved), REG.added
         direct = any(REG.executable(a.text) for a in args if a.procsub is None)
         runs = self.program(list(args[dd + 1:] if dd is not None else args), None)
         if not runs and dd is None:
@@ -2221,7 +2571,12 @@ class Judge:
                     break
         # A hit is recorded only for a consumer, an unverified data file, or (registry unreadable) an
         # unjudgeable target, so any new hit means the launcher's command involves one.
-        consumer = direct or len(REG.hits) > before
+        # TXE-9375 (S3 r6): an UNKNOWN, or any other refusal this change adds (Judge.added), under
+        # the launcher counts as a consumer. It ends the judgement of the launcher's command early,
+        # before a later literal consumer could record its hit; counting it keeps every run-form
+        # refusal main makes, and is stricter otherwise (the command may run one).
+        consumer = direct or len(REG.hits) > before or len(REG.unresolved) > before_unknown \
+            or REG.added > before_added
         problems = []
         if not is_approved:
             if not (consumer or runs):
@@ -2334,10 +2689,11 @@ class Judge:
                 if "=" in t:
                     value = Word()
                     value.text = t.split("=", 1)[1]
+                    value.expanded = args[j].expanded  # `--rcfile="$X"` (TXE-9375)
                 else:
                     value = args[j + 1] if j + 1 < len(args) else Word()
-                if value.text or value.procsub is not None:
-                    if operand_is_mutant(value, cmd, True, self.depth):
+                if value.text or value.procsub is not None or value.expanded:
+                    if self.operand(value, cmd, True):
                         return True
                 j += 1 if "=" in t else 2
             elif t in ("-o", "+o", "-O", "+O"):
@@ -2353,7 +2709,7 @@ class Judge:
         if from_stdin:  # bash -s [args]: the program is stdin, the words are its arguments
             return stdin_is_mutant(cmd, True, self.depth)
         if j < len(args) and args[j].text not in ("-", "/dev/stdin"):
-            return operand_is_mutant(args[j], cmd, True, self.depth)
+            return self.operand(args[j], cmd, True)
         return stdin_is_mutant(cmd, True, self.depth)
 
     def python_names(self) -> list:
@@ -2473,7 +2829,7 @@ class Judge:
         if j < len(args) and args[j].text not in ("-", "/dev/stdin"):
             # A script operand (or a descriptor holding the program) is never a clearance form.
             lang = "python-strict" if self.view_allowed(flags) else "python-expanded"
-            return (operand_is_mutant(args[j], cmd, False, self.depth, lang)
+            return (self.operand(args[j], cmd, False, lang)
                     or self.interactive_stdin(flags, cmd))
         return stdin_is_mutant(cmd, False, self.depth, self.python_lang(flags, unsupported))
 
@@ -2535,7 +2891,7 @@ class Judge:
                 # (`node --some-flag x mutants.js`), so a later word naming a mutant script is refused.
                 if names_mutant_script(args[j + 1:]):
                     return True
-            return operand_is_mutant(first, cmd, False, self.depth)
+            return self.operand(first, cmd, False)
         return stdin_is_mutant(cmd, False, self.depth)
 
     def perl_ruby(self, prog: str, args: list, cmd) -> bool:
@@ -2613,7 +2969,7 @@ class Judge:
         if code:
             return False  # -e code runs instead of a script; the words after it are its arguments
         if j < len(args) and args[j].text not in ("-", "/dev/stdin"):
-            return operand_is_mutant(args[j], cmd, False, self.depth)
+            return self.operand(args[j], cmd, False)
         return stdin_is_mutant(cmd, False, self.depth)
 
     def go_exec_runs_mutant(self, words: list, env: list) -> bool:
@@ -2656,7 +3012,7 @@ class Judge:
                 break
             ops.append(args[j])
             j += 1
-        return any(operand_is_mutant(o) for o in ops)
+        return any(self.operand(o) for o in ops)
 
     def runner(self, prog: str, args: list, cmd) -> bool:
         self.via.append(prog)
@@ -2961,10 +3317,226 @@ def refuses(command: str, depth: int = 0, outer=None) -> bool:
         judge.raw_command = command
     if sets_flag_in_expansions(parser, judge):
         return True
-    verdict = any(judge.runs_mutation(cmd) for cmd in cmds) or hand_mutation_run(command, cmds, parser.writes)
+    # TXE-9375 (F1): which of these commands still see the hook's HOME (home_exempt); REG.home_ok
+    # says, while each command is judged, whether a leading `~/` in it is the hook's home.
+    exempt = home_exempt(command, parser, cmds)
+    # Code read as a nested shell's (bash -c, eval, env -S, a wrapper's payload) is expanded by that
+    # shell, whose HOME a wrapper may have reset (sudo -H/-i, su, env -i): never exempt there.
+    # The caller's flag is saved as it was and restored exactly (round 12: restoring the narrowed
+    # value left the caller's own, caller-expanded `~/` operand UNKNOWN after a nested parse).
+    saved = REG.home_ok if REG is not None else True
+    eligible = saved and depth == 0 and outer is None
+    verdict = False
+    try:
+        for k, cmd in enumerate(cmds):
+            if REG is not None:
+                REG.home_ok = eligible and exempt[k]
+            if judge.runs_mutation(cmd):
+                verdict = True
+                break
+    finally:
+        if REG is not None:
+            REG.home_ok = saved
+    verdict = verdict or hand_mutation_run(command, cmds, parser.writes)
     # An arithmetic body that expands a variable (`(( $V = 1 ))`) assigns whatever the variable
     # names: judged once the command's assignments are known.
     return verdict or sets_flag_in_expansions(parser, judge, indirect=True)
+
+
+# TXE-9375 (F1, root's allowlist form). Only the shell running the command can change the HOME
+# its `~/` expands from: an external program runs as a child process and cannot change it. The
+# risk is the shell's own builtins and constructs, so a command may come before an exempt `~/`
+# only when its program is one of these, each listed with why it cannot change HOME:
+HOME_SAFE_BUILTINS = {
+    "cd": "changes PWD, OLDPWD and the directory only",
+    "pushd": "changes the directory stack, PWD and OLDPWD only",
+    "popd": "changes the directory stack, PWD and OLDPWD only",
+    "pwd": "prints the directory; assigns nothing",
+    "echo": "prints its arguments; assigns nothing",
+    "true": "assigns nothing",
+    "false": "assigns nothing",
+    ":": "assigns nothing itself (its arguments' expansions are checked by home_exempt)",
+    # printf is NOT here: its %n conversion assigns a variable named by an argument, -v or not
+    # (`N=HO; printf '%n' "${N}ME"` sets HOME; round 11). Formats are not parsed.
+    "test": "evaluates no assignment unless an operand holds an array subscript, which withdraws it",
+    "[": "as test",
+}
+# External programs: none is a bash builtin or keyword, so each runs as a separate process. The
+# call defines no function (home_exempt), and a non-interactive shell expands no alias, so the
+# name cannot mean anything else. A path to one of them (`/usr/bin/git`, `~/.pyenv/.../python3`)
+# names the same program. env is listed only without an assignment (home_safe_command).
+HOME_SAFE_PROGRAMS = {
+    "bash", "sh", "zsh", "python", "python3", "node", "env", "git", "go", "rx", "kubectl", "gh", "orca",
+    "ls", "cat", "grep", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "sed", "awk", "find", "xargs",
+    "mkdir", "rm", "cp", "mv", "touch", "chmod", "ln", "date", "sleep", "shasum", "sha256sum", "diff",
+    "jq", "curl", "docker", "make", "tee", "uname", "id", "whoami", "hostname", "realpath", "readlink",
+    "dirname", "basename", "stat", "du", "df", "tar", "gzip", "timeout", "gtimeout", "nohup",
+}
+# A command whose first word is one of these is a compound command or a construct that can run
+# its commands again, later, or under other state: no `~/` in the call is exempt.
+HOME_CONSTRUCTS = KEYWORDS | DATA_KEYWORDS | {"function", "coproc", "[[", "]]"}
+# Arithmetic made only of numbers and operators: no name bash could evaluate, recursively, as an
+# expression that assigns (home_exempt). The grammar is exact (root's condition on (g)):
+# - decimal digits only: no base notation (`16#ff`) or `0x1f`. Their letters are digits, not
+#   names, but the grammar admits no letter at all, so no form needs a case analysis;
+# - whitespace is space, tab and newline, as bash reads it (not every Unicode space);
+# - operators + - * / % ( ) < > = ! & | ^ ~ ? : and the comma. Without a name nothing can be
+#   assigned, so a malformed body (`1 +`, `1 = 2`) only errors;
+# - anything else (a letter, `$`, `[`, `#`, `.`, `@`, `_`, a quote, a backslash) withdraws the
+#   exemption: it is never evaluated here.
+ARITH_NUMERIC = re.compile(r"[0-9 \t\n+\-*/%()<>=!&|^~?:,]*")
+# A parameter transform, `${NAME@op}` or `${NAME[sub]@op}`: the operator only directly after the
+# name (as PARAM_HEAD reads it) and an optional subscript (round 15). `@P` at the end of a
+# fallback or pattern word (`${X:-mail@P}`, `${X%mail@P}`) is text, not a transform.
+PARAM_TRANSFORM = re.compile(r"\$\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[[^\]]*\])?@[A-Za-z]\}$")
+# Integer constants written with letters (round 13, the coordinator's ruling): `BASE#DIGITS`
+# (`16#ff`, `64#a@_`) and `0xHEX`. Their letters are digits of one constant, which names no
+# variable; a constant cannot be glued to a name (the look-behind), and a letter left over after
+# one (`0xfg`) still fails ARITH_NUMERIC.
+ARITH_CONSTANT = re.compile(r"(?<![0-9A-Za-z_@#])(?:[0-9]+#[0-9A-Za-z@_]+|0[xX][0-9a-fA-F]+)")
+
+
+def arith_numeric(body: str) -> bool:
+    """TXE-9375 (F1, g): this arithmetic text names no variable: only decimal numbers, the
+    ARITH_CONSTANT forms, whitespace and operators (ARITH_NUMERIC)."""
+    return bool(ARITH_NUMERIC.fullmatch(ARITH_CONSTANT.sub("0", body)))
+
+
+# Bash variables whose assignment does more than store text (round 13): evaluated as arithmetic
+# (RANDOM, SRANDOM, SECONDS, LINENO, HISTCMD, OPTIND, EPOCHSECONDS, EPOCHREALTIME), or changing how
+# later commands are found, read or run (HOME, PATH, CDPATH, ENV, BASH_ENV, IFS, GLOBIGNORE,
+# SHELLOPTS, BASHOPTS, POSIXLY_CORRECT, PS4, PROMPT_COMMAND, FUNCNEST, DIRSTACK, PWD, OLDPWD), the
+# integer variables below, and every name starting BASH (BASHPID, BASH_ARGV0, BASH_COMPAT, ...).
+# An assignment to any of them is not a safe command (home_safe_command).
+HOME_SPECIAL_VARS = {"RANDOM", "SRANDOM", "SECONDS", "LINENO", "HISTCMD", "OPTIND", "EPOCHSECONDS",
+                     "EPOCHREALTIME", "HOME", "PATH", "CDPATH", "ENV", "BASH_ENV", "IFS", "GLOBIGNORE",
+                     "SHELLOPTS", "BASHOPTS", "POSIXLY_CORRECT", "PS4", "PROMPT_COMMAND", "FUNCNEST",
+                     "DIRSTACK", "PWD", "OLDPWD",
+                     # integer-attributed or integer-read variables, failed closed whether or not a
+                     # given bash version evaluates the value (plugin on 3b7e75f5: BASHPID is
+                     # integer, so its value is evaluated before the assignment is dropped)
+                     "PPID", "UID", "EUID", "GROUPS", "HISTSIZE", "HISTFILESIZE", "TMOUT", "MAILCHECK",
+                     "OPTERR", "COLUMNS", "LINES", "SHLVL"}
+# A plain assignment value (after quote removal): printable characters, space and tab, but no
+# `[`, `]`, `(`, `)`, `$`, backquote, `{` or `}`. A value reaches arithmetic only through a special
+# name (refused above), the integer attribute (set only by declare/typeset/local -i, none of which
+# is a safe command), or a subscript or compound array assignment, which needs those brackets.
+# No backslash either (plugin on 3b7e75f5): `${X@P}` and `$'...'`-style decoding turn `\044` into
+# `$`, so a value with a backslash is not plain.
+PLAIN_VALUE = re.compile(r"[ \tA-Za-z0-9!\"#%&'*+,\-./:;<=>?@^_|~]*")
+
+
+def home_safe_command(cmd: "Cmd") -> bool:
+    """TXE-9375 (F1): this command cannot change HOME for the commands after it. Its program is
+    a literal word (or a leading `~/` path) naming a HOME_SAFE_BUILTINS entry or, as a bare name
+    or a path, a HOME_SAFE_PROGRAMS entry, with the stated conditions; a command that is only
+    assignments (whose names home_exempt checks) also qualifies. Anything else (a wrapper such
+    as command, builtin, exec or time, an option where the program should be, a program the
+    shell expands, any other builtin) withdraws the exemption from everything after it."""
+    if getattr(cmd, "group", None):
+        return False
+    words = cmd.words
+    # An assignment-looking word the shell expands (`HO$Z=x` is a program word, not an assignment)
+    # is taken as the program, which then is not safe.
+    p = next((k for k, w in enumerate(words) if not ASSIGN.match(w.text) or w.expanded), len(words))
+    for w in words[:p]:
+        name, _, value = w.text.partition("=")
+        name = name.rstrip("+")
+        if "[" in name:
+            return False  # `a[i]=x`: the subscript is arithmetic, evaluated recursively
+        if name in HOME_SPECIAL_VARS or name.startswith("BASH"):  # BASHPID, BASHOPTS, BASH_*
+            return False  # `RANDOM='a[...]'` is evaluated as arithmetic (round 13), and so on
+        if not PLAIN_VALUE.fullmatch(value):
+            return False  # a value with brackets, `$` or braces is not plain
+    if p == len(words):
+        return True
+    prog, args = words[p], words[p + 1:]
+    if prog.procsub is not None or (prog.expanded and not prog.home_tilde):
+        return False
+    name = prog.text
+    if "/" in name:
+        return os.path.basename(name) in HOME_SAFE_PROGRAMS
+    if name in HOME_SAFE_BUILTINS:
+        if name in ("test", "["):
+            return not any("[" in a.text or a.expanded for a in args if a.text != "]")
+        return True
+    if name in HOME_SAFE_PROGRAMS:
+        return name != "env" or not any("=" in a.text or a.expanded for a in args)
+    return False
+
+
+def home_exempt(command: str, parser: "Parser", cmds: list) -> list:
+    """TXE-9375 (F1): for each command of the parse (in text order), whether a word in it whose
+    only expansion is a leading `~/` (Word.home_tilde) is the hook's home directory. True only
+    when every command before it is home_safe_command, it is not inside a command substitution,
+    a process substitution or a here-document (Cmd.nested), and the call as a whole has none of:
+    - a group, a function definition, or a command starting with a keyword or construct
+      (HOME_CONSTRUCTS: if, !, {, time, while, for, case, [[ ...), whose commands may run
+      again, later or under other state;
+    - a word naming HOME or BASH_ENV, or assigning ENV or PATH (a prefix, `env X=`, `export X=`),
+      since HOME, the startup file a nested bash reads, or what a name runs may change;
+    - a `${HOME=...}`-style or `${ cmd; }`/`${| cmd; }` expansion, or arithmetic through `$`,
+      `[` or one of those names.
+    - a redirection that assigns a descriptor to a variable (`{HOME}>f`, `{X}>f`);
+    - the text HOME or BASH_ENV anywhere in the raw command (a backstop to the word checks).
+    Otherwise every command's tilde stays UNKNOWN."""
+    none = [False] * len(cmds)
+    # Bash removes a backslash-newline from its input before it tokenises, so a continuation can
+    # form `${`, `{X}>`, a keyword or HOME across the break, and this parse, which runs on the raw
+    # text, never sees it (round 17: `$\<nl>{X@P}`, `{X}\<nl>>f`). Any backslash-newline anywhere in
+    # the call withdraws the exemption: also inside single quotes, where bash keeps it, because
+    # telling quotes apart here would need comment and here-document awareness, and an apostrophe
+    # misread as a quote would hide a later continuation (fail closed; class (g)).
+    if "\\\n" in command:
+        return none
+    # The normalised reads below stay as defence in depth for the recorded spans.
+    command = command.replace("\\\n", "")
+    params = [p.replace("\\\n", "") for p in parser.params]
+    ariths = [a.replace("\\\n", "") for a in parser.ariths]
+    if parser.functions or parser.compounds or parser.ariths_paren or "HOME" in command or "BASH_ENV" in command:
+        return none
+    if parser.fd_assign or any(str(key).startswith("{") for cmd in cmds for key in cmd.fds):
+        return none  # `{NAME}>file` assigns NAME in this shell, even on echo (plugin on ceab8896)
+    if any("\\" in p for p in params):
+        return none
+    if any(re.match(r"\$\{[\s|]", p) or re.search(r"(HOME|BASH_ENV|ENV|PATH)\s*:?=", p) for p in params):
+        return none
+    # Bash evaluates a variable named in arithmetic as an expression, recursively, so `X` whose
+    # value is `HOME=5` assigns HOME (plugin on 18826dcf). Arithmetic is harmless only when it
+    # holds numbers and operators: an arithmetic body, a `${V:off:len}` offset or length, and an
+    # array subscript (`${a[i]}`, `a[i]=x`) are all arithmetic; `$[...]` is the old spelling.
+    if any(not arith_numeric(a) for a in ariths) or "$[" in command:
+        return none
+    # The arithmetic inside a parameter expansion (a subscript, a `${V:off:len}` offset or length)
+    # through the same extractor the trust-bit check uses (param_arithmetic; round 12). A span it
+    # does not understand comes back whole, so it fails the numeric test (fail closed).
+    if any(not arith_numeric(part) for p in params for part in param_arithmetic(p)):
+        return none
+    if any(p.startswith("${!") for p in params):
+        return none  # `${!N}`: N's value names the parameter, and a subscript in it is arithmetic
+    if any(PARAM_TRANSFORM.match(p) for p in params):
+        return none  # `${X@P}` expands X's value as a prompt (escapes decoded, then expanded)
+    for cmd in cmds:
+        if getattr(cmd, "group", None):
+            return none
+        words = cmd.words
+        p = next((k for k, w in enumerate(words) if not ASSIGN.match(w.text)), len(words))
+        if p < len(words) and words[p].text in HOME_CONSTRUCTS:
+            return none
+        for w in words:
+            if "HOME" in w.text or "BASH_ENV" in w.text or re.match(r"(ENV|PATH)(\[[^]]*\])?\+?=", w.text):
+                return none
+    out, safe = [], True
+    for cmd in cmds:
+        if getattr(cmd, "nested", False):
+            # Inside a command or process substitution or an arithmetic body (round 11): never
+            # exempt, and not part of the chain either, since a substitution runs in a subshell
+            # that cannot change this shell's HOME, and arithmetic that could is refused above.
+            out.append(False)
+            continue
+        out.append(safe)
+        safe = safe and home_safe_command(cmd)
+    return out
 
 
 def sets_flag_in_expansions(parser: "Parser", judge: "Judge", indirect: bool = False) -> bool:

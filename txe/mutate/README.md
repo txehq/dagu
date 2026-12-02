@@ -932,11 +932,298 @@ and process substitution, redirections, here-documents) and judges only what wou
     judged as always. Any prefix assignment, wrapper, extra or reordered option,
     cluster, nesting or neighbouring command gets ordinary judgement, and so does bare
     `bash -n FILE`. A query word or wrapper name elsewhere in a command authorises nothing.
-  - **Known gaps that predate this change, tracked as TXE-9375** (not refused, and not widened by
-    this change): a script operand held in a variable (`bash "$V"`), and an env assignment whose
-    name is not an identifier (`env 'A%%=x' bash <consumer>`). Not every execution form is
-    covered.
+  - Two gaps that predated this change, a script operand held in a variable (`bash "$V"`) and an
+    env assignment whose name is not an identifier (`env 'A%%=x' bash <consumer>`), are closed by
+    TXE-9375 (below). Not every execution form is covered.
   - The tests are in `guard_mention_test.go`.
+- **TXE-9375: script operands the shell expands, and env/sudo assignment-like words.** Exactly two
+  forms ran a registered consumer and were allowed: `V=<consumer>; bash "$V"`, and
+  `env 'BASH_FUNC_x%%=() { :; }' bash <consumer>`. This change closes those two forms and claims
+  nothing more. The literal judgement is a floor: nothing refused before is allowed now.
+  - **Script operands.** An interpreter's script operand that the shell expands is refused as
+    UNKNOWN (`Refused (TXE-9375)`) while a mutant-consumer registry is involved in the call (one
+    was read, or one failed to read). That covers `bash "$V"`, `python3 "$(x)"`, `node "$1"`,
+    `bash "$HOME/x.sh"`, `--rcfile "$X"`/`--rcfile="$X"`, `source "$V"`/`. "$V"` (also after `-p
+    PATH` and `--`; a `-p` value the shell expands, or another option before the file, is UNKNOWN
+    too), and go run's files.
+    Nothing is resolved: the guard never guesses a value, so it never guesses one wrong. A `cd`,
+    `pushd` or `env -C` into a directory the shell expands makes every relative file run after it
+    unknown, in any repository.
+  - **The home directory (an allowlist).** One expansion has a value the hook knows: a word whose
+    only expansion is an unquoted `~/` that starts it (`~/x.sh`) is the hook's home directory,
+    and keeps the literal judgement, which already resolves `~/`. Only the shell running the
+    command can change the HOME that `~/` expands from; an external program runs as a child and
+    cannot. So the exemption holds only when every command BEFORE the tilde's command is one of
+    these (home_safe_command), each with its reason in the code:
+    - builtins: `cd`, `pushd`, `popd` (the directory only), `pwd`, `echo`, `true`, `false`, `:`,
+      `test`/`[` without an array subscript in an operand (not `printf`: its `%n` assigns the
+      variable an argument names, with or without `-v`);
+    - external programs, by name or by path (none is a bash builtin, and the call defines no
+      function): bash, sh, zsh, python, python3, node, env (without an assignment), git, go, rx,
+      kubectl, gh, orca, ls, cat, grep, head, tail, wc, sort, uniq, cut, tr, sed, awk, find, xargs,
+      mkdir, rm, cp, mv, touch, chmod, ln, date, sleep, shasum, sha256sum, diff, jq, curl, docker,
+      make, tee, uname, id, whoami, hostname, realpath, readlink, dirname, basename, stat, du, df,
+      tar, gzip, timeout, gtimeout, nohup;
+    - a command that is only assignments.
+
+    Any other command before it withdraws the exemption, as do a program word the shell expands
+    (`$E`, `X=$(cmd)`) and a wrapper such as `command`, `builtin`, `exec` or `time`. In the whole
+    call there must also be no group or subshell, function definition, keyword or compound command
+    (`if`, `!`, `{`, `for`, `while`, `case`, `[[`), no word naming HOME or BASH_ENV or assigning
+    ENV or PATH, no `${HOME:=...}`, `${ cmd; }` or `${| cmd; }`, no arithmetic (a `(( ))` or
+    `$(( ))` body, an array subscript, a `${V:off:len}` offset or length, `$[...]`) that is not
+    only numbers and operators, no indirect expansion (`${!N}`), no `{NAME}>file` redirection (it assigns NAME), and no `HOME` or `BASH_ENV` in the raw
+    text at all. A command or process substitution, or an arithmetic body, runs in a subshell or
+    assigns nothing the checks above allow, so it does not withdraw the exemption from later
+    commands (`echo "$(npm v)"; bash ~/x.sh`, `echo $((1 + 2)); bash ~/x.sh`); but a tilde inside a
+    command or process substitution, or in code a nested shell
+    reads (`bash -c '...'`, `eval`, `env -S`, a `sudo -H` payload), whose HOME a wrapper may have
+    reset, is never exempt; one the calling shell expands before a wrapper runs
+    (`sudo bash ~/x.sh`) is. Otherwise the tilde
+    is UNKNOWN like any other expansion, as are a bare `~`, `~user`, `~+`, `~-`, a quoted or
+    escaped tilde with another expansion, a tilde with any other expansion (`~/x$Y`, `~/*.sh`),
+    and `$HOME/x`, which is never exempt. The remedy is to spell the full path, when that
+    preserves the intended target; it is never a way around a refusal for a genuine consumer.
+
+    The allowlist is not widened for convenience in this change; any new entry needs evidence and
+    review.
+
+  - **TXE-9375: the final list of accepted behaviour changes against main.** Main is the
+    installed guard before TXE-9375. The ticket's core additions are described in the bullets
+    above: script operands the shell expands ("Script operands"), env and sudo argument words
+    ("env and sudo"), the launcher and speculation rules ("Under the installed launcher",
+    "Readings main never makes leave no trace"), and their deliberate false positives
+    ("Deliberate false positives", below). This list adds the ruled changes beyond those. Each
+    item below was ALLOWED by main and is REFUSED by this change, accepted by root as an
+    intentional conservative refusal. No false-positive rate is
+    claimed; the examples are the observed or constructed cases. The remedy, where one exists, is
+    a semantically equivalent form: the directory or path written literally. It is never a way
+    around a refusal for a genuine consumer.
+    - **Ruling A.** A relative script run after a `cd`, `pushd` or `env -C` into a directory the
+      shell expands is UNKNOWN in any repository: `D=/home/u/briefs; cd $D; bash launch.sh`
+      (main's recorded "Observed false positive 3", pinned by TestGuardExpandIntentionalChanges).
+      Remedy: `cd /home/u/briefs; bash launch.sh`.
+    - **Launcher (a behaviour class).** In a registry context (launcher_refuses acts only there),
+      under the installed launcher (`~/.coding_global/bin/mutate-sandboxed`) OUTSIDE its run
+      form (no valid `--tree` and `--image sha256:...`), the launcher allows a command that
+      names or runs no consumer and refuses one that does (launcher_refuses). This change makes
+      it treat, as consumer evidence, ANY of the following found while it judges the launcher's
+      command (guard-hook.py, launcher_refuses: the `consumer` expression counts the growth of
+      REG.unresolved and REG.added):
+      - an UNKNOWN (an expanded script operand, a directory the shell expands, an env or sudo
+        word the shell expands);
+      - a refusal from this change's env and sudo readings (Judge.added at env_args_unknown and
+        at both env_word_runs sites): an exported-function body refused as code, or the command
+        refused when read as starting at a later word (any_split), for example a mutation tool
+        taken as the program;
+      - a refusal of `source`'s operand after its options.
+
+      The call is then refused for the missing run form. Main allows such a call whenever its
+      own reading of the child either refuses without recording a consumer hit (which ends its
+      judgement first), or does not refuse at all.
+
+      This is CONSERVATIVE PROPAGATION, not proof of a consumer. Any speculative refusal in the
+      child counts as consumer evidence, whether or not the command really invokes a registered
+      consumer. What main counts is a registered-consumer match, a recorded hit: a literal
+      registered path as a script operand, or as any direct argument of the launcher. Even that
+      does not prove execution, because a consumer path passed as data (to `echo`) matches too.
+      The class also takes in text that is not a real
+      consumer invocation and that main allows: `env -a mutmut true` names a mutation tool but
+      no consumer at all, and `bash "$V"` refuses because `$V` cannot be resolved, whatever it
+      holds. That is intended: such a call may run a consumer, the guard cannot tell, and the
+      remedy is the run form, which costs a legitimate call nothing. Measured or traced
+      EXAMPLES of the class, NOT an exhaustive list:
+      - `~/.coding_global/bin/mutate-sandboxed -- bash -c "sudo -- 'BASH_FUNC_x%%=() { python3 mutants.py; }' true; bash ops/ci/test-merge-pr.sh; true"`
+      - `~/.coding_global/bin/mutate-sandboxed -- bash -c "env -u HOME -- 'BASH_FUNC_x%%=() { python3 mutants.py; }' true; bash ops/ci/test-merge-pr.sh; true"`
+      - `~/.coding_global/bin/mutate-sandboxed -- bash -c "env 'BASH_FUNC_x%%=() { python3 mutants.py; }' true; bash ops/ci/test-merge-pr.sh; true"`
+        (these three were measured: the RED run on PR #329's tests-first commit)
+      - `~/.coding_global/bin/mutate-sandboxed -- env -a mutmut true`, where `mutmut` is not
+        registered (traced by review round 23: main's env reading skips `-a` and refuses
+        `mutmut` as a tool, without a consumer hit)
+      - `~/.coding_global/bin/mutate-sandboxed -- bash "$V"`, with no run form (an UNKNOWN
+        operand; traced: main's reading refuses nothing)
+
+      The sanctioned allowance is unchanged: the installed launcher in its run form. Boundary
+      cases for review, each with its verdict at this change and at main, read from
+      guard-hook.py (judge returns launcher_refuses directly for the launcher; nothing here was
+      run). Where the verdict changes from main, the case says so. `<hex>` is 64 hex digits.
+      - Run form, each run-form option spelling, with a consumer:
+        `~/.coding_global/bin/mutate-sandboxed --tree d --image sha256:<hex> -- bash ops/ci/test-merge-pr.sh`,
+        and the same with `--tree=d` and `--image=sha256:<hex>`, or with `--mutants l.json`
+        added. ALLOWED, as at main. `consumer` is true (a hit), `--` is present, `--tree` and
+        a matching `--image` are present, and no option is a registered consumer, so
+        `problems` is empty.
+      - Run form whose child is a refused tool or an UNKNOWN:
+        `~/.coding_global/bin/mutate-sandboxed --tree d --image sha256:<hex> -- env -a mutmut true`,
+        and `... -- bash "$V"`. ALLOWED, as at main. `consumer` is now true, but the run form
+        is valid, so `problems` is empty and launcher_refuses returns False. The refused child
+        does not make the launcher call a refusal; the runner sandboxes it.
+      - No run form, with an allowed child: `~/.coding_global/bin/mutate-sandboxed -- ls`,
+        `... -- echo "$V"`, `... -- cat "$V"` (reads are not script operands, so no UNKNOWN).
+        ALLOWED, as at main: no hit, no UNKNOWN, no added refusal, so `consumer` is false.
+      - No run form, with a child this change newly refuses: CHANGED, newly refused. This is
+        the class above.
+      - Run form missing an option or with a bad image (`--image sha256:abc`, no `--tree`, no
+        `--`):
+        - (d1) with a consumer: REFUSED, as at main;
+        - (d2) with a child that is only an UNKNOWN or an added refusal
+          (`~/.coding_global/bin/mutate-sandboxed --image sha256:abc -- bash "$V"`): CHANGED.
+          Main allows it (`consumer` false); this change refuses it, because a broken run form
+          is no run form, which puts it in the class above.
+      - A launcher-named file that is not the installed one (`./mutate-sandboxed`, the bare
+        name), refused when its command names a consumer or would be refused on its own
+        (`runs`, guard-hook.py:2582). Its verdict follows its child's verdict.
+        - (e1) A child main already refuses, or one with a consumer: REFUSED, as at main.
+        - (e2) A child this change newly refuses: CHANGED, newly refused. Example:
+          `./mutate-sandboxed -- bash "$V"`. Main allows it, because the expanded operand
+          produces no refusal and no hit, so `consumer` and `runs` are both false. Here the
+          operand records an UNKNOWN, `runs` becomes true, and the uninstalled launcher is
+          rejected (guard-hook.py:2581-2585). The same holds for every child this change newly
+          refuses (an UNKNOWN, an added refusal, and the intended changes in this list), because
+          the uninstalled launcher refuses whatever its command refuses.
+
+      The short-circuit for main's own refusals, with no refusal of this change involved, is
+      pre-existing and left as it was.
+
+    Correction record: an earlier review round (20) stated that every new refusal was listed. That
+    was false. The RED run on PR #329's tests-first commit (main's guard, this change's tests)
+    found three launcher forms allowed by main, and review round 23 traced a fourth
+    (`env -a mutmut`). The launcher item now describes the class from the code, with those
+    forms as examples, and says plainly that the class is conservative propagation. Review round
+    24 found that an earlier boundary case claimed no change for a launcher-named file that is
+    not the installed one; `./mutate-sandboxed -- bash "$V"` is newly refused. The boundary
+    cases now separate unchanged verdicts from changed ones.
+
+    The rest concern a `~/` script operand, or a `cd ~/...` followed by a relative script, in a
+    registry context: the `~/` is exempt only under the home-directory allowlist above, and
+    is UNKNOWN when any of these holds.
+    - **(a)** A command outside the allowlist runs before it: `npm test; bash ~/x.sh`,
+      `printf 'x\n'; bash ~/x.sh` (printf assigns through `%n`).
+    - **(b)** An assignment runs before it, alone or as a prefix, whose value the shell expands
+      (`X=$(date); bash ~/x.sh`, `X=~/a; bash ~/x.sh`), whose name is special
+      (`IFS=:; bash ~/x.sh`, `RANDOM=1`, `HISTSIZE=1`, any name starting BASH), whose name holds
+      a subscript (`a[X]=1`), or whose value is not plain (PLAIN_VALUE: printable ASCII, space
+      and tab only, without a bracket, parenthesis, `$`, backquote, brace or backslash). So a
+      value with a newline or a non-ASCII character is refused too: `X='a[1]'; bash ~/x.sh`,
+      `a=([X]=1)`, `X='a\b'` (a backslash may decode to `$`), `MSG='café'; bash ~/x.sh`. The source for the special names follows below.
+    - **(c)** It is inside a command or process substitution: `echo "$(bash ~/x.sh)"`.
+    - **(d)** The call has a subshell, a group, a function definition, a keyword or compound
+      command (including an arithmetic command `(( ... ))`, `coproc` and `!`), or `[[ ... ]]`
+      anywhere: `(bash ~/x.sh)`, `(( 1 )); bash ~/x.sh`, `[[ -n x ]] && bash ~/x.sh`. The parser
+      flags `( ... )` and `(( ... ))` where they open, since an empty container is not recorded
+      as a command.
+    - **(e)** The call names HOME or BASH_ENV, or assigns ENV or PATH, anywhere:
+      `export PATH=/usr/bin; bash ~/x.sh`.
+    - **(f)** It is in code a nested shell reads (`bash -c 'bash ~/x.sh'`,
+      `sudo -H bash -c '...'`, `env -i bash -c '...'`), or the call has any `{NAME}`
+      descriptor redirection, an assignment or a close (`{NAME}>file`, `{NAME}>>file`,
+      `{NAME}<&0`, `{NAME}>&-`; round 20). A tilde the calling shell expands before a wrapper
+      runs stays exempt (`sudo -H bash ~/x.sh`).
+    - **(g)** The call has arithmetic (a `(( ))` or `$(( ))` body, an array subscript, a
+      `${V:off:len}` offset or length, `$[...]`) that is not only numbers and operators, an
+      arithmetic body holding a parenthesis at all (`echo $(( (1) + 2 )); bash ~/x.sh`, a
+      deliberate rule of round 20: such a body is reread as commands, and its grouping is not
+      told apart from a real group), an
+      indirect expansion (`${!N}`), a parameter transform (`${X@P}`, which re-reads the
+      value as a prompt, and any other `${X@op}`), a backslash inside a `${...}`, or a
+      raw backslash-newline anywhere in the call, quoted or not (bash removes it before it
+      tokenises, so a continuation can form `${`, `{X}>`, a keyword or HOME that this check
+      never sees; a plain newline without a backslash does not withdraw it):
+      `n=$((i+1)); bash ~/x.sh`, `echo a \<newline> b; bash ~/x.sh`. The grammar is read by literal
+      tokenising, never by evaluation: decimal digits; the integer constants `BASE#DIGITS`
+      (`16#ff`) and `0xHEX` as single tokens not joined to a name; space, tab and newline; and
+      `+ - * / % ( ) < > = ! & | ^ ~ ? : ,`. Anything else withdraws the exemption.
+
+    Source for the assignment rules in (b) and (g), from the installed bash 5.3 documentation:
+    - Assignments to RANDOM and SECONDS are evaluated as arithmetic expressions (bash NEWS for
+      5.1, item jj, NEWS line 487), and bash evaluates a variable named in arithmetic
+      recursively, so a value such as `a[expr]` evaluates `expr`. SRANDOM (NEWS line 403),
+      EPOCHSECONDS and EPOCHREALTIME (line 568) and BASHPID (line 1371) are dynamic variables of
+      the same family.
+    - A value is evaluated as arithmetic when the variable has the integer attribute. The bash
+      manual ("Bash Builtins", declare) sets it only with declare, typeset or local `-i`, none
+      of which is a safe command; an imported environment variable is a plain string.
+    - Subscripts and compound array assignments are arithmetic in an indexed array (the bash
+      manual, "Arrays"), and need `[` or `(`, which a plain value excludes.
+    - HISTSIZE, HISTFILESIZE, TMOUT, MAILCHECK, OPTERR, COLUMNS, LINES, LINENO, HISTCMD,
+      OPTIND, PPID, UID, EUID, GROUPS and SHLVL are refused without a claim that each version
+      evaluates them: they are integer-valued, and listing them removes a version-dependent
+      argument. HOME, PATH, CDPATH, ENV, BASH_ENV, IFS, GLOBIGNORE, SHELLOPTS, BASHOPTS,
+      POSIXLY_CORRECT, PS4, PROMPT_COMMAND, FUNCNEST, DIRSTACK, PWD and OLDPWD change how later
+      commands are found, read or run.
+  - **env and sudo.** Both take every word holding `=` before the program as an assignment,
+    whatever its name. Such a word is judged as follows:
+    - every exported function's body (`BASH_FUNC_<name>%%=...`) from that word on, however many
+      assignments come before it, is judged as code, and is UNKNOWN in a registry context when
+      the shell expands it;
+    - the command is judged as if it started at every later word;
+    - the word is then read as before.
+
+    The same applies to an env option this guard does not read (`-a`, `--argv0`, `-`, an
+    abbreviation) and to a word the shell expands.
+
+    Before any of env's or sudo's words is read, every argument position up to the program is
+    checked (an UNKNOWN found there is pending: main's reading of the command still runs to its
+    end, so a consumer it finds is recorded and named first, and the refusal joins afterwards): options and their values, attached (`-u"$X"`, `--chdir="$X"`) or separate
+    (`-S "$X"`, `-u "$X"`, `-P "$X"`, sudo's `-u "$X"`), `--` and the words after it, and
+    assignments, identifier ones included (`env -- FOO="$X" true`). A word the shell expands in
+    any of these positions is UNKNOWN in a registry context, with no exception. An expanded
+    `-C`/`--chdir`, or sudo `-D` or `-R`/`--chroot`, value also marks the directory unknown.
+    Every value-taking option is known (sudo's `-R`, `-a` and `-c` among them), and a letter
+    this check does not know is taken to consume the next word, so the scan errs toward going on. A literal exported
+    function's body is judged as code, after `--` too and for sudo too. The program is the first
+    literal word that is not an option, an option's value or an assignment; when an option this
+    guard does not know comes first, the next word is taken as its possible value.
+
+    An expanded word may carry an exported function (`F='BASH_FUNC_x%%=...'; env 'A%%=1' "$F"
+    bash -c x`), or be an option that defines one and starts a shell
+    (`X="-S 'BASH_FUNC_x%%=...' bash -c x"; env "$X" true`). The guard cannot see what it
+    expands to, so no program after it is ever safe.
+  - **Readings main never makes leave no trace.** Reading an env or sudo command from every word,
+    and an exported function's body as code, are extra readings. Each runs on a snapshot of the
+    guard's state and the shared registry state, restored exactly when the reading does not refuse,
+    and restored after a refusal too except for the refusal's own records (its hits, UNKNOWNs,
+    launcher problems, registry errors, the added count, and the flags that only make later
+    judgement stricter): a refusal under a launcher in its run form is allowed, and the commands
+    after it are judged on. So a candidate's `env PATH=...`, `cd` or registry load never changes
+    the reading main makes
+    (`PATH=<bin>:/usr/bin env -aS 'runme arg' env PATH=/usr/bin true` still finds `runme` on the
+    command's own PATH).
+  - **Under the installed launcher.** Any refusal this change adds (an UNKNOWN, or an exported
+    function's body refused as code) ends the judgement of the launcher's command early, before a
+    later literal consumer could record its hit. The launcher therefore counts it as a consumer,
+    so a command main refuses for a missing `--tree`/`--image` run form is still refused
+    (`mutate-sandboxed -- bash -c 'env -- FOO="$X" true; bash <consumer>; true'`).
+  - **Deliberate false positives.** In a txe worktree, a script operand that the shell expands is
+    refused even when its value is harmless: `S=x.sh; bash "$S"`, `python3 "$HOME/x.py"`. Write the
+    script's path literally. A relative script run after a cd into a directory the shell expands is
+    refused in any repository, even when the directory was assigned literally just before:
+    `D=/home/u/briefs; cd $D; bash launch.sh`. That shape is main's recorded "Observed false
+    positive 3", allowed before this change and refused on purpose now (root's ruling A, pinned by
+    TestGuardExpandIntentionalChanges); write the directory literally (`cd /home/u/briefs; bash
+    launch.sh`). In the same way, an env or sudo
+    word the shell expands is refused whatever the program: `env "$X" true`, `env FOO="$X" ls`,
+    `env PATH="$PATH:/x" make`, `sudo "$X" true`. These are observed cases from the reviews and
+    the scope analysis's exposure estimate (pattern counts over past commands), not a measured
+    false-positive rate. For a KNOWN ordinary environment variable, after checking that its
+    meaning is the same, the shell's own prefix assignment (`FOO="$X" ls`, no env) may be an
+    equivalent form; it is not a universal remedy. Variables that affect what runs (PATH,
+    BASH_ENV/ENV, exported functions, preload controls such as LD_PRELOAD or DYLD_*, and the
+    like) keep the judgement they already have, and no rewrite bypasses a refusal: a command
+    refused because it runs a genuine mutant or consumer is never rewritten to pass. It runs
+    through mutate-sandboxed, or you ask your coordinator. The complete list of behaviour
+    changes against main (ruling A and (a) to (g)) is the "final list" bullet above.
+  - **Not covered.** Every other form the reviews of this change found is listed, with its
+    verdict at main and now, in `TXE-9375-COVERAGE.md`, and is tracked by the class follow-up
+    TXE-9432. That includes:
+    - program words built by substitution, code on the command line built from variables, and
+      streams (`cat "$V" | bash`, `bash < "$V"`, here-strings);
+    - python -m/-W, preloads and runners;
+    - trap, fc and other builtins that run code;
+    - remote command text.
+
+    The guard is a heuristic over command text, not enforcement.
+  - The tests are in `guard_expand_test.go`.
 
 The case lists in `mutate_test.go` (`guardRefused`, `guardAllowed`) hold the v3 rollout's
 acceptance cases and every false positive observed since, in their observed shape. The reader
@@ -949,9 +1236,18 @@ covered by parser work: the AGENTS.md rule, the sandboxed runner and the runner'
 the controls for them.
 
 - A renamed script, or a program or file name assembled at run time (`python3 "$f"` inside a
-  loop, `$(printf ./mutants.py)`, a name read from a file).
+  loop, `$(printf ./mutants.py)`, a name read from a file). Since TXE-9375, a script operand the
+  shell expands is refused as UNKNOWN while a mutant-consumer registry is involved in the call; in
+  any other repository it is still judged on its text alone, so a mutant-named script reached that
+  way is not refused there. A program word, code or a stream assembled at run time is judged on its
+  text everywhere (TXE-9375-COVERAGE.md).
 - A mutation run started from inside a script the command calls, or by a tool the guard does not
   know.
+- **Names mean bash's defaults.** The guard judges one tool call's text as bash would read it with
+  its default builtins. A function, alias or hook defined outside that text (the user's shell
+  profile, zsh's `chpwd`, a loadable builtin enabled earlier) can make a name such as `cd` or
+  `git` do something else, including change HOME; no command-text check can see that. TXE-9375's
+  home-directory allowlist relies on the same assumption as the rest of the guard.
 - **Substitutions in go's exec flags.** `-exec "$(printf ./mutants.py)"` leaves no `$` in the word
   the guard sees, so it is judged as the empty string. A literal `$VAR` or backtick in an
   `-exec`/`-toolexec`/`-vettool` value is refused.
