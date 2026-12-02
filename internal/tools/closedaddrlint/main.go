@@ -40,6 +40,17 @@
 // above and nothing else: a server reached through an interface, a map, or a
 // helper in another package is not seen.
 //
+// Known limits. It keeps one state per name for the whole body, so two
+// cases slip:
+//
+//   - Provenance is not kept per branch. An address variable reassigned in
+//     only one branch (url := srv.URL; if change { url = "x" }) loses its
+//     server on every path, so a later dial(url) after srv.Close() is not
+//     reported.
+//   - Names are not scoped. A nested block that declares its own srv and
+//     closes it marks the outer srv closed too, so a later use of the
+//     still-open outer server is reported.
+//
 // Usage:
 //
 //	go run ./internal/tools/closedaddrlint [-v] [repository root]
