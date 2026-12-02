@@ -815,10 +815,23 @@ and process substitution, redirections, here-documents) and judges only what wou
     build defines one, such as Debian's `/etc/bash.bashrc`. bash cannot skip those and still read
     the owned dotfile, so the dependency is stated, not removed. The test logs the sha256 of those
     files, of `/bin/bash` and of `/usr/bin/env`, and any top-level entry a run added to the owned
-    HOME. Other side effects of system startup code are not recorded. Each run is bounded to 60 s,
-    and past that its whole process group is killed. That holds only while the test process lives:
-    a caller that kills the test owns the cleanup of its runs' process groups. The
-    entry itself reads none of them.
+    HOME. Other side effects of system startup code are not recorded. The entry itself reads none
+    of them.
+
+    **Child custody (`custody_test.go`).** Every run starts its own session and process group.
+    - **Launch:** the group is recorded right after the start and before its leader can be reaped.
+      With `TXE_MUTATE_CUSTODY_FILE` set to an absolute path, it is also appended to that
+      run-specific JSON-lines record. The record holds the pgid, the test's pid, and the leader's
+      start time (`ps -o lstart=`, read while the leader exists).
+    - **After every run** (success, failure or timeout), the group must be empty. A member left
+      behind, such as a background child of a bash that exited 0, is listed without arguments,
+      killed, and fails the run.
+    - **The 60 s bound:** past it, the whole group is killed.
+    - **Signals:** SIGTERM, SIGINT or SIGHUP to the test kills every group still open.
+    - **After SIGKILL,** the caller cleans up from the record only. It never infers ownership from
+      a process listing.
+    - **Residual:** a group could empty, and the kernel reuse that exact pid as a new group, in the
+      microseconds between `Wait` and the check.
 
     The test reads the entry's words from `guard-hook.py`'s `INERT_PARSE`. `-n` alone already stops
     the tripwires carried by the environment, so the full entry would still run nothing with

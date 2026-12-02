@@ -373,10 +373,14 @@ func inertParseWords(t *testing.T) []string {
 // /etc/bash.bashrc; Apple's bash-144 defines none). bash has no option that skips those and keeps
 // the owned dotfile. The test logs their identities, a control fails if one changes the outcome
 // (exact marks, exit 0), and it logs any top-level entry added to the owned HOME; other side
-// effects of system startup code are not recorded. Every run is bounded and its process group
-// killed past the bound; that holds only while the test process lives, so a caller that kills the
-// test must clean up its runs' groups itself. The entry itself is
-// non-interactive and non-login, so it reads none of them (run_startup_files returns first).
+// effects of system startup code are not recorded. The entry itself is non-interactive and
+// non-login, so it reads none of them (run_startup_files returns first).
+//
+// Child custody (custody_test.go): every run is its own process group, recorded at launch and
+// required to be empty after the run on every path. Past the 60 s bound the group is killed. A
+// descendant that outlives a successful run is listed, killed and fails the run. SIGTERM, SIGINT
+// and SIGHUP to the test kill every group still open. After a SIGKILL, the caller cleans up from
+// the custody record named by TXE_MUTATE_CUSTODY_FILE, and only from it.
 //
 // The bash facts the controls rest on, read in both sources (shell.c, run_startup_files):
 //   - An interactive shell invoked with the name sh reads ENV, on GNU bash and on Apple's bash 3.2
@@ -407,6 +411,8 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 	}
 	entry := inertParseWords(t)
 	t.Logf("entry (guard-hook.py INERT_PARSE): %q", entry)
+	// Every process group a run starts is recorded at launch and settled after it (custody_test.go).
+	custody := newGroupCustody(t)
 	for _, p := range []string{"/bin/bash", "/usr/bin/env"} {
 		t.Logf("binary %s", fileIdentity(p))
 	}
@@ -507,7 +513,13 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		cmd.WaitDelay = 5 * time.Second
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
-		err := cmd.Run()
+		require.NoError(t, cmd.Start())
+		// Recorded before Wait can reap the leader, and settled after Wait on every path: a
+		// background descendant that outlives a successful bash is found and killed here, not
+		// left behind (cmd.Cancel covers only the bound, and WaitDelay only the pipes).
+		custody.launched(t, cmd.Process.Pid)
+		err := cmd.Wait()
+		custody.settle(t, cmd.Process.Pid)
 		if ctx.Err() != nil {
 			return -1, out.String() + "\n[killed: the run passed its " + runBound.String() + " bound]"
 		}
