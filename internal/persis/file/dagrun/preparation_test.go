@@ -4,6 +4,7 @@
 package dagrun
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,6 +99,13 @@ func TestListAttemptPreparationsSkipsUnreadableEntries(t *testing.T) {
 		DAG: dag, Timestamp: time.Now(), DAGRunID: "prep-2", TrackPreparation: true,
 	})
 	require.NoError(t, err)
+	// Two calls in a row can read the same time on Windows' coarse clock, so
+	// the instants are set: on a whole second the first's text drops its
+	// fraction and sorts after the second's as a string (TXE-9462).
+	setPreparedAt(t, th.Backend.preparationDir, map[string]string{
+		first.ID():  "2026-06-08T12:00:00Z",
+		second.ID(): "2026-06-08T12:00:00.1Z",
+	})
 	require.NoError(t, os.WriteFile(filepath.Join(th.Backend.preparationDir, "garbage.json"), []byte("{"), 0600))
 
 	preparations, err := th.Backend.ListAttemptPreparations(th.Context)
@@ -105,4 +113,70 @@ func TestListAttemptPreparationsSkipsUnreadableEntries(t *testing.T) {
 	require.Len(t, preparations, 2)
 	assert.Equal(t, first.ID(), preparations[0].AttemptID)
 	assert.Equal(t, second.ID(), preparations[1].AttemptID)
+}
+
+// Entries prepared at the same instant are listed by file name, the same
+// order on every read, even when the instant is written in different text.
+func TestListAttemptPreparationsOrdersTiesByFileName(t *testing.T) {
+	t.Parallel()
+	th := setupTestRepository(t)
+	dag := th.DAG("prep_dag").DAG
+	for _, id := range []string{"prep-1", "prep-2", "prep-3"} {
+		_, err := th.Backend.CreateAttempt(th.Context, persis.DAGRunCreateAttemptRequest{
+			DAG: dag, Timestamp: time.Now(), DAGRunID: id, TrackPreparation: true,
+		})
+		require.NoError(t, err)
+	}
+
+	// os.ReadDir lists by file name.
+	entries, err := os.ReadDir(th.Backend.preparationDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+	var want []string
+	for _, e := range entries {
+		entry, err := readPreparation(filepath.Join(th.Backend.preparationDir, e.Name()))
+		require.NoError(t, err)
+		want = append(want, entry.AttemptID)
+	}
+	// One instant, two spellings: the last file by name gets the spelling
+	// that is smallest as text, so a sort by the text lists it first.
+	setPreparedAt(t, th.Backend.preparationDir, map[string]string{
+		want[0]: "2026-06-08T12:00:00Z",
+		want[1]: "2026-06-08T12:00:00Z",
+		want[2]: "2026-06-08T12:00:00.000Z",
+	})
+
+	for range 2 {
+		preparations, err := th.Backend.ListAttemptPreparations(th.Context)
+		require.NoError(t, err)
+		var got []string
+		for _, p := range preparations {
+			got = append(got, p.AttemptID)
+		}
+		assert.Equal(t, want, got)
+	}
+}
+
+// setPreparedAt rewrites the PreparedAt of the journal entries of the given
+// attempts, keeping each entry under its own name.
+func setPreparedAt(t *testing.T, dir string, byAttempt map[string]string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	seen := 0
+	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
+		entry, err := readPreparation(path)
+		require.NoError(t, err)
+		at, ok := byAttempt[entry.AttemptID]
+		if !ok {
+			continue
+		}
+		entry.PreparedAt = at
+		data, err := json.Marshal(entry)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		seen++
+	}
+	require.Equal(t, len(byAttempt), seen, "every attempt has an entry")
 }

@@ -4,6 +4,7 @@
 package dagrun
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,7 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -150,7 +151,7 @@ func (store *Store) ListAttemptPreparations(ctx context.Context) ([]persis.Attem
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the preparation journal: %w", err)
 	}
-	var preparations []persis.AttemptPreparation
+	var preparations []preparedEntry
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), preparationExt) {
 			continue
@@ -165,12 +166,35 @@ func (store *Store) ListAttemptPreparations(ctx context.Context) ([]persis.Attem
 				tag.File(e.Name()), tag.Error(err))
 			continue
 		}
-		preparations = append(preparations, *entry)
+		preparations = append(preparations, preparedEntry{entry: *entry, at: preparedAt(*entry), name: e.Name()})
 	}
-	sort.SliceStable(preparations, func(i, j int) bool {
-		return preparations[i].PreparedAt < preparations[j].PreparedAt
+	// Oldest first by the instant, not the text: RFC3339Nano drops trailing
+	// zeros, so "…:12Z" sorts after "…:12.1Z" as a string. Entries prepared in
+	// the same clock tick (coarse on Windows) are ordered by file name, so the
+	// order is the same on every read (TXE-9462).
+	slices.SortStableFunc(preparations, func(a, b preparedEntry) int {
+		return cmp.Or(a.at.Compare(b.at), strings.Compare(a.name, b.name))
 	})
-	return preparations, nil
+	var out []persis.AttemptPreparation
+	for _, p := range preparations {
+		out = append(out, p.entry)
+	}
+	return out, nil
+}
+
+// preparedEntry is a journal entry with the instant it was prepared and the
+// file name it was read from, the keys ListAttemptPreparations orders by.
+type preparedEntry struct {
+	entry persis.AttemptPreparation
+	at    time.Time
+	name  string
+}
+
+// preparedAt is the instant an entry was prepared. DecodePreparation has
+// already refused an entry whose PreparedAt does not parse.
+func preparedAt(p persis.AttemptPreparation) time.Time {
+	at, _ := time.Parse(time.RFC3339Nano, p.PreparedAt)
+	return at
 }
 
 // AttemptPrepared implements persis.DAGRunPreparationLookup: it reads the
