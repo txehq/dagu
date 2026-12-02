@@ -17,10 +17,10 @@ package mutate_test
 // executable fixture mutation: run this file only inside the sandbox launcher's --diagnostic mode
 // (TXE-9581-DESIGN.md, Tests).
 //
-// Red today: TestAbortedHarnessExitIsNotKill (classification: the runner says KILLED) and
-// TestFlaggedRunDirectoryIsKept (retention: the run's directory is deleted) fail on behaviour.
-// Every other test fails first on a flag or a report field the runner does not have yet
-// (interface red): acceptance coverage, not evidence of the defect.
+// Red before the implementation (red run 2, at 7bcab942): TestAbortedHarnessExitIsNotKill
+// (classification: the runner said KILLED) and TestFlaggedRunDirectoryIsKept (retention: the run's
+// directory was deleted) failed on behaviour. Every other test failed first on a flag or a report
+// field the runner did not have (interface red): acceptance coverage, not evidence of the defect.
 
 import (
 	"bytes"
@@ -133,19 +133,17 @@ func ids(v any) []string {
 	return out
 }
 
-// noDockerRun asserts the runner started no container. A refusal in argument parsing calls no
-// docker at all, so the fake docker's log may not exist (red run 1 found dockerRuns fails then).
-func noDockerRun(t *testing.T, log string) {
+// noDockerCall asserts the runner called docker not at all, not even to inspect: the refusal came
+// in argument validation, before any preflight or seed (Codex r5, P3). The fake docker logs every
+// call, so its log is absent or empty, whatever --no-seed says.
+func noDockerCall(t *testing.T, log string) {
 	t.Helper()
 	raw, err := os.ReadFile(log)
 	if os.IsNotExist(err) {
 		return
 	}
 	require.NoError(t, err)
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return // an empty log: no docker call of any kind
-	}
-	assert.Empty(t, dockerRuns(t, log), "refused before any docker run")
+	assert.Empty(t, strings.TrimSpace(string(raw)), "refused before any docker call")
 }
 
 func reason(t *testing.T, o outcome, name string) string {
@@ -225,7 +223,7 @@ func TestKillExitRefusesReservedCodes(t *testing.T) {
 			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--kill-exit", code)
 			require.Equal(t, 2, o.code, o.stdout+o.stderr)
 			assert.Contains(t, o.stderr, "--kill-exit "+code+" is reserved")
-			noDockerRun(t, f.log)
+			noDockerCall(t, f.log)
 		})
 	}
 }
@@ -466,7 +464,7 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 			"--harness-tests", f.idList(t, "harness-tests.json", "suite.HarnessReap.*"))
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "not in the expected selection")
-		noDockerRun(t, f.log)
+		noDockerCall(t, f.log)
 	})
 	t.Run("outcomes need a selection", func(t *testing.T) {
 		f := newFixture(t, outcomesCheck)
@@ -499,7 +497,7 @@ func TestOutcomesAdapterMustBeSupported(t *testing.T) {
 			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), args...)
 			require.Equal(t, 2, o.code, o.stdout+o.stderr)
 			assert.Contains(t, o.stderr, c.want)
-			noDockerRun(t, f.log)
+			noDockerCall(t, f.log)
 		})
 	}
 	t.Run("adapter without outcomes", func(t *testing.T) {
@@ -507,7 +505,7 @@ func TestOutcomesAdapterMustBeSupported(t *testing.T) {
 		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes-adapter", "unittest")
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "--outcomes-adapter needs --outcomes")
-		noDockerRun(t, f.log)
+		noDockerCall(t, f.log)
 	})
 	t.Run("supported adapter is recorded", func(t *testing.T) {
 		f := newFixture(t, outcomesCheck)
@@ -561,7 +559,7 @@ func TestRetentionCapBelowReservation(t *testing.T) {
 		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 143")}), "--max-retained-runs", "1")
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "--max-retained-runs 1 is below one mutant's reservation (2)")
-		noDockerRun(t, f.log)
+		noDockerCall(t, f.log)
 	})
 	t.Run("one place without confirmations", func(t *testing.T) {
 		f := newFixture(t, passingCheck)
@@ -577,7 +575,7 @@ func TestRetentionCapBelowReservation(t *testing.T) {
 			"--max-retained-runs", "0", "--no-confirm-kills")
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "--max-retained-runs 0 is below one mutant's reservation (1)")
-		noDockerRun(t, f.log)
+		noDockerCall(t, f.log)
 	})
 }
 

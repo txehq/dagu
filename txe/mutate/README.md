@@ -71,14 +71,91 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   end. Each killed mutant runs again in a new sandbox; a kill that does not repeat is reported as
   `UNREPEATED-KILL`, a finding (exit 5), never a flake. docker's own failures (exit 125 to 127)
   and timeouts are findings too, never kills.
+- **Only a discriminating kill kills (TXE-9581).** See "Exit classification" below: an exit that
+  is not a declared kill exit, and (with `--outcomes`) a kill made only by a harness error, are
+  findings, never kills, and the summary never says `findings: 0` beside one.
+- **Flagged runs are kept (TXE-9581).** Every run of a mutant whose class is a finding keeps its
+  directory, and the work directory is then kept whatever the exit, 0 included (see "Retained
+  evidence" below).
 - **Cleanup deletes only what it created.** The work directory is removed only when its identity
   and the ownership token written into it at creation still match.
 
 Exit codes: 0 done with no finding (survivors are listed, not failures); 2 refused or bad input;
 3 shared state changed; 4 the unmutated tree failed; 5 findings; 6 stopped by `--deadline` (every
-run, settlement and integrity check; cooperative bounds, no process-exit guarantee: see "The bounds" below) or
-by SIGTERM, SIGINT or SIGHUP; 7 a `--diagnostic` run
+run, settlement and integrity check; cooperative bounds, no process-exit guarantee: see "The bounds" below),
+by SIGTERM, SIGINT or SIGHUP, or by `--max-retained-runs` or `--max-work-mib`; 7 a `--diagnostic` run
 completed and was recorded (below). Any exit from 3 to 7 keeps the work directory as evidence.
+
+## Exit classification (TXE-9581)
+
+The design, with the reasons and the evidence behind each rule, is `TXE-9581-DESIGN.md`.
+
+A mutant run's exit status, read from the docker client, is classified like this:
+
+| exit | class | finding |
+| --- | --- | --- |
+| 0 | SURVIVED | no |
+| a declared kill exit (`--kill-exit N`, repeatable; default `1`) | KILLED, then confirmed by a second run | no |
+| 2 to 124, not declared | NON-DISCRIMINATING (`exit N is not a declared kill exit`) | yes |
+| 128 to 255 (a signal, or a shell's report of one: 129 SIGHUP, 137 SIGKILL or OOM, 143 SIGTERM) | NON-DISCRIMINATING | yes |
+| 125 to 127 (docker's own), a client killed, a bound, a timeout | ERROR or TIMEOUT, as before | yes |
+
+- 0, 125 to 127 and 128 to 255 are reserved: `--kill-exit` is refused (exit 2), before any
+  docker call, unless it is 1 to 124.
+- **Migration.** Before TXE-9581 every nonzero exit but 125 to 127 was KILLED. The default now
+  narrows that to exit 1, and nothing is widened unless a campaign passes `--kill-exit`. The
+  recorded campaigns killed only with exit 1. A campaign that needs exit 2 (a pytest collection
+  error caused by the mutant, say) passes `--kill-exit 2`, and should also use `--outcomes`,
+  because exit 2 is also pytest's "interrupted" and a shell's usage error.
+- **The limit of exit-only classification.** Without `--outcomes`, a harness error that exits 1
+  (a fixture or a reaper failing, as in lane C's B26) is still KILLED: only structured outcomes can
+  tell it from a property kill.
+
+**Structured outcomes (`--outcomes`).** The container gets `MUTATE_OUTCOMES=/work/outcomes.json`,
+and the test command's reporter writes there:
+
+```json
+{"version": 1, "complete": true, "tests": [{"id": "...", "outcome": "passed|failed|error|skipped", "harness": true}]}
+```
+
+- `--outcomes` needs `--outcomes-adapter unittest|pytest` (exact, never detected; anything else,
+  Go included, is refused with exit 2) and `--expect-tests FILE`: a JSON list of the exact ids
+  the command runs, generated from the same discovery and selection before any mutation and
+  frozen (its sha256 is in `report["expect_tests_sha256"]`). `--harness-tests FILE` lists harness
+  tests by exact id, each in the selection; an entry may also tag itself `"harness": true`.
+- unittest ids are `TestCase.id()`, with every subtest folded into one entry for its test. pytest
+  ids are node ids, the same for discovery and reporting, with one entry per node. An id that is
+  not 1 to 512 printable ASCII characters fails; it is never normalized. A skipped test is
+  reported as `skipped`, never left out.
+- The file is a **self-report the mutant can change**: the runner reads it safely and keeps a copy
+  (`<work>/outcomes/<seq>.json`), and authenticates nothing. It is read only after the container
+  is confirmed gone and stopped, opened without following a link and without blocking, and must
+  be a regular file with one link, owned by the runner's user, at most 4194304 bytes and 100000
+  entries, UTF-8 JSON with no duplicate key and no NaN. Anything else fails closed.
+- With a declared kill exit: invalid outcomes, a harness error alone, or no failing test is
+  NON-DISCRIMINATING; a subject failure beside a harness error is HARNESS-ERROR, a finding with
+  `subject_kill` recorded; a subject failure alone (failed or error) is KILLED. With exit 0, a
+  failing test, a harness error or a missing expected test is INCOMPLETE. The confirmation run
+  must also be KILLED; a first run that is already a finding is not re-run.
+- The baseline, first and after, must exit 0 with valid, complete outcomes for exactly the
+  expected selection, every test passed (exit 4 for the first otherwise).
+
+The summary line is
+`mutants: K/N killed; non-discriminating: M; harness errors: H; findings: F; kill exits: {1}; outcomes: off`.
+
+## Retained evidence (TXE-9581)
+
+- `--retain-runs flagged` (the default) keeps every run directory of a mutant whose class is a
+  finding: its first run and its confirmation. `--retain-runs all` keeps every mutant run.
+- `report["retained"]` lists `{name, dir, log, outcomes, reason}`; stderr prints
+  `retained: <name>: <dir>` for each, then `work directory kept: <path>`.
+- `--max-retained-runs N` (default 8) caps retained mutant-run directories exactly: a mutant starts
+  only when its run and its confirmation both fit (one place with `--no-confirm-kills`), so with
+  confirmations on, 8 places allow at most 7 first-run findings. A cap below one mutant's
+  reservation is refused. Retained directories also count against `--max-work-mib`.
+- A bound stops the run with exit 6 and never deletes evidence. The runner never removes, repairs
+  or reads into a retained directory; removal by anything else, or a runner killed by SIGKILL, is
+  outside what it can promise.
 
 ## Diagnostic runs and the read-only git view (TXE-8053)
 

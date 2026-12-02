@@ -1,6 +1,8 @@
 # TXE-9581 design: non-discriminating kills and retained evidence
 
-Status: revision 5, for review. Nothing here is implemented, activated or pinned.
+Status: revision 5, DESIGN SOUND (Codex, 2026-12-03); implemented on this branch in
+`mutate-sandboxed.py` and the README's "Exit classification" and "Retained evidence". Not
+activated and not pinned: the launcher pin bump is a separate reviewed change.
 - Revision 5 answers the fourth Codex review: `--outcomes-adapter unittest|pytest` is required
   and anything else is refused before execution (new test TestOutcomesAdapterMustBeSupported),
   and the note states subtest aggregation, pytest node ids and the explicit failure of
@@ -323,6 +325,11 @@ acceptance coverage, not evidence of the current defect.
 TestOutcomesAdapterMustBeSupported was added in r5, after red run 2, and is interface red by
 construction: today `--outcomes-adapter` is an unrecognized argument. Its refusal subtests are
 pinned to their specific messages, so argparse's generic exit 2 does not pass them.
+
+With the implementation, every refusal is made in argument validation, before any preflight,
+seed or docker call (Codex r5, P3), and the refusal tests assert exactly that with
+`noDockerCall`: the fake docker's log is absent or empty. It replaces `noDockerRun`, which
+allowed inspection calls.
 
 Red run 2 (2026-12-03, at 7bcab942, inside the installed launcher's `--diagnostic` mode with the
 pinned Go 1.27.4 image) completed red: runner exit 7, command exit 1, all 21 tests failing and
