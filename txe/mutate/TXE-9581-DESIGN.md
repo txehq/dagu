@@ -1,9 +1,17 @@
 # TXE-9581 design: non-discriminating kills and retained evidence
 
-Status: revision 2, for review. Nothing here is implemented, activated or pinned. Revision 2
-answers root's five conditions and the Codex design review (NEEDS CHANGES: P1 FIFO, P2 lifecycle
-tests). Root accepted the direction: default kill exits `{1}`, bounded retention of flagged runs,
-and opt-in structured outcomes with the exit-only limit stated.
+Status: revision 3, for review. Nothing here is implemented, activated or pinned.
+- Revision 2 answered root's five conditions and the first Codex design review (P1 FIFO, P2
+  lifecycle tests).
+- Revision 3 answers the second Codex review:
+  - the refusal tests' docker-log helper;
+  - retention capacity is reserved for a mutant and its confirmation;
+  - how `--expect-tests` is produced;
+  - the reserved row's wording;
+  - skipped ids are reported;
+  - the fixture-boundary wording.
+- Root accepted the direction: default kill exits `{1}`, bounded retention of flagged runs, and
+  opt-in structured outcomes with the exit-only limit stated.
 
 ## The problem, from the evidence
 
@@ -93,13 +101,30 @@ it must be in the expected selection, or the campaign is refused (exit 2). A tes
 test when its id is on that list, or when its entry carries `"harness": true`; the harness sets
 that for an exception from harness code, such as a fixture, an injector or a reaper.
 
+**How the campaign produces `--expect-tests` (Codex r2, P2-3).**
+- The campaign GENERATES the list from the same discovery and selection that invokes the tests:
+  the same command, the same filters, the same tree. Examples: `go test -list` with the same
+  `-run`; `pytest --collect-only -q` with the same arguments and markers; unittest's loader over
+  the same modules.
+- It does this BEFORE any mutation, on the unmutated tree, and FREEZES the result: the file is
+  written once, its sha256 is recorded in the campaign's evidence, and the runner records the
+  same sha256 in `report["expect_tests_sha256"]`.
+- It is never derived from completed outcomes, which may already omit a test that did not run.
+- The runner cannot check how the list was made. What it does check is that the baseline
+  reports exactly this set, so drift between the list and the actual selection stops the
+  campaign at the baseline (exit 4). It does not prove that discovery itself is correct.
+
+**Reporters list every selected test, skipped ones included.** A skipped test appears with
+`"outcome": "skipped"`; it is never left out. An omitted id is missing (`incomplete selection`),
+not skipped.
+
 **Classification of a mutant run.** It applies only to a run that is not ERROR or TIMEOUT and
 whose container is confirmed stopped (§5). S is the non-harness tests with `failed` or `error`,
 and H is the harness tests with `failed` or `error`.
 
 | exit | outcomes | class | finding |
 | --- | --- | --- | --- |
-| reserved or undeclared | any (still read and kept) | NON-DISCRIMINATING | yes |
+| 128 to 255 (a signal or termination), or 2 to 124 and not declared | any (still read and kept) | NON-DISCRIMINATING | yes |
 | declared kill exit | invalid, missing or incomplete | NON-DISCRIMINATING, `invalid outcomes: …` | yes |
 | declared kill exit | an id outside the expected selection | NON-DISCRIMINATING, `invalid outcomes: … not in the expected selection` | yes |
 | declared kill exit | S empty, H not empty | NON-DISCRIMINATING, `harness error only` | yes |
@@ -108,6 +133,10 @@ and H is the harness tests with `failed` or `error`.
 | declared kill exit | S not empty, H empty | KILLED; missing ids are allowed (fail-fast) and recorded as `missing_tests` | no |
 | 0 | invalid, or any `failed` or `error`, or an expected id missing | INCOMPLETE, `contradictory: …` or `incomplete selection` | yes |
 | 0 | valid, complete, every expected id passed or skipped | SURVIVED | no |
+
+The table covers only exits the container's command produced. Exit 0 has its own rows. A run that
+ended as ERROR (docker's 125 to 127, a client killed, a bound) or TIMEOUT is not in the table: it
+stays that class, a finding, as today.
 
 An `error` in a subject test kills, like `failed`: a mutant that makes its subject raise is a real
 kill, so this is not "any ERROR means failure". Without `--outcomes`, only the exit rows apply.
@@ -164,17 +193,27 @@ existing `work directory kept: <path>`.
 **Bounds stop the campaign; they do not trim evidence.**
 - Retained directories count against the existing `--max-work-mib` and `--min-free-mib`, which
   are checked before every copy.
-- `--max-retained-runs` (default 8) counts retained mutant-run directories. A mutant does not
-  start while the count is at the maximum.
+- `--max-retained-runs` (default 8) caps retained mutant-run directories, and the cap holds
+  exactly (Codex r2, P2-2). A mutant may retain up to two directories: its first run and its
+  confirmation. So it starts only if the count plus its reservation fits under the cap. The
+  reservation is 2 with confirmations on and 1 with `--no-confirm-kills`. The reservation is
+  made before the first run and released by what the mutant does not retain: a clean KILLED
+  under `flagged` releases both, and a finding that is not re-run releases one. The count
+  therefore never passes the cap. A cap smaller than one reservation (1 with confirmations on,
+  0 in any case) is refused (exit 2).
 - Either bound stops the campaign with exit 6 and `report["stopped"]` naming the bound.
-- Baseline runs are not counted. A failing after baseline leaves its directory as well, so the
-  count can pass the maximum by one.
+- Baseline runs are not counted against the cap. A failing after baseline leaves its directory
+  as well, as today's failed baseline does: it is the one directory outside the cap, and it is
+  stated in the report.
 
-**Accounting.** A confirmed kill uses two directories. With `--retain-runs all` and
-confirmations, the default 8 allows 4 killed mutants. The 5th mutant then does not start, and
-the campaign ends with exit 6 and no after baseline. A forensic campaign raises
-`--max-retained-runs` and `--max-work-mib` together. With the default `flagged` policy, 8
-covers 4 flagged mutants that were confirmed, or 8 that were not re-run.
+**Accounting.** A confirmed kill uses two directories.
+- With `--retain-runs all` and confirmations, the default 8 allows 4 killed mutants. The 5th
+  mutant then does not start, and the campaign ends with exit 6 and no after baseline.
+- With the default `flagged` policy, a clean KILLED retains nothing, so the cap limits only
+  flagged mutants. Up to 8 are kept: 8 flagged on their first run (one directory each, not
+  re-run), or 4 flagged by their confirmation (two each). The next mutant starts only while two
+  places are free.
+- A forensic campaign raises `--max-retained-runs` and `--max-work-mib` together.
 
 **Scope of "not deleted":**
 - During the campaign and at its end, the runner does not remove a retained run's directory, its
@@ -221,16 +260,34 @@ The implementation is based on main after #333 merges:
 
 ## Tests
 
-`kill_classes_test.go`, 18 top-level tests. **Behavioural red** means the test fails today because
-the runner classifies or retains wrongly. **Interface red** means it fails today only because
-the runner refuses a flag it does not have yet. Interface red is acceptance coverage, not
-evidence of the current defect.
+`kill_classes_test.go`, 21 top-level tests. **Behavioural red** means the test fails today because
+the runner classifies or retains wrongly. **Interface red** means it fails today only because the
+runner refuses a flag, or lacks a report field, that it does not have yet. Interface red is
+acceptance coverage, not evidence of the current defect.
 
 | test | red today |
 | --- | --- |
-| TestAbortedHarnessExitIsNotKill (143, 129, 2) | behavioural |
-| TestRetainedRunsCountAgainstWorkBound | behavioural |
+| TestAbortedHarnessExitIsNotKill (143, 129, 2) | behavioural: classification (KILLED, exit 0) |
+| TestFlaggedRunDirectoryIsKept | behavioural: retention (the run's directory is deleted) |
 | every other test | interface |
 
-Every test runs the real, unmodified runner from this tree against the fake docker of
-`mutate_test.go`. No test mutates runner or operational code. Details are in the phase-1 report.
+Red run 1 (2026-12-02, under a START that root later withdrew) corrected two claims:
+- TestRetainedRunsCountAgainstWorkBound is interface red, not behavioural. Today it already
+  stops with exit 6, for another reason: the first run's directory is still present when its
+  confirmation is copied. It fails only on the missing `report["retained"]`.
+- The refusal tests needed `noDockerRun`, because a refusal leaves no docker log.
+
+The log is `~/Projects/txe-evidence/TXE-9581/red-run1.log` (sha256 `9b9a7d25…`).
+
+**Execution boundary (root's ruling).** Every test runs the real, unmodified runner from this tree
+against the fake docker of `mutate_test.go`. That fake docker runs each fixture's `check.sh`,
+edited by the test's mutants, on the host it runs on, with no containment. Root classifies that as
+executable fixture mutation. So this suite, and `mutate_test.go`'s, runs only inside the reviewed
+container boundary: the installed launcher's `--diagnostic` mode, with the fake docker only, no
+Docker socket inside, and a pinned Go 1.27.4 image.
+
+**What the fixtures touch.**
+- Writes: fixture commands write only under each test's `t.TempDir()`.
+- Reads: they read host tools from PATH and `/dev/zero` (the size case).
+- Metadata: the runner itself reads HOME and the fake caches' metadata, as it does in any run.
+- Whatever runs inside the container is bounded by the container.

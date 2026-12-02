@@ -11,8 +11,11 @@ package mutate_test
 //
 // These tests run the real, unmodified runner against the fake docker of mutate_test.go: no
 // container starts. The "mutants" edit only the fixture's check.sh under t.TempDir(), which the
-// fake docker runs on the host with the run's own directory standing in for /work. No runner or
-// operational code is mutated. Every path a fixture command names is inside its t.TempDir().
+// fake docker runs, uncontained, wherever the test runs, with the run's own directory standing in
+// for /work. No runner or operational code is mutated. Fixture commands write only inside their
+// t.TempDir(); they read host tools and /dev/zero. Root classifies the uncontained execution as
+// executable fixture mutation: run this file only inside the sandbox launcher's --diagnostic mode
+// (TXE-9581-DESIGN.md, Tests).
 //
 // Red today: TestAbortedHarnessExitIsNotKill (classification: the runner says KILLED) and
 // TestFlaggedRunDirectoryIsKept (retention: the run's directory is deleted) fail on behaviour.
@@ -468,17 +471,65 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 }
 
 // Retention is bounded by count, and the bound stops the campaign instead of deleting evidence.
+// A mutant reserves two places (its run and its confirmation): with one retained and a cap of 2,
+// the next mutant does not start.
 func TestRetentionIsBounded(t *testing.T) {
 	f := newFixture(t, passingCheck)
 	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 143"), guardMutant("m2", "exit 143")}),
-		"--max-retained-runs", "1")
+		"--max-retained-runs", "2")
 	require.Equal(t, 6, o.code, o.stdout+o.stderr)
 	assert.Contains(t, fmt.Sprint(o.report["stopped"]), "--max-retained-runs")
-	assert.NotContains(t, o.outcomes(), "m2", "no mutant starts once the bound is reached")
+	assert.NotContains(t, o.outcomes(), "m2", "no mutant starts without room for its run and its confirmation")
 	o.requireKept(t)
 	kept := o.retained(t)
 	assert.Len(t, kept, 1)
 	assert.Contains(t, kept, "m1")
+}
+
+// Codex r2, P2-2: the cap holds exactly even when a confirmation becomes the finding. Both runs of
+// m1 are retained (2 of 2), and m2 does not start; the count never passes the cap.
+func TestConfirmationFitsRetentionCap(t *testing.T) {
+	f := newFixture(t, outcomesCheck)
+	flag := filepath.Join(f.root, "first-run-done")
+	body := fmt.Sprintf(`if [ -e %q ]; then %s; else touch %q; %s; fi; exit 1`,
+		flag, writeOutcomes(subjectPassed+","+reapError), flag, writeOutcomes(subjectFailed+","+reapPassed))
+	args := append(f.outcomesArgs(t), "--max-retained-runs", "2")
+	o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", body), guardMutant("m2", "exit 143")}), args...)
+	require.Equal(t, 6, o.code, o.stdout+o.stderr)
+	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["m1"])
+	assert.NotContains(t, o.outcomes(), "m2")
+	kept := o.retained(t)
+	assert.Len(t, kept, 2, "never more than the cap")
+	assert.Contains(t, kept, "m1")
+	assert.Contains(t, kept, "m1 (again)")
+}
+
+// A cap smaller than one mutant's reservation is refused before any run; with confirmations off
+// the reservation is one place.
+func TestRetentionCapBelowReservation(t *testing.T) {
+	t.Run("refused with confirmations", func(t *testing.T) {
+		f := newFixture(t, passingCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 143")}), "--max-retained-runs", "1")
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "--max-retained-runs 1 is below one mutant's reservation (2)")
+		noDockerRun(t, f.log)
+	})
+	t.Run("one place without confirmations", func(t *testing.T) {
+		f := newFixture(t, passingCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 143"), guardMutant("m2", "exit 143")}),
+			"--max-retained-runs", "1", "--no-confirm-kills")
+		require.Equal(t, 6, o.code, o.stdout+o.stderr)
+		assert.NotContains(t, o.outcomes(), "m2")
+		assert.Len(t, o.retained(t), 1)
+	})
+	t.Run("zero refused", func(t *testing.T) {
+		f := newFixture(t, passingCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m1", "exit 1")}),
+			"--max-retained-runs", "0", "--no-confirm-kills")
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "--max-retained-runs 0 is below one mutant's reservation (1)")
+		noDockerRun(t, f.log)
+	})
 }
 
 // Retention is bounded by size too: the work-directory bound counts retained runs and stops the
