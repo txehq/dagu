@@ -643,3 +643,34 @@ func TestRetainAllAccounting(t *testing.T) {
 	assert.NotContains(t, o.outcomes(), "baseline (after)")
 	assert.Len(t, o.retained(t), 4)
 }
+
+// keepOutcomesProg loads the runner as a module and calls Runner.keep_outcomes directly, with a
+// stand-in for the runner that has only the work directory it reads, for run directories named
+// as prepare() names them. It prints each copy's file name and bytes, then the outcomes directory.
+const keepOutcomesProg = `
+import importlib.util, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("ms", sys.argv[1])
+ms = importlib.util.module_from_spec(spec); sys.modules["ms"] = ms; spec.loader.exec_module(ms)
+work = Path(sys.argv[2])
+runner = SimpleNamespace(work=SimpleNamespace(path=work))
+for name in ("100-m", "1000-m", "1001-m--again-"):
+    dest = ms.Runner.keep_outcomes(runner, SimpleNamespace(dir=str(work / name)), name.encode())
+    print(Path(dest).name, Path(dest).read_bytes().decode())
+print(" ".join(sorted(os.listdir(work / "outcomes"))))
+`
+
+// Codex #334 P2: a kept outcomes copy is named by the run's whole sequence number. "{seq:03d}" is
+// a minimum width, so run 1000 must not become 100.json: that collides with run 100's copy under
+// O_EXCL and stops the campaign. Reaching run 1000 through the fake docker would take 1000 runs,
+// so this calls keep_outcomes itself, for the names prepare() gives runs 100, 1000 and 1001.
+func TestOutcomesCopyKeepsWholeRunNumber(t *testing.T) {
+	work := t.TempDir()
+	cmd := exec.Command(python(t), "-I", "-B", "-c", keepOutcomesProg, script(t, "mutate-sandboxed.py"), work)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	require.NoError(t, err, string(out)+stderr.String())
+	assert.Equal(t, "100.json 100-m\n1000.json 1000-m\n1001.json 1001-m--again-\n100.json 1000.json 1001.json\n", string(out))
+}

@@ -312,7 +312,8 @@ The implementation is based on main after #333 merges:
 
 ## Tests
 
-`kill_classes_test.go`, 22 top-level tests. **Behavioural red** means the test fails today because
+`kill_classes_test.go`, 23 top-level tests: the 22 below, and TestOutcomesCopyKeepsWholeRunNumber
+(added for Codex's #334 P2 on the kept copy's name; it calls keep_outcomes directly). **Behavioural red** means the test fails today because
 the runner classifies or retains wrongly. **Interface red** means it fails today only because the
 runner refuses a flag, or lacks a report field, that it does not have yet. Interface red is
 acceptance coverage, not evidence of the current defect.
