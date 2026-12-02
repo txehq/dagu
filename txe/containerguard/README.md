@@ -340,7 +340,9 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
 - `txe/mutate/fixture-demo.py` (836458c6): `review_evidence` is root's scoped exact-byte source review,
   `msg_8aa61a2eb4f7`, and `owner_ack` is the current custodian's (cc3-s975c73) acknowledgment of the same,
   `msg_47e1330eb699`.
-- `txe/mutate/mutate-sandboxed.py` (c4bb5dd7, the TXE-9581 bytes: a nonzero exit is a kill only when it is a
+- `txe/mutate/mutate-sandboxed.py` (41211769, the TXE-9626 bytes: c4bb5dd7 with read_id_list naming O_CLOEXEC in
+  its open, inert under PEP 446, and two comments saying the recursion is bounded; c4bb5dd7 being the TXE-9581
+  bytes: a nonzero exit is a kill only when it is a
   declared kill exit; opt-in structured outcomes are passed to the container as one fixed env value,
   MUTATE_OUTCOMES=/work/outcomes.json, and read on the host only after the container is confirmed stopped, through
   plain_target, O_RDONLY|O_NOFOLLOW|O_NONBLOCK, a regular single-link file owned by the euid, a bounded read and a
@@ -349,16 +351,20 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
   container mount, network or capability; JSON nested deeper than 16 levels is refused by a linear scan before
   decoding, and an error message names an untrusted value through reprlib, bounded in depth and length (bounded
   recursion, not none); on top of TXE-9551's owner-writable removal of settled trees and the earlier bytes
-  listed below): `review_evidence` is root's scoped static delta review of those bytes, `msg_c18d60c24f66`, which
-  reviewed the change from 49f59025 (diff 9cb48751) on top of root's exact-byte review of 49f59025, `msg_9ff9ce6ee4f2`; it
-  approves the re-bind only, not a merge, a launcher pin or an activation, assumes the existing trusted host and
-  daemon and a settled owned tree, and holds that the Python 3.14 cause of the CI failure is inferred until a job
-  receipt shows the interpreter. `owner_ack` is the custodian's (cc3-s975c73) acknowledgment of those bytes (blob
-  11bfc90d), `msg_2a09a19a9af2`, which supersedes `msg_2f6f9c7cf9de`; it is for the row only, not an adoption.
+  listed below): `review_evidence` is root's exact-byte review of 41211769, `msg_8e57ddce2374`, which reviewed the
+  change from c4bb5dd7 (diff 390f1929) on top of root's delta review of c4bb5dd7, `msg_c18d60c24f66`; it approves
+  the re-bind only, not a merge, a launcher pin or an activation. `owner_ack` is the custodian's (cc3-s975c73)
+  acknowledgment of those bytes (blob 4a7dafeb), `msg_78b526d8960c`, which supersedes `msg_2a09a19a9af2`; it is
+  for the row only, not an adoption.
 Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
 attestation, not behavioural acceptance and not adoption or a global pin.
 
 **Historical evidence, kept apart:**
+- `msg_c18d60c24f66` (root's scoped static delta review of the change from 49f59025, diff 9cb48751) and
+  `msg_2a09a19a9af2` (the custodian's ack, superseded, blob 11bfc90d) covered the runner's TXE-9581 bytes
+  (c4bb5dd7, main before TXE-9626). That review assumed the existing trusted host and daemon and a settled owned
+  tree, and held the Python 3.14 cause inferred until a job receipt showed the interpreter; dagu job 143839854548
+  (TXE-9625) prints Python 3.14.4.
 - `msg_2f6f9c7cf9de` (the custodian's ack, superseded) covered the runner's 49f59025 bytes (blob 87c52761), whose
   defect on newer Python (a RecursionError while naming a deeply nested --expect-tests value) c4bb5dd7 fixes;
   root's exact-byte review of those bytes, `msg_9ff9ce6ee4f2`, stays the base that `msg_c18d60c24f66` reviews from.
