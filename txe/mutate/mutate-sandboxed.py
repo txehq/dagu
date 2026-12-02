@@ -30,6 +30,11 @@ runner owns the boundary, so no single test has to:
   them unchanged. The container's mounts are the boundary.
 - A killed mutant is run again in a new sandbox. A kill that does not repeat is a finding (exit 5),
   never a flake. The unmutated tree must pass before the first mutant and after the last.
+- Only a declared kill exit kills (--kill-exit, default 1; TXE-9581). A signal's status or an
+  undeclared exit is NON-DISCRIMINATING, a finding. With --outcomes, the command's own report of
+  each test (a self-report, read safely and kept) separates a harness error from a property kill.
+  Every run of a mutant whose class is a finding is retained, and the work directory with it,
+  bounded by --max-retained-runs and --max-work-mib, which stop the run (6) and never trim it.
 - The work directory is removed only when its identity and its ownership token still match what
   this run recorded when it created it. It is never chosen from an environment variable later.
 
@@ -60,8 +65,8 @@ occurrence is replaced by `new`.
 
 Exit codes: 0 done, no finding (survivors are listed, not failures); 2 refused or bad input;
 3 shared state changed (LOUD); 4 the unmutated tree failed; 5 findings (an unrepeated kill, a
-sandbox error or a timeout; for --diagnostic, a run that did not complete); 6 stopped by
---deadline or a signal; 7 a --diagnostic run completed and was recorded (never 0). On a timeout, the deadline or a
+sandbox error, a timeout, a non-discriminating kill, a harness error or an incomplete run; for
+--diagnostic, a run that did not complete); 6 stopped by --deadline, a signal or a retention bound; 7 a --diagnostic run completed and was recorded (never 0). On a timeout, the deadline or a
 signal, every container this run started and has not confirmed gone (a client that returned proves nothing) is force-removed, by the
 id docker recorded (--cidfile, outside every mount), and only when docker reports that container's
 own name and this run's owner token on it.
@@ -74,6 +79,7 @@ import hashlib
 import json
 import os
 import re
+import reprlib
 import secrets
 import shutil
 import signal
@@ -124,6 +130,31 @@ CLEARED_PROXY_ENV = {k: "" for base in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY"
 # docker inspect's answer for a container that does not exist (wording varies by version). Only
 # this establishes absence; any other failure (daemon down, auth) establishes nothing.
 NO_SUCH = re.compile(r"no such (object|container)", re.I)
+# TXE-9581: how a mutant run is classified (TXE-9581-DESIGN.md beside this file, and the README's
+# "Exit classification"). Only a declared kill exit kills; the default set is {1}. 0 is a pass,
+# docker's 125-127 are its own failures, and 128-255 is a termination by a signal (or a shell's
+# report of one): none of them can be declared.
+DEFAULT_KILL_EXITS = (1,)
+KILL_EXIT_RANGE = range(1, 125)
+# Structured outcomes (--outcomes): a file the code under test writes at /work/outcomes.json. It is
+# a self-report the mutant can change, read safely and kept, never trusted as an attestation.
+OUTCOMES_ADAPTERS = ("unittest", "pytest")
+OUTCOMES_FILE = "outcomes.json"
+OUTCOMES_IN_CONTAINER = "/work/" + OUTCOMES_FILE
+OUTCOMES_CAP = 4194304
+OUTCOMES_MAX_ENTRIES = 100000
+OUTCOMES_ID_MAX = 512
+# The schema nests 3 deep; anything past this is refused by a linear scan before decoding, so neither
+# the decoder nor an error message ever recurses through an untrusted value (Python 3.14 decodes deep
+# nesting that 3.13 refuses, then repr() of it overflows the stack).
+OUTCOMES_DEPTH_MAX = 16
+OUTCOMES_VALUES = ("passed", "failed", "error", "skipped")
+EVIDENCE_IDS_CAP = 50  # ids of each kind kept in a result, beside their full count
+# Classes that are findings beside ERROR, TIMEOUT and UNREPEATED-KILL.
+FLAGGED_CLASSES = ("NON-DISCRIMINATING", "HARNESS-ERROR", "INCOMPLETE")
+FINDING_CLASSES = (*FLAGGED_CLASSES, "UNREPEATED-KILL", "ERROR", "TIMEOUT")
+RETAIN_POLICIES = ("flagged", "all")
+DEFAULT_MAX_RETAINED_RUNS = 8
 
 
 class Refused(Exception):
@@ -1094,6 +1125,154 @@ def docker_client_env() -> dict[str, str]:
     return {k: os.environ[k] for k in keep if k in os.environ}
 
 
+# ---------------------------------------------------------------- structured outcomes (TXE-9581)
+
+
+class BadOutcomes(ValueError):
+    """An outcomes file, or a test-id list, that breaks the strict schema: it fails closed."""
+
+
+_SHOWN = reprlib.Repr()
+_SHOWN.maxlevel, _SHOWN.maxstring, _SHOWN.maxother = 2, 120, 120
+
+
+def shown(v) -> str:
+    """An untrusted value for an error message: bounded in length and depth, never recursing."""
+    return _SHOWN.repr(v)
+
+
+def json_depth_within(text: str, limit: int) -> bool:
+    """Whether no array or object in text nests deeper than limit, by one pass that skips strings:
+    no recursion, the same on every Python. Malformed text is left for the decoder to refuse."""
+    depth, in_string, escaped = 0, False, False
+    for c in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in "[{":
+            depth += 1
+            if depth > limit:
+                return False
+        elif c in "]}":
+            depth -= 1
+    return True
+
+
+def _no_duplicate_keys(pairs):
+    seen = {}
+    for k, v in pairs:
+        if k in seen:
+            raise BadOutcomes(f"duplicate key {shown(k)}")
+        seen[k] = v
+    return seen
+
+
+def _no_constant(name):
+    raise BadOutcomes(f"{name} is not allowed")
+
+
+def strict_json(raw: bytes):
+    """raw as JSON, refused unless it is UTF-8 with no duplicate key and no NaN or Infinity."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise BadOutcomes("not UTF-8") from None
+    if not json_depth_within(text, OUTCOMES_DEPTH_MAX):
+        raise BadOutcomes(f"not JSON: nested too deeply (over {OUTCOMES_DEPTH_MAX} levels)")
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constant)
+    except BadOutcomes:
+        raise
+    except ValueError as e:
+        raise BadOutcomes(f"not JSON: {e}") from None
+    except RecursionError:
+        # Nesting below the byte cap can exhaust the decoder's recursion: invalid, never a crash.
+        raise BadOutcomes("not JSON: nested too deeply") from None
+
+
+def valid_test_id(v) -> bool:
+    """1 to OUTCOMES_ID_MAX printable ASCII characters. Never normalized to fit (TXE-9581-DESIGN.md)."""
+    return isinstance(v, str) and 1 <= len(v) <= OUTCOMES_ID_MAX and all(" " <= c <= "~" for c in v)
+
+
+def parse_outcomes(raw: bytes, expected: frozenset) -> list[dict]:
+    """The strict schema {"version": 1, "complete": true, "tests": [{"id", "outcome", "harness"?}]}:
+    every id valid, unique and in the expected selection. Raises BadOutcomes naming the first fault."""
+    data = strict_json(raw)
+    if not isinstance(data, dict):
+        raise BadOutcomes("the top level is not an object")
+    extra = sorted(set(data) - {"version", "complete", "tests"})
+    if extra:
+        raise BadOutcomes(f"unexpected key {shown(extra[0])} at the top level")
+    for k in ("version", "complete", "tests"):
+        if k not in data:
+            raise BadOutcomes(f"the top level has no {shown(k)}")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise BadOutcomes(f"version {shown(data['version'])} is not 1")
+    if data["complete"] is not True:
+        raise BadOutcomes("the file is not complete (complete is not true)")
+    tests = data["tests"]
+    if not isinstance(tests, list):
+        raise BadOutcomes("tests is not a list")
+    if len(tests) > OUTCOMES_MAX_ENTRIES:
+        raise BadOutcomes(f"tests holds {len(tests)} entries, over {OUTCOMES_MAX_ENTRIES} entries")
+    seen = set()
+    for i, t in enumerate(tests):
+        if not isinstance(t, dict):
+            raise BadOutcomes(f"entry {i} is not an object")
+        extra = sorted(set(t) - {"id", "outcome", "harness"})
+        if extra:
+            raise BadOutcomes(f"unexpected key {shown(extra[0])} in entry {i}")
+        if "id" not in t or "outcome" not in t:
+            raise BadOutcomes(f"entry {i} lacks id or outcome")
+        if not valid_test_id(t["id"]):
+            raise BadOutcomes(f"entry {i}: the id is not 1 to {OUTCOMES_ID_MAX} printable ASCII characters")
+        if t["outcome"] not in OUTCOMES_VALUES:
+            raise BadOutcomes(f"entry {i}: outcome {shown(t['outcome'])} is not one of {', '.join(OUTCOMES_VALUES)}")
+        if "harness" in t and type(t["harness"]) is not bool:
+            raise BadOutcomes(f"entry {i}: harness is not a boolean")
+        if t["id"] in seen:
+            raise BadOutcomes(f"duplicate id {shown(t['id'])}")
+        seen.add(t["id"])
+        if t["id"] not in expected:
+            raise BadOutcomes(f"id {shown(t['id'])} is not in the expected selection")
+    return tests
+
+
+def read_id_list(path: Path, what: str) -> tuple[list[str], str]:
+    """A test-id list the caller wrote (--expect-tests, --harness-tests): a JSON list of unique,
+    valid ids, read bounded. Returns the ids and the file's sha256. Raises BadOutcomes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        raise BadOutcomes(f"cannot open {path}: {e}") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise BadOutcomes(f"{path} is not a regular file")
+        raw = f.read(OUTCOMES_CAP + 1)
+    if len(raw) > OUTCOMES_CAP:
+        raise BadOutcomes(f"{path} is over {OUTCOMES_CAP} bytes")
+    data = strict_json(raw)
+    if not isinstance(data, list):
+        raise BadOutcomes(f"{what} is not a JSON list of test ids")
+    if len(data) > OUTCOMES_MAX_ENTRIES:
+        raise BadOutcomes(f"{what} holds over {OUTCOMES_MAX_ENTRIES} entries")
+    seen = set()
+    for v in data:
+        if not valid_test_id(v):
+            raise BadOutcomes(f"{what}: {shown(v)} is not 1 to {OUTCOMES_ID_MAX} printable ASCII characters")
+        if v in seen:
+            raise BadOutcomes(f"{what}: duplicate id {shown(v)}")
+        seen.add(v)
+    return data, hashlib.sha256(raw).hexdigest()
+
+
 @dataclass
 class Result:
     name: str
@@ -1144,6 +1323,13 @@ class Runner:
         self.err_path: Path | None = None  # the last run's stderr file, in diagnostic mode
         # TXE-8348: a node run (the seed's install, or any run with --node-seed) gets the node sandbox dirs.
         self.node = getattr(args, "node_seed", None) is not None or getattr(args, "node_seed_build", None) is not None
+        # TXE-9581: the declared kill exits, structured outcomes (when on: the frozen expected
+        # selection and the exact harness ids), and the runs retained as evidence, in order.
+        self.kill_exits = frozenset(getattr(args, "kill_exits", DEFAULT_KILL_EXITS))
+        self.outcomes = bool(getattr(args, "outcomes", False))
+        self.expected = frozenset(getattr(args, "expected", ()) or ())
+        self.harness_ids = frozenset(getattr(args, "harness_ids", ()) or ())
+        self.retained: list[dict] = []
 
     def verify_ro_mounts(self, when: str, deadline: float | None = None) -> None:
         """Each read-only mount's copy still passes verify_ro_copy. Called immediately before every
@@ -1214,6 +1400,153 @@ class Runner:
         d = Path(result.dir)
         if d.parent == self.work.path and d.name[:3].isdigit() and d.is_dir() and not d.is_symlink():
             remove_owned_tree(d)
+
+    def retain(self, result: "Result", reason: str) -> None:
+        """Keep a finished run's directory as evidence (TXE-9581): it is never discarded, and the
+        work directory that holds it is kept whatever the exit. Its log and its outcomes copy are
+        outside it and stay too. Nothing in the directory is read, repaired or followed."""
+        self.retained.append({"name": result.name, "dir": result.dir, "log": result.log,
+                              "outcomes": result.__dict__.get("outcomes"), "reason": reason})
+
+    def read_outcomes(self, result: "Result") -> tuple[bytes | None, str | None]:
+        """The run's outcomes file, read only after its container is confirmed gone and stopped,
+        without blocking and without following a link, bounded, from one descriptor; the bytes read
+        are kept at <work>/outcomes/<seq>.json (result["outcomes"]). Returns (bytes, None), or
+        (None, why) for a file that fails closed. TXE-9581-DESIGN.md section 5."""
+        try:
+            self.assert_stopped(result)
+        except Refused:
+            return None, "container not confirmed stopped"
+        try:
+            p = plain_target(Path(result.dir), OUTCOMES_FILE)
+        except Refused as e:
+            return None, f"the path is refused: {e}"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError:
+            return None, "the file is missing"
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                return None, "the file is a link"
+            return None, f"cannot open the file: {e}"
+        chunks, size = [], 0
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None, "not a regular file"
+            if st.st_nlink != 1:
+                return None, f"the file has {st.st_nlink} links (a hard link)"
+            if st.st_uid != os.geteuid():
+                return None, f"the file is owned by uid {st.st_uid}, not the runner's"
+            while size <= OUTCOMES_CAP:
+                chunk = os.read(fd, min(1 << 16, OUTCOMES_CAP + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        except OSError as e:
+            return None, f"cannot read the file: {e}"
+        finally:
+            os.close(fd)
+        raw = b"".join(chunks)
+        result.__dict__["outcomes"] = self.keep_outcomes(result, raw)
+        if len(raw) > OUTCOMES_CAP:
+            return None, f"the file is over {OUTCOMES_CAP} bytes"
+        return raw, None
+
+    def keep_outcomes(self, result: "Result", raw: bytes) -> str:
+        """The bytes read, in a new file outside every mount: the copy the classification parsed."""
+        d = self.work.path / "outcomes"
+        d.mkdir(exist_ok=True)
+        # The run's whole sequence number: "{seq:03d}-label" has a minimum width, not a maximum,
+        # so run 1000 must not become 100.json (O_EXCL would refuse it and stop the campaign).
+        dest = d / f"{Path(result.dir).name.split('-', 1)[0]}.json"
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0), 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        return str(dest)
+
+    def tally(self, result: "Result", tests: list[dict]) -> tuple[list[str], list[str], int]:
+        """Record the run's subject failures S, harness errors H (by an exact listed id or the
+        entry's own harness tag) and missing count; return them."""
+        bad = [t for t in tests if t["outcome"] in ("failed", "error")]
+        harness = [t["id"] for t in bad if t["id"] in self.harness_ids or t.get("harness") is True]
+        hset = set(harness)
+        subject = [t["id"] for t in bad if t["id"] not in hset]
+        missing = len(self.expected) - len(tests)  # every id is unique and expected
+        result.__dict__.update(subject_failures=subject[:EVIDENCE_IDS_CAP], subject_failures_count=len(subject),
+                               harness_errors=harness[:EVIDENCE_IDS_CAP], harness_errors_count=len(harness),
+                               missing_tests=missing)
+        return subject, harness, missing
+
+    def classify(self, result: "Result") -> None:
+        """With --outcomes, refine a mutant run's exit class from its outcomes (the table in
+        TXE-9581-DESIGN.md section 2). ERROR and TIMEOUT stay what they are; an undeclared exit
+        stays NON-DISCRIMINATING, its outcomes still read and kept."""
+        if not self.outcomes or result.outcome not in ("KILLED", "NON-DISCRIMINATING", "SURVIVED"):
+            return
+        d = result.__dict__
+        raw, problem = self.read_outcomes(result)
+        tests = None
+        if problem is None:
+            try:
+                tests = parse_outcomes(raw or b"", self.expected)
+            except BadOutcomes as e:
+                problem = str(e)
+        subject, harness, missing = self.tally(result, tests) if tests is not None else ([], [], 0)
+
+        def flag(cls: str, why: str) -> None:
+            result.outcome = cls
+            d["class_reason"] = why
+
+        if result.outcome == "NON-DISCRIMINATING":
+            return
+        if result.outcome == "KILLED":
+            if problem:
+                flag("NON-DISCRIMINATING", f"invalid outcomes: {problem}")
+            elif subject and harness:
+                flag("HARNESS-ERROR", "a harness error beside a subject failure")
+                d["subject_kill"] = True
+            elif harness:
+                flag("NON-DISCRIMINATING", "harness error only")
+            elif not subject:
+                flag("NON-DISCRIMINATING", "no failing test")
+            return
+        if problem:  # exit 0
+            flag("INCOMPLETE", f"invalid outcomes: {problem}")
+        elif subject or harness:
+            flag("INCOMPLETE", f"contradictory: exit 0 with {len(subject) + len(harness)} failing or erroring tests")
+        elif missing:
+            flag("INCOMPLETE", f"incomplete selection: {missing} expected tests missing")
+
+    def baseline_problem(self, result: "Result") -> str | None:
+        """With --outcomes, what keeps a passing baseline from being clean and complete: valid,
+        complete outcomes for exactly the expected selection, every test passed. None if clean."""
+        if not self.outcomes:
+            return None
+        raw, problem = self.read_outcomes(result)
+        if problem == "the file is missing":
+            return "wrote no structured outcomes (the file is missing)"
+        if problem:
+            return f"has invalid outcomes: {problem}"
+        try:
+            tests = parse_outcomes(raw or b"", self.expected)
+        except BadOutcomes as e:
+            return f"has invalid outcomes: {e}"
+        subject, harness, missing = self.tally(result, tests)
+        if harness:
+            return f"reports a harness error: {', '.join(harness[:5])}"
+        if subject:
+            return f"has a failed or erroring test: {', '.join(subject[:5])}"
+        skipped = [t["id"] for t in tests if t["outcome"] == "skipped"]
+        if skipped:
+            return f"has a skipped test: {', '.join(skipped[:5])}"
+        if missing:
+            absent = sorted(self.expected - {t["id"] for t in tests})
+            return f"is missing {missing} expected tests: {', '.join(absent[:5])}"
+        return None
 
     def remaining(self, what: str) -> float:
         """Seconds the next step may take: the per-run timeout, cut to what the deadline leaves."""
@@ -1337,6 +1670,8 @@ class Runner:
             env.update({k: f"/work/sandbox/{v}" for k, v in NODE_ENV_DIRS.items()})
         if command is not None:
             env["MUTATE_NODE_STORE"] = NODE_STORE
+        elif self.outcomes:
+            env["MUTATE_OUTCOMES"] = OUTCOMES_IN_CONTAINER  # TXE-9581: where the reporter writes
         if any(m.dst == "/work/src/.git" for m in self.ro_mounts):
             # git skips its optional index refresh, which would try .git/index.lock on a read-only
             # view; a command that needs a lock fails on the read-only mount instead of half-writing.
@@ -1430,9 +1765,18 @@ class Runner:
                 outcome = "DIAGNOSTIC"  # the command's status stays in exit_code; never a pass
             elif code == 0:
                 outcome = "PASSED" if mutant is None else "SURVIVED"
+            elif mutant is None:
+                outcome = "FAILED"
             else:
-                outcome = "FAILED" if mutant is None else "KILLED"
-        return Result(label, outcome, code, round(secs, 2), str(log_path), output_tail(log_path), str(d))
+                # TXE-9581: only a declared kill exit kills. A signal's status (128-255) or an
+                # undeclared one is not evidence that a test of the mutated property failed.
+                outcome = "KILLED" if code in self.kill_exits else "NON-DISCRIMINATING"
+        res = Result(label, outcome, code, round(secs, 2), str(log_path), output_tail(log_path), str(d))
+        if outcome == "NON-DISCRIMINATING":
+            res.__dict__["class_reason"] = (
+                f"exit {code} is a termination by a signal (or a shell's report of one), never a kill"
+                if code is not None and code > 127 else f"exit {code} is not a declared kill exit")
+        return res
 
     def docker_env(self) -> dict[str, str]:
         return docker_client_env()
@@ -2643,6 +2987,29 @@ def parse(argv: list[str]):
                         "its lockfile, manifests and image match")
     p.add_argument("--no-node-seed", action="store_true",
                    help="run a tree with a root package.json or pnpm-lock.yaml without a seed (no node_modules)")
+    p.add_argument("--kill-exit", action="append", default=[], metavar="N",
+                   help="an exit status of the test command that kills a mutant (repeatable; default 1). "
+                        "0, 125-127 and 128-255 are reserved and refused; any other undeclared nonzero exit "
+                        "is NON-DISCRIMINATING, a finding (TXE-9581)")
+    p.add_argument("--outcomes", action="store_true",
+                   help="classify by structured outcomes the command writes to $MUTATE_OUTCOMES "
+                        "(/work/outcomes.json); needs --outcomes-adapter and --expect-tests")
+    p.add_argument("--outcomes-adapter", metavar="ADAPTER",
+                   help=f"the reporter that writes the outcomes, one of {', '.join(OUTCOMES_ADAPTERS)}; "
+                        "a declaration, never detected")
+    p.add_argument("--expect-tests", type=Path, metavar="FILE",
+                   help="JSON list of the exact test ids the command runs, generated and frozen before "
+                        "mutation from the same discovery and selection")
+    p.add_argument("--harness-tests", type=Path, metavar="FILE",
+                   help="JSON list of the exact ids of harness tests (no prefix or pattern), each in "
+                        "--expect-tests")
+    p.add_argument("--retain-runs", choices=RETAIN_POLICIES, default=None,
+                   help="flagged (default): keep the directories of every mutant whose class is a finding; "
+                        "all: keep every mutant run")
+    p.add_argument("--max-retained-runs", type=int, default=None, metavar="N",
+                   help=f"at most N retained mutant-run directories (default {DEFAULT_MAX_RETAINED_RUNS}); "
+                        "a mutant starts only with room for its run and its confirmation, and the bound stops "
+                        "the run (exit 6), never trims evidence")
     p.add_argument("--keep", action="store_true", help="keep the work directory")
     p.add_argument("--report", type=Path, help="also write the JSON report here")
     p.add_argument("--docker", default="docker")
@@ -2685,8 +3052,63 @@ def parse(argv: list[str]):
     if not args.diagnostic and args.mutants is None:
         p.error("the following arguments are required: --mutants (or --diagnostic)")
     if args.diagnostic:
+        classifying = (args.kill_exit or args.outcomes or args.outcomes_adapter is not None or args.expect_tests
+                       or args.harness_tests or args.retain_runs or args.max_retained_runs is not None)
+        if classifying:
+            p.error("--diagnostic classifies and retains nothing: --kill-exit, --outcomes, --outcomes-adapter, "
+                    "--expect-tests, --harness-tests, --retain-runs and --max-retained-runs are refused with it")
         args.keep = True  # the raw stdout and stderr files live in the work directory
+        return args
+    check_classification(p, args)
     return args
+
+
+def check_classification(p, args) -> None:
+    """TXE-9581's options, all checked here, in argument validation: before any preflight, seed or
+    docker call. Sets args.kill_exits, args.expected, args.harness_ids, args.expect_tests_sha256,
+    args.retain_runs and args.max_retained_runs."""
+    kill = set()
+    for raw in args.kill_exit:
+        try:
+            n = int(raw, 10)
+        except ValueError:
+            p.error(f"--kill-exit {raw} is not an exit status")
+        if n not in KILL_EXIT_RANGE:
+            p.error(f"--kill-exit {raw} is reserved: 0 is a pass, 125-127 are docker's own failures and "
+                    "128-255 a termination by a signal; a kill exit is 1 to 124")
+        kill.add(n)
+    args.kill_exits = tuple(sorted(kill)) if kill else DEFAULT_KILL_EXITS
+    if args.outcomes_adapter is not None and not args.outcomes:
+        p.error("--outcomes-adapter needs --outcomes")
+    args.expected, args.harness_ids, args.expect_tests_sha256 = [], [], None
+    if args.outcomes:
+        if args.outcomes_adapter is None:
+            p.error(f"--outcomes needs --outcomes-adapter ({' or '.join(OUTCOMES_ADAPTERS)})")
+        if args.outcomes_adapter not in OUTCOMES_ADAPTERS:
+            p.error(f"--outcomes-adapter {args.outcomes_adapter} is not supported ({' or '.join(OUTCOMES_ADAPTERS)})")
+        if args.expect_tests is None:
+            p.error("--outcomes needs --expect-tests FILE: the exact selection, generated and frozen before mutation")
+        try:
+            args.expected, args.expect_tests_sha256 = read_id_list(args.expect_tests, "--expect-tests")
+            if args.harness_tests is not None:
+                args.harness_ids, _ = read_id_list(args.harness_tests, "--harness-tests")
+        except BadOutcomes as e:
+            p.error(str(e))
+        if not args.expected:
+            p.error("--expect-tests is empty: the expected selection names at least one test")
+        expected = set(args.expected)
+        for v in args.harness_ids:
+            if v not in expected:
+                p.error(f"--harness-tests: {v!r} is not in the expected selection (ids match exactly; "
+                        "there is no prefix or pattern)")
+    elif args.expect_tests is not None or args.harness_tests is not None:
+        p.error("--expect-tests and --harness-tests are used only with --outcomes")
+    args.retain_runs = args.retain_runs or "flagged"
+    if args.max_retained_runs is None:
+        args.max_retained_runs = DEFAULT_MAX_RETAINED_RUNS
+    reservation = 2 if args.confirm_kills else 1
+    if args.max_retained_runs < reservation:
+        p.error(f"--max-retained-runs {args.max_retained_runs} is below one mutant's reservation ({reservation})")
 
 
 def resolve_shared(args) -> tuple[Path, Path, Path, dict[str, str]]:
@@ -2699,10 +3121,17 @@ def resolve_shared(args) -> tuple[Path, Path, Path, dict[str, str]]:
 
 
 def run_all(args, mutants: list[Mutant], runner: Runner, pristine: Path, report: dict) -> int:
+    report.update(kill_exits=sorted(runner.kill_exits), outcomes_adapter=args.outcomes_adapter if args.outcomes else None,
+                  retain_runs=args.retain_runs, max_retained_runs=args.max_retained_runs)
+    if args.outcomes:
+        report["expect_tests_sha256"] = args.expect_tests_sha256
+    report["retained"] = runner.retained  # the same list, so a stop still reports what was kept
+    findings: list[str] = []
+    report["findings"] = findings
     base = runner.run("baseline", pristine, None)
     report["results"].append(base.__dict__)
-    out(f"baseline: {base.outcome} ({base.seconds}s)")
     if base.outcome != "PASSED":
+        out(f"baseline: {base.outcome} ({base.seconds}s)")
         runner.settle_or_stop(base)
         err(f"mutate-sandboxed: the unmutated tree did not pass; log {base.log}")
         return EXIT_BASELINE
@@ -2717,38 +3146,84 @@ def run_all(args, mutants: list[Mutant], runner: Runner, pristine: Path, report:
         runner.room("the warm build cache", (cache,))
         clone_dir(cache, runner.work.path / "warm-gocache", runner.deadline)
     runner.settle_or_stop(base)  # after the stopped-check and the cache read, before anything is removed
+    why = runner.baseline_problem(base)  # TXE-9581: with --outcomes, clean and complete, or exit 4
+    if why:
+        base.outcome = "FAILED"
+        base.__dict__["class_reason"] = f"the baseline {why}"
+        out(f"baseline: {base.outcome} ({base.seconds}s)")
+        err(f"mutate-sandboxed: the baseline {why}; log {base.log}")
+        return EXIT_BASELINE
+    out(f"baseline: {base.outcome} ({base.seconds}s)")
     runner.discard(base)
 
-    findings = []
+    # A mutant reserves room for every directory it may retain (its run and its confirmation), so
+    # the cap holds exactly; a bound stops the run (6) and never trims evidence (TXE-9581).
+    reservation = 2 if args.confirm_kills else 1
+    harness_hit = 0
     for mu in mutants:
+        if len(runner.retained) + reservation > args.max_retained_runs:
+            raise Stopped(f"--max-retained-runs {args.max_retained_runs}: {len(runner.retained)} runs are retained "
+                          f"and {mu.name} needs room for {reservation} more (a forensic campaign raises "
+                          "--max-retained-runs and --max-work-mib together)")
         r = runner.run(mu.name, pristine, mu)
         runner.settle_or_stop(r)
+        runner.classify(r)
+        runs = [r]
         line = f"{mu.name}: {r.outcome} ({r.seconds}s)"
         if r.outcome == "KILLED" and args.confirm_kills:
             again = runner.run(f"{mu.name} (again)", pristine, mu)
             runner.settle_or_stop(again)
+            runner.classify(again)
+            runs.append(again)
             r.__dict__["confirm"] = again.__dict__
-            runner.discard(again)
-            if again.outcome != "KILLED":
+            if again.outcome == "SURVIVED":
                 r.outcome = "UNREPEATED-KILL"
                 findings.append(f"{mu.name}: killed once, then {again.outcome} alone in a new sandbox")
+            elif again.outcome != "KILLED":
+                # The confirmation must discriminate too: any other class is the mutant's class.
+                r.outcome = again.outcome
+                r.__dict__["class_reason"] = (f"the confirmation was {again.outcome}: "
+                                              f"{again.__dict__.get('class_reason', 'log ' + again.log)}")
             line = f"{mu.name}: {r.outcome} ({r.seconds}s; again {again.outcome})"
         if r.outcome in ("ERROR", "TIMEOUT"):
-            findings.append(f"{mu.name}: {r.outcome}, log {r.log}")
+            # From the confirmation, the reason names that run's log; from the first run, its own.
+            findings.append(f"{mu.name}: {r.outcome}, " + r.__dict__.get("class_reason", f"log {r.log}"))
+        elif r.outcome in FLAGGED_CLASSES:
+            findings.append(f"{mu.name}: {r.outcome}: {r.__dict__.get('class_reason', '')}")
+        if any(x.__dict__.get("harness_errors_count") for x in runs):
+            harness_hit += 1
         report["results"].append(r.__dict__)
-        runner.discard(r)
+        # Retention is decided before discard(): discard() removes only what is not retained.
+        flagged = r.outcome in FINDING_CLASSES
+        for x in runs:
+            if flagged or args.retain_runs == "all":
+                runner.retain(x, f"{r.outcome}: {r.__dict__.get('class_reason', '')}".rstrip(": ")
+                              if flagged else "--retain-runs all")
+            else:
+                runner.discard(x)
         out(line)
 
     final = runner.run("baseline (after)", pristine, None)
     runner.settle_or_stop(final)
     report["results"].append(final.__dict__)
-    runner.discard(final)
+    if final.outcome == "PASSED":
+        why = runner.baseline_problem(final)
+        if why:
+            final.outcome = "FAILED"
+            final.__dict__["class_reason"] = f"the baseline {why}"
     out(f"baseline after: {final.outcome}")
     if final.outcome != "PASSED":
-        findings.append(f"the unmutated tree failed after the mutants: {final.outcome}, log {final.log}")
-    report["findings"] = findings
+        reason = final.__dict__.get("class_reason")
+        findings.append(f"the unmutated tree failed after the mutants: {final.outcome}"
+                        + (f" ({reason})" if reason else "") + f", log {final.log}")
+        report["baseline_after_dir_kept"] = final.dir  # outside the retention cap, as stated
+    else:
+        runner.discard(final)
     killed = sum(1 for r in report["results"] if r["outcome"] == "KILLED")
-    out(f"mutants: {killed}/{len(mutants)} killed; findings: {len(findings)}")
+    nondisc = sum(1 for r in report["results"] if r["outcome"] == "NON-DISCRIMINATING")
+    exits = ", ".join(str(c) for c in sorted(runner.kill_exits))
+    out(f"mutants: {killed}/{len(mutants)} killed; non-discriminating: {nondisc}; harness errors: {harness_hit}; "
+        f"findings: {len(findings)}; kill exits: {{{exits}}}; outcomes: {args.outcomes_adapter if args.outcomes else 'off'}")
     for f in findings:
         err(f"FINDING: {f}")
     return EXIT_FINDINGS if findings else EXIT_OK
@@ -3117,7 +3592,9 @@ def finish(args, report: dict, work: "WorkDir | None", code: int) -> int:
     reason but a broken stream each turn a pass or a recorded diagnostic into 5, and the reports
     are written again with that exit. Whenever a report is written, its exit is the process's."""
     global _DEFERRED
-    removable = bool(work) and not args.keep and code not in (EXIT_BASELINE, EXIT_FINDINGS)
+    # TXE-9581: a retained run is evidence, so the work directory that holds it stays, 0 included.
+    removable = (bool(work) and not args.keep and code not in (EXIT_BASELINE, EXIT_FINDINGS)
+                 and not report.get("retained"))
     kept = bool(work) and not removable
     failed = write_reports(args, report, work, kept, code)
     if failed:
@@ -3138,6 +3615,8 @@ def finish(args, report: dict, work: "WorkDir | None", code: int) -> int:
             kept = True
             write_reports(args, report, work, kept, code)
     if work and kept:
+        for entry in report.get("retained") or ():
+            err(f"retained: {entry['name']}: {entry['dir']}")
         err(f"work directory kept: {work.path}")
     held, _DEFERRED = _DEFERRED or [], None
     for line in held:
