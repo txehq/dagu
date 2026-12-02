@@ -23,7 +23,9 @@ func TestCIMacOSGuardJobGate(t *testing.T) {
 	t.Parallel()
 	src, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "ci.yaml"))
 	require.NoError(t, err)
-	wf := string(src)
+	// .gitattributes is `* text=auto`, so a Windows checkout has CRLF line endings; every anchor
+	// below is written with "\n" (TXE-9429: push 1 failed here on windows-latest).
+	wf := strings.ReplaceAll(string(src), "\r\n", "\n")
 
 	// The job: gated on its own output, on macOS, running the mention tests.
 	_, job, found := strings.Cut(wf, "\n  test-txe-mutate-macos:\n")
