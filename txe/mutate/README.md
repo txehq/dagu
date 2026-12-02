@@ -139,6 +139,11 @@ and the test command's reporter writes there:
   `subject_kill` recorded; a subject failure alone (failed or error) is KILLED. With exit 0, a
   failing test, a harness error or a missing expected test is INCOMPLETE. The confirmation run
   must also be KILLED; a first run that is already a finding is not re-run.
+- Because the outcomes are an untrusted self-report, completeness is required only where it decides
+  a pass. A kill may stop early (fail-fast), so a KILLED run may leave expected tests unreported:
+  its subject failure is the evidence. The baseline (first and after) and any exit-0 run must
+  report the full expected selection, or they are not clean (INCOMPLETE, or exit 4 for a
+  baseline). This is root's review condition for the TXE-9581 bytes.
 - The baseline, first and after, must exit 0 with valid, complete outcomes for exactly the
   expected selection, every test passed (exit 4 for the first otherwise).
 

@@ -340,19 +340,23 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
 - `txe/mutate/fixture-demo.py` (836458c6): `review_evidence` is root's scoped exact-byte source review,
   `msg_8aa61a2eb4f7`, and `owner_ack` is the current custodian's (cc3-s975c73) acknowledgment of the same,
   `msg_47e1330eb699`.
-- `txe/mutate/mutate-sandboxed.py` (8133d93e, the TXE-9551 bytes: removing the runner's own settled work directory
-  or a run's directory first makes that tree's directories owner-writable through O_NOFOLLOW descriptors, only
-  those its euid owns, and never changes a directory it cannot open; under the row's no-host-adversary and
-  no-mount-change assumptions, not a containment proof against a concurrent same-uid rename or mount; on top of TXE-8535's statx birth time and first-seen entry in the
-  shared-state Watch, TXE-8374's lockfile-link bin refusal, TXE-8385's descriptor-relative seed writes, TXE-8348's
-  node seed and TXE-8053's `--diagnostic`, `--ro-mount`, chunked file hashing and mount-field refusal):
-  `review_evidence` is root's scoped exact-byte static review of those bytes, `msg_980ba8ac4728`; it approves the
-  re-bind only, not a merge, a launcher pin or an activation. `owner_ack` is the custodian's (cc3-s975c73)
-  acknowledgment of those bytes, `msg_3201689f9be9`.
+- `txe/mutate/mutate-sandboxed.py` (49f59025, the TXE-9581 bytes: a nonzero exit is a kill only when it is a
+  declared kill exit; opt-in structured outcomes are passed to the container as one fixed env value,
+  MUTATE_OUTCOMES=/work/outcomes.json, and read on the host only after the container is confirmed stopped, through
+  plain_target, O_RDONLY|O_NOFOLLOW|O_NONBLOCK, a regular single-link file owned by the euid, a bounded read and a
+  strict JSON parse as data, then copied outside every mount O_CREAT|O_EXCL|O_NOFOLLOW; a flagged run's directory
+  is retained, bounded by --max-retained-runs and --max-work-mib, which stop the run and never trim it; no new
+  container mount, network or capability; on top of TXE-9551's owner-writable removal of settled trees and the
+  earlier bytes listed below): `review_evidence` is root's scoped exact-byte static review of those bytes,
+  `msg_9ff9ce6ee4f2`; it approves the re-bind only, not a merge, a launcher pin or an activation, and assumes the
+  existing trusted host and daemon and a settled owned tree. `owner_ack` is the custodian's (cc3-s975c73)
+  acknowledgment of those bytes (blob 87c52761), `msg_2f6f9c7cf9de`; it is for the row only, not an adoption.
 Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
 attestation, not behavioural acceptance and not adoption or a global pin.
 
 **Historical evidence, kept apart:**
+- `msg_980ba8ac4728` (root's scoped exact-byte static review) and `msg_3201689f9be9` (the custodian's ack) covered the
+  runner's TXE-9551 bytes (8133d93e, main before TXE-9581).
 - `msg_1bb5db2567b9` (root's delta review of the documentation-only change from 0ee57919, carrying forward the
   qualifications of root's review of 0ee57919, `msg_b0c57dd8eafe`) and `msg_7384b226a84b` (the custodian's ack)
   covered the runner's TXE-8535 bytes (33332da5, main before TXE-9551).
