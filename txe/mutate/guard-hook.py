@@ -268,8 +268,26 @@ REASON = ("Refused: this runs a mutation test outside the sandboxed runner. A mu
 # function, a renamed or copied-and-renamed script, a consumer run from inside another script or
 # Makefile, an unknown program that runs its arguments (`mytool bash ops/ci/x.sh`), a registry
 # that is wrong in every copy read, `orca terminal send`, `tmux send-keys`, docker exec and kubectl
-# exec are not seen. `bash -n x.sh` (a syntax check) is refused: a known false positive, as
-# `bash -n mutants.sh` already is.
+# exec are not seen. `bash -n x.sh` (a syntax check) is refused, as `bash -n mutants.sh` already
+# is; only the controlled parse entry below (TXE-9373) is allowed.
+#
+# ------------------------------------------- Inert entries (TXE-9373)
+# Two exact forms are allowed although they name a consumer, because they provably run none of it
+# (root's ruling, 2026-12-02: a reviewed controlled entry, never a parser-wide allowance):
+# - the parse entry `/usr/bin/env -i /bin/bash --norc --noprofile -n -- FILE`. env -i empties the
+#   environment, so BASH_ENV, ENV, SHELLOPTS, BASHOPTS and exported functions do not exist; --norc
+#   and --noprofile, with no -i or -l, leave no startup file; -n parses and executes nothing; both
+#   programs are absolute paths, so no PATH, function or alias picks another;
+# - the registry query `~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...`,
+#   this file's own read-only mode (query_main), run from the pinned bytes the wrapper verifies.
+#   Its answer is classification, never permission (authorizes_execution is always false).
+# Either must be the WHOLE TOOL CALL: one simple command, every word literal, in fixed order,
+# whose words equal shlex's tokens of the entire text with operators split out (so no list,
+# pipeline, group, subshell, redirection, background `&`, comment, here-document or second line
+# around it). Anything else, bare `bash -n FILE` and every wrapper, prefix, option, cluster,
+# nesting or neighbouring command included, is judged by the rules above.
+# Not covered, and stated (TXE-9375): a script operand held in a variable (`bash "$V"`) and an env
+# assignment whose name is not an identifier are not refused today.
 REGISTRY_REL = "ops/ci/mutant-consumers.json"
 REGISTRY_MARKERS = (REGISTRY_REL, "ops/ci/mutant_sandbox.py", "ops/ci/mutant-consumers-check.py")
 EXEC_KINDS = frozenset({"code", "seam"})
@@ -375,7 +393,19 @@ def read_capped(path: str, cap: int) -> bytes:
 def load_registry(path: str) -> dict:
     """The registry's suites and consumers, or RegistryError. It is read, never executed."""
     try:
-        data = json.loads(read_capped(path, REGISTRY_MAX_BYTES).decode("utf-8"), object_pairs_hook=_no_duplicates)
+        raw = read_capped(path, REGISTRY_MAX_BYTES)
+    except OSError as e:
+        raise RegistryError(f"{type(e).__name__}: {e}") from None
+    return parse_registry(path, raw)
+
+
+def parse_registry(path: str, raw: bytes) -> dict:
+    """A registry's bytes (a file's, or a git blob's for --query --ref) as load_registry judges
+    them: RegistryError for anything the shape check refuses."""
+    if len(raw) > REGISTRY_MAX_BYTES:
+        raise RegistryError(f"larger than {REGISTRY_MAX_BYTES} bytes")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except RegistryError:
         raise
     except (OSError, ValueError, UnicodeDecodeError) as e:
@@ -534,10 +564,16 @@ class Registries:
             return  # not a repository with the registry machinery
         reg_path = os.path.join(r, REGISTRY_REL)
         try:
-            reg = self.loaded[r] = load_registry(reg_path)
+            reg = load_registry(reg_path)
         except RegistryError as e:
             self.errors.append((reg_path, str(e)))
             return
+        self.index(r, reg)
+        self.add_root(self.canonical)  # a txe worktree is involved: the clone's copy is read too
+
+    def index(self, r: str, reg: dict):
+        """Record worktree r's validated registry and index its consumers by basename."""
+        self.loaded[r] = reg
         for c in reg["consumers"]:
             name = os.path.basename(c["file"])
             if c["kind"] in EXEC_KINDS:
@@ -545,7 +581,17 @@ class Registries:
             elif c["kind"] == "data":
                 self.data_index.setdefault(name, []).append((c, r, reg["path"]))
             # runner-mutated: validated above, authorizes and refuses nothing here
-        self.add_root(self.canonical)  # a txe worktree is involved: the clone's copy is read too
+
+    @classmethod
+    def empty(cls, cwd: str) -> "Registries":
+        """No registry read yet: for --query --ref, which indexes one git blob (TXE-9373)."""
+        self = cls.__new__(cls)
+        self.cwd, self.home = cwd, os.path.expanduser("~")
+        self.loaded, self.errors, self.hits, self.launcher_problems, self.dirs = {}, [], [], [], []
+        self.flag_set, self.note, self.cwd_changes = False, "", False
+        self.exec_index, self.data_index, self._verified = {}, {}, {}
+        self.seen_roots, self.canonical = set(), os.path.join(self.home, "Projects", "txe")
+        return self
 
     def discover(self, real: str):
         """TXE-9350 review 4: the worktree of a file a JUDGED word resolves to (after quote removal,
@@ -1694,6 +1740,71 @@ def code_and_args_run_mutant(code: str, rest: list, env=(), lang: str = "other")
     return any(named(w.text) for w in rest) or any(named(v) for v in env)
 
 
+# ------------------------------------------- Inert entries (TXE-9373; see the comment above)
+INERT_PARSE = ("/usr/bin/env", "-i", "/bin/bash", "--norc", "--noprofile", "-n", "--")
+QUERY_HOOK = "/.coding_global/hooks/mutant-run-guard"
+QUERY_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}^~-]*$")
+
+
+def sole_command_tokens(command: str):
+    """The whole tool-call text as shlex reads it, with the shell's operator characters
+    (; & | ( ) < >) split out as tokens of their own; None for text shlex cannot split (an
+    unterminated quote, a trailing escape). An inert entry applies only when these tokens are
+    exactly its words: so no list, pipeline, group, subshell, redirection, background `&`,
+    comment or second line is around it, whatever the reader made of them."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""  # a `#` stays a token, so a trailing comment is never stripped away
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _literal(w: Word) -> bool:
+    return w.procsub is None and not w.expanded and w.text != ""
+
+
+def _plain_command(words: list, cmd) -> bool:
+    """One simple command with no redirection, pipe input or group, whose program word is not
+    itself a registered consumer (by basename or symlink target)."""
+    if cmd is None or cmd.fds or cmd.piped_from is not None or cmd.group is not None or not words:
+        return False
+    return REG is None or not REG.executable(words[0].text, record=False)
+
+
+def inert_parse_entry(words: list, cmd) -> bool:
+    """`/usr/bin/env -i /bin/bash --norc --noprofile -n -- FILE`, exactly, every word literal."""
+    if len(words) != len(INERT_PARSE) + 1 or not all(_literal(w) for w in words):
+        return False
+    if tuple(w.text for w in words[:-1]) != INERT_PARSE or not _plain_command(words, cmd):
+        return False
+    if REG is not None and REG.executable(INERT_PARSE[2], record=False):
+        return False
+    target = words[-1].text
+    return target != "-" and fd_of_path(target) is None
+
+
+def inert_query_entry(words: list, cmd, home_named: bool) -> bool:
+    """`~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...` (or the absolute
+    path under HOME), exactly. The program word resolves through HOME, so a command whose text
+    names HOME anywhere (`HOME=/tmp/x; ~/...`, `export HOME`) gets no allowance."""
+    home = os.path.expanduser("~")
+    if not words or words[0].procsub is not None or words[0].text not in ("~" + QUERY_HOOK, home + QUERY_HOOK):
+        return False
+    if home_named or not all(_literal(w) for w in words[1:]) or not _plain_command(words, cmd):
+        return False
+    rest = [w.text for w in words[1:]]
+    if rest[:1] != ["--query"]:
+        return False
+    rest = rest[1:]
+    if rest[:1] == ["--ref"]:
+        if len(rest) < 2 or not QUERY_REF.match(rest[1]):
+            return False
+        rest = rest[2:]
+    return rest[:1] == ["--"] and len(rest) > 1
+
+
 class Judge:
     def __init__(self, depth: int, outer=None):
         self.depth = depth
@@ -1706,6 +1817,11 @@ class Judge:
         self.env_assigned_names = []
         self.via = []  # wrappers and runners the current command was reached through
         self.nest = 0
+        # TXE-9373: set by refuses() at the top level of a tool call that the reader reads as ONE
+        # simple command: shlex's tokens of the whole text (sole_command_tokens), which an inert
+        # entry must equal word for word. None everywhere else.
+        self.sole_tokens: "list | None" = None
+        self.home_named = True
 
     def env_values(self) -> list:
         """Values a command's code may read from its environment: shell assignments made so far
@@ -1724,6 +1840,13 @@ class Judge:
         self.env_assigned_names = []
         self.via = []
         words = list(cmd.words)
+        # TXE-9373: the two inert entries, only when this command IS the whole tool call (nothing
+        # before, after or around it). Checked before any assignment or program dispatch, so a
+        # prefix (`BASH_ENV=x /usr/bin/env -i ...`) or a wrapper is never an inert entry.
+        if (self.sole_tokens is not None and self.depth == 0 and self.nest == 0
+                and [w.text for w in words] == self.sole_tokens
+                and (inert_parse_entry(words, cmd) or inert_query_entry(words, cmd, self.home_named))):
+            return False
         if words and words[0].text in DECLARERS:  # export NAME=value, declare -x NAME=value, ...
             for w in words[1:]:
                 if ASSIGN.match(w.text) and w.procsub is None:
@@ -2827,6 +2950,9 @@ def refuses(command: str, depth: int = 0, outer=None) -> bool:
     cmds = parser.parse()
     if parser.too_deep:
         return True
+    if depth == 0 and outer is None and len(cmds) == 1 and not parser.heredocs:
+        judge.sole_tokens = sole_command_tokens(command)
+        judge.home_named = "HOME" in command
     if sets_flag_in_expansions(parser, judge):
         return True
     verdict = any(judge.runs_mutation(cmd) for cmd in cmds) or hand_mutation_run(command, cmds, parser.writes)
@@ -2888,7 +3014,187 @@ def _deadline_reached(signum, frame):
     raise DeadlineReached(f"the guard did not finish within {HOOK_DEADLINE_S} s")
 
 
+QUERY_USAGE = "usage: mutant-run-guard --query [--ref REV] -- PATH..."
+
+
+QUERY_SCHEMA = 1
+# A PATH may not hold a control character (output and path confusion) or a `:` (a `rev:path`
+# would name another revision's file), and may not start with `-` (option confusion).
+QUERY_PATH_BAD = re.compile(r"[\x00-\x1f\x7f:]")
+QUERY_GIT_TIMEOUT_S = 5
+QUERY_DEADLINE_S = 30
+QUERY_NOTE = ("A registry answer describes classification, never permission: authorizes_execution is "
+              "always false. The guard judges a command by the registries it reads when that command "
+              "runs, so an answer read at a ref says nothing about a different working-tree file, and "
+              "a not-registered answer does not let anything run outside mutate-sandboxed.")
+
+
+class QueryError(Exception):
+    """--query cannot answer: it exits 3 with no verdict (fail closed)."""
+
+
+def _query_git(root: str, *args: str) -> bytes:
+    """One bounded, local-only git read in `root`. No stdin; no inherited GIT_* variable (GIT_DIR,
+    GIT_WORK_TREE or GIT_OBJECT_DIRECTORY would read another repository); no system config; no
+    replace refs; no lazy fetch of a missing object in a partial clone (GIT_NO_LAZY_FETCH), and no
+    transport at all (protocol.allow=never), so a missing object fails the read instead of starting
+    a fetch, an upload-pack or a configured ssh command; a timeout; and output over the registry cap
+    is refused. Callers check a blob's size first."""
+    import subprocess  # only in --query: the hook path never starts a process
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1",
+               GIT_CONFIG_NOSYSTEM="1", GIT_PROTOCOL_FROM_USER="0")
+    try:
+        r = subprocess.run(["git", "-c", "protocol.allow=never", "-C", root, *args],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env=env, timeout=QUERY_GIT_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise QueryError(f"git {args[0]} {args[1] if len(args) > 1 else ''}: {type(e).__name__}") from None
+    if r.returncode != 0:
+        raise QueryError(f"git {' '.join(args[:2])} exited {r.returncode}")
+    if len(r.stdout) > REGISTRY_MAX_BYTES:
+        raise QueryError(f"git {' '.join(args[:2])} wrote more than {REGISTRY_MAX_BYTES} bytes")
+    return r.stdout
+
+
+def _query_ref_registry(root: str, ref: str):
+    """REV:ops/ci/mutant-consumers.json of the repository at `root`, read as a git blob and
+    validated as the hook validates a file: (registry, provenance). The repository must be the
+    one at `root` (git's own top level) and carry the registry machinery on disk."""
+    top = _query_git(root, "rev-parse", "--show-toplevel").decode("utf-8", "replace").strip()
+    if os.path.realpath(top) != os.path.realpath(root):
+        raise QueryError(f"git's top level {top} is not the worktree {root}")
+    if not any(os.path.lexists(os.path.join(root, m)) for m in REGISTRY_MARKERS):
+        raise QueryError(f"{root} is not a repository with the mutant-consumer registry machinery")
+    commit = _query_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options",
+                        ref + "^{commit}").decode("ascii", "replace").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise QueryError(f"{ref} does not name one commit")
+    obj = f"{commit}:{REGISTRY_REL}"
+    if _query_git(root, "cat-file", "-t", obj).strip() != b"blob":
+        raise QueryError(f"{REGISTRY_REL} at {commit} is not a file")
+    size = int(_query_git(root, "cat-file", "-s", obj).strip() or b"-1")
+    if not 0 <= size <= REGISTRY_MAX_BYTES:
+        raise QueryError(f"{REGISTRY_REL} at {commit} is {size} bytes, over the {REGISTRY_MAX_BYTES}-byte cap")
+    blob = _query_git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", obj).decode("ascii", "replace").strip()
+    raw = _query_git(root, "cat-file", "blob", blob)
+    if len(raw) != size:
+        raise QueryError(f"git returned {len(raw)} bytes for a {size}-byte blob")
+    label = f"{commit}:{REGISTRY_REL}"
+    try:
+        reg = parse_registry(label, raw)
+    except RegistryError as e:
+        raise QueryError(f"{label}: {e}") from None
+    return reg, {"source": "ref", "ref": ref, "commit": commit, "blob": blob, "repository": root,
+                 "registry": REGISTRY_REL}
+
+
+def _query_path_problem(p: str, cwd: str, root) -> str:
+    """Why PATH cannot be answered ("" when it can). With --ref (`root` set) it must name a file
+    inside that repository: a path elsewhere would be judged by another registry."""
+    if not p or p.startswith("-") or QUERY_PATH_BAD.search(p):
+        return "empty, an option, or holding a control character or ':'"
+    if root is not None:
+        rel = os.path.relpath(os.path.realpath(os.path.join(cwd, p)), os.path.realpath(root))
+        if rel == "." or rel == ".." or rel.startswith("../") or os.path.isabs(rel):
+            return f"outside the repository the ref is read from ({root})"
+    return ""
+
+
+def _query_entries(names, p: str, rel: str, index: dict) -> list:
+    out = []
+    for name in sorted(names):
+        for c, _, reg_path in index.get(name, []):
+            out.append({"file": c["file"], "kind": c["kind"], "runner": c["runner"], "suite": c.get("suite"),
+                        "sha256": c.get("sha256"), "match": "path" if c["file"] in (p, rel) else "basename",
+                        "registry": reg_path})
+    return out
+
+
+def query_main(argv: list) -> int:
+    """TXE-9373: the sanctioned read-only registry query, `--query [--ref REV] -- PATH...`. It
+    prints one JSON document: for each PATH, how the guard classifies it, from the registries the
+    hook would read for a command naming these paths, or, with --ref, from REV's registry blob in
+    the repository holding the working directory. It reads; it writes no file and imports,
+    executes or evaluates nothing from any repository. Exit 0: every path answered; 3: no
+    classification (a worktree registry is unreadable, so `results` gives every path the verdict
+    `unknown`; or a git read or the query itself failed, so `results` is absent); 64: usage, or a
+    PATH or REV refused as option or path confusion. Run it only through the installed wrapper,
+    which verifies the pinned bytes first and fails closed when it cannot (TXE-9373 install)."""
+    global REG
+    out = {"query": QUERY_SCHEMA, "authorizes_execution": False, "note": QUERY_NOTE}
+
+    def emit(code: int) -> int:
+        print(json.dumps(out, indent=1, sort_keys=True))
+        return code
+
+    ref = None
+    if argv[:1] == ["--ref"]:
+        if len(argv) < 2 or not QUERY_REF.match(argv[1]):
+            out["error"] = QUERY_USAGE + " (REV: letters, digits and ._/@{}^~-, no leading '-', no ':')"
+            return emit(64)
+        ref, argv = argv[1], argv[2:]
+    if argv[:1] != ["--"] or len(argv) < 2:
+        out["error"] = QUERY_USAGE
+        return emit(64)
+    paths, cwd = argv[1:], os.getcwd()
+    previous = signal.signal(signal.SIGALRM, _deadline_reached)
+    signal.alarm(QUERY_DEADLINE_S)
+    try:
+        REMOTE_DEPTH[0] = 0
+        root = worktree_root(cwd) if ref is not None else None
+        if ref is not None and root is None:
+            raise QueryError("the working directory is in no git worktree, so --ref has no repository")
+        problems = {p: _query_path_problem(p, cwd, root) for p in paths}
+        if any(problems.values()):
+            out["error"] = "a PATH was refused"
+            out["results"] = [{"path": p, "verdict": "invalid", "why": why} for p, why in problems.items() if why]
+            return emit(64)
+        if ref is None:
+            REG = Registries(cwd, " ".join(shlex.quote(p) for p in paths))
+            out["provenance"] = {"source": "worktree", "ref": None, "cwd": cwd}
+            out["registries"] = ([{"registry": reg["path"], "state": "ok"} for reg in REG.loaded.values()]
+                                 + [{"registry": p, "state": "unreadable", "error": e} for p, e in REG.errors])
+        else:
+            if root is None:  # checked above; restated for the reader
+                raise QueryError("no repository for --ref")
+            reg, out["provenance"] = _query_ref_registry(root, ref)
+            REG = Registries.empty(cwd)
+            REG.index(root, reg)
+            out["registries"] = [{"registry": reg["path"], "state": "ok"}]
+        results = []
+        for p in paths:
+            if REG.errors:
+                results.append({"path": p, "verdict": "unknown",
+                                "why": "a registry is unreadable, so the guard refuses every script this would run"})
+                continue
+            names = {base(p)} if ref is not None else REG.target(p)[0]
+            rel = os.path.relpath(os.path.realpath(os.path.join(cwd, p)), os.path.realpath(root or worktree_root(cwd) or cwd))
+            entries = _query_entries(names, p, rel, REG.exec_index)
+            verdict = "consumer" if entries else "not-registered"
+            if not entries:
+                entries = _query_entries(names, p, rel, REG.data_index)
+                if entries and ref is not None:
+                    verdict = "data-at-ref"  # bytes are verified only where a command runs them
+                elif entries:
+                    _, path, real = REG.target(p)
+                    hit = next(n for n in sorted(names) if n in REG.data_index)
+                    verdict = "data-unverified" if REG.data_unverified(hit, p, path, real) else "data-verified"
+            results.append({"path": p, "verdict": verdict, "entries": entries})
+        out["results"] = results
+        return emit(3 if REG.errors else 0)
+    except (QueryError, DeadlineReached, Exception) as e:  # noqa: BLE001 - fail closed: no verdict
+        out.pop("results", None)
+        out["error"] = f"{type(e).__name__}: {e}"
+        return emit(3)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--query":
+        return query_main(sys.argv[2:])
     try:
         data = json.load(sys.stdin)
     except (ValueError, OSError):
