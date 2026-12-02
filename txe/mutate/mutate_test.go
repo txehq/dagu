@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -2921,18 +2922,29 @@ func TestDiagnosticIntegrityOverridesSeven(t *testing.T) {
 }
 
 // An exception the runner does not expect is a finding, never a pass: the sandboxed command leaves
-// a directory the host cannot empty (0500 with a file in it, readable, so the disk bound still
-// measures it), and the runner's discard of the run directory raises. The run exits 5, the report
-// says exit 5 and names the error, and a diagnostic is marked incomplete.
+// a directory the host cannot empty, and the runner's discard of the run directory raises. The run
+// exits 5, the report says exit 5 and names the error, and a diagnostic is marked incomplete.
+// Making directories writable is part of removal (TXE-9551), so the trigger is one chmod cannot
+// undo: a file with the user-immutable flag, readable, so the disk bound still measures it and the
+// discard is what raises. That flag exists only on macOS. Linux has no unprivileged way to make a
+// readable directory its owner cannot remove, and an unreadable one is stopped earlier, by the
+// disk bound, as a handled error (exit 4), which is not what this test is about. So the test runs
+// on macOS only, and CI runs it in the test-txe-mutate-macos job (TestCIMacOSGuardJobGate). On
+// every platform, TestCleanupLeavesAnUnopenableDirectory shows that a cleanup that cannot remove
+// something is a finding.
 func TestUnexpectedErrorIsFinding(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the trigger is the user-immutable flag (chflags uchg), macOS only; CI runs this in test-txe-mutate-macos")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("root removes through permissions")
 	}
-	check := "#!/bin/sh\n: CLEANUP\nmkdir -p ../x && touch ../x/f && chmod 500 ../x\nexit 0\n"
+	check := "#!/bin/sh\n: CLEANUP\nmkdir -p ../x && touch ../x/f && chflags uchg ../x/f\nexit 0\n"
 	for name, diagnostic := range map[string]bool{"diagnostic": true, "mutation": false} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, check)
 			t.Cleanup(func() {
+				_ = exec.Command("chflags", "-R", "nouchg", f.root).Run()
 				_ = filepath.Walk(f.root, func(p string, _ os.FileInfo, _ error) error { _ = os.Chmod(p, 0o755); return nil })
 			})
 			var o outcome

@@ -862,7 +862,9 @@ and process substitution, redirections, here-documents) and judges only what wou
     tests, and the shape check, catch their removal.
 
     CI runs the test on ubuntu's bash 5 and GNU env. Its `test-txe-mutate-macos` job runs every
-    `TestGuardMention` test on macos-15's Apple bash and BSD env, and logs their sha256. That job
+    `TestGuardMention` test on macos-15's Apple bash and BSD env, and logs their sha256. It also
+    runs `TestUnexpectedErrorIsFinding` and `TestCleanupStillReportsWhatItCannotRemove`, whose
+    trigger (the user-immutable flag) exists only on macOS (TXE-9551). That job
     is gated on `txe/mutate`, `go.mod`, `go.sum` and `ci.yaml` itself, which
     `TestCIMacOSGuardJobGate` holds. macos-15 names an OS generation, not this Mac's binary. So a
     CI pass is NOT proof for this Mac's `/bin/bash` 3.2 unless the hashes match, and this Mac is

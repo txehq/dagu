@@ -445,7 +445,9 @@ jobs:
 
   # The mutant-run guard's mention tests run the host's /bin/bash, so their facts depend on the
   # shell: Apple's bash 3.2 and GNU bash 5 take different startup paths, and an ubuntu-only run
-  # let a Mac-only failure reach main (TXE-9429). This job runs them on Apple's bash. Its gate
+  # let a Mac-only failure reach main (TXE-9429). This job runs them on Apple's bash, and it runs
+  # the runner's two macOS-only cleanup tests, whose trigger is the user-immutable flag, which
+  # Linux has no unprivileged form of (TXE-9551). Its gate
   # (txe_mutate, above) includes this workflow, so a change to the job alone runs it; the test
   # TestCIMacOSGuardJobGate holds that. It calls actions/setup-go directly: the composite
   # setup-go-cache action runs GNU `touch -d '61 minutes ago'`, which BSD touch refuses, and this
@@ -489,7 +491,7 @@ jobs:
 
       - name: Test
         timeout-minutes: 10
-        run: go test -count=1 -v -timeout 8m -run '^TestGuardMention' ./txe/mutate/
+        run: go test -count=1 -v -timeout 8m -run '^(TestGuardMention|TestUnexpectedErrorIsFinding|TestCleanupStillReportsWhatItCannotRemove)' ./txe/mutate/
 
   # Checks that need a different toolchain setup than the test shards.
   test-compat:
