@@ -22,6 +22,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -322,12 +324,54 @@ func TestGuardMentionQueryEntryNarrow(t *testing.T) {
 	)
 }
 
-// The bash this test runs on (in CI, ubuntu's bash 5 and GNU env; the Mac's /bin/bash 3.2 and BSD
-// env are checked by running this test at activation, before the pin is installed), on test-owned
-// tripwire fixtures only, never a registered consumer: the controlled entry runs no startup file,
-// no BASH_ENV (even one whose value expands a command substitution), no ENV, no exported function
-// and nothing in the script. Every tripwire has a positive control that fires it when bash runs
-// without the entry's protections, so a fixture that could never fire cannot pass silently.
+// inertParseWords reads INERT_PARSE, the words the guard allows before FILE, from guard-hook.py,
+// so the execution test below runs exactly the entry the guard allows (TXE-9429).
+func inertParseWords(t *testing.T) []string {
+	t.Helper()
+	src, err := os.ReadFile(script(t, "guard-hook.py"))
+	require.NoError(t, err)
+	defs := regexp.MustCompile(`(?m)^INERT_PARSE = \(([^()\n]*)\)$`).FindAllSubmatch(src, -1)
+	require.Len(t, defs, 1, "guard-hook.py must define INERT_PARSE once, as a one-line tuple of string literals")
+	literal := regexp.MustCompile(`^"([^"\\]*)"$`)
+	var words []string
+	for item := range strings.SplitSeq(strings.TrimSuffix(strings.TrimSpace(string(defs[0][1])), ","), ",") {
+		m := literal.FindStringSubmatch(strings.TrimSpace(item))
+		require.NotNil(t, m, "INERT_PARSE item %q is not a plain string literal", item)
+		words = append(words, m[1])
+	}
+	require.GreaterOrEqual(t, len(words), 3, "INERT_PARSE %q is too short to be the parse entry", words)
+	require.Equal(t, "--", words[len(words)-1], "INERT_PARSE %q must end with --", words)
+	return words
+}
+
+// The shells this test runs, on test-owned tripwire fixtures only, never a registered consumer: in
+// CI, ubuntu's bash 5 and GNU env; on the Mac, Apple's /bin/bash 3.2 (PROJECT bash-144) and BSD env,
+// checked by running this test before the pin is installed. The controlled entry runs no startup
+// file, no BASH_ENV (even one whose value expands a command substitution), no ENV, no exported
+// function and nothing in the script.
+//
+// Every tripwire has a positive control that fires it when bash runs without the protection that
+// stops it, so a fixture that could never fire cannot pass silently. A control owns all of its
+// inputs: the binary (/bin/bash, by absolute path), argv[0], the arguments and the whole
+// environment, never the test process's. It asserts the EXACT set of marks, so on a host whose
+// bash takes another startup path the control fails and names what fired; a different mark never
+// stands in for the one the control is about (TXE-9429).
+//
+// The bash facts the controls rest on, read in both sources (shell.c, run_startup_files):
+//   - An interactive shell invoked with the name sh reads ENV, on GNU bash and on Apple's bash 3.2
+//     alike, and reads no other startup file. `bash --posix -i` is NOT portable: Apple's bash-144
+//     shadows posixly_correct with a local 0 in the interactive branch (its "Solaris 10" block), so
+//     it reads ~/.bashrc and never ENV, although its own bash(1) says posix mode reads ENV. The
+//     Mac run in TXE-9429 saw exactly that: ["bashrc"].
+//   - POSIXLY_CORRECT in the environment puts bash in posix mode before the startup files, and a
+//     non-interactive shell in posix mode never reads BASH_ENV. The combined hostile environment
+//     sets it, so that run alone cannot show BASH_ENV being stopped by anything the entry does.
+//   - Under -n a non-interactive bash executes nothing it parses (builtins/evalstring.c:
+//     parse_and_execute skips execution while read_but_dont_execute is set), BASH_ENV's file and a
+//     command substitution in its value included. -n alone would therefore stop every env-borne
+//     tripwire, and the full entry would still run nothing with env -i removed. So each
+//     protection against an env-borne tripwire is also run on its own, in the exact environment
+//     whose positive control fires that tripwire: env -i without -n, and -n without env -i.
 func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 	t.Parallel()
 	for _, p := range []string{"/usr/bin/env", "/bin/bash"} {
@@ -335,7 +379,15 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			t.Skipf("%s is not installed here: %v", p, err)
 		}
 	}
-	type fixture struct{ dir, marks, home, script, bashEnv, posixEnv string }
+	entry := inertParseWords(t)
+	// without is the guard's entry with one word taken out: one protection removed.
+	without := func(t *testing.T, word string) []string {
+		t.Helper()
+		i := slices.Index(entry, word)
+		require.GreaterOrEqual(t, i, 0, "the guard's entry %q has no %s", entry, word)
+		return slices.Delete(slices.Clone(entry), i, i+1)
+	}
+	type fixture struct{ dir, marks, home, script, probe, bashEnv, posixEnv string }
 	scriptMarks := []string{"after-set-plus-n", "arithmetic", "heredoc", "script", "substitution"}
 	setup := func(t *testing.T) fixture {
 		t.Helper()
@@ -362,6 +414,10 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			"cat <<EOF\n$(" + strings.TrimSuffix(mark("heredoc"), "\n") + ")\nEOF\n" +
 			"set +n\n" + mark("after-set-plus-n")
 		require.NoError(t, os.WriteFile(f.script, []byte(body), 0o755))
+		// The probe runs only where -n is taken away. It calls cat, so an imported function named
+		// cat would fire; it writes nothing itself.
+		f.probe = filepath.Join(f.dir, "owned-probe.sh")
+		require.NoError(t, os.WriteFile(f.probe, []byte("cat </dev/null\n"), 0o755))
 		return f
 	}
 	marks := func(t *testing.T, f fixture) []string {
@@ -374,9 +430,13 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		}
 		return out
 	}
-	run := func(t *testing.T, env []string, name string, args ...string) int {
+	// run executes path with exactly argv (argv[0] included) and exactly env: nil is refused, so
+	// nothing is inherited from the test process.
+	run := func(t *testing.T, env []string, path string, argv ...string) int {
 		t.Helper()
-		cmd := exec.Command(name, args...)
+		require.NotNil(t, env, "every run states its whole environment")
+		cmd := exec.Command(path)
+		cmd.Args = argv
 		cmd.Env = env
 		cmd.Stdin = strings.NewReader("")
 		// Its own session, with no controlling terminal (review D2): an interactive control then
@@ -408,12 +468,22 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		return append([]string{"HOME=" + f.home, "PATH=/usr/bin:/bin"}, extra...)
 	}
 
+	// parse runs the guard's entry, or the entry with one protection removed, on file.
+	parse := func(t *testing.T, env []string, words []string, file string) int {
+		t.Helper()
+		return run(t, env, words[0], append(slices.Clone(words), file)...)
+	}
+
+	t.Run("the entry is the one the grammar tests allow", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, inertParse, strings.Join(entry, " ")+" ")
+	})
 	t.Run("the entry runs nothing", func(t *testing.T) {
 		t.Parallel()
 		for _, which := range []string{"none", "file", "expansion"} {
 			f := setup(t)
 			value := map[string]string{"none": "", "file": f.bashEnv, "expansion": expanding(f)}[which]
-			code := run(t, hostile(f, value), "/usr/bin/env", "-i", "/bin/bash", "--norc", "--noprofile", "-n", "--", f.script)
+			code := parse(t, hostile(f, value), entry, f.script)
 			assert.Equal(t, 0, code, "bash -n should parse the owned script cleanly")
 			assert.Empty(t, marks(t, f), "the controlled parse entry executed something (BASH_ENV: %s)", which)
 		}
@@ -423,33 +493,36 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 		f := setup(t)
 		bad := filepath.Join(f.dir, "bad.sh")
 		require.NoError(t, os.WriteFile(bad, []byte("if then fi (\n"), 0o644))
-		assert.NotEqual(t, 0, run(t, nil, "/usr/bin/env", "-i", "/bin/bash", "--norc", "--noprofile", "-n", "--", bad))
+		assert.NotEqual(t, 0, parse(t, base(f), entry, bad))
 		assert.Empty(t, marks(t, f))
 	})
 	// Positive controls: one per tripwire, each with bash run WITHOUT the protection that stops it.
+	// envBorne marks a tripwire carried by the environment, which env -i removes; its negative runs
+	// below use the control's own env function, so the two cannot drift apart.
 	controls := []struct {
 		name, want string
+		envBorne   bool
 		prep       func(t *testing.T, f fixture) // removes earlier profile files, so a later one is read
 		env        func(f fixture) []string
-		args       func(f fixture) []string
+		argv       func(f fixture) []string // argv[0] first; the binary is always /bin/bash
 	}{
 		{
 			name: "without -n the script runs",
 			want: strings.Join(scriptMarks, ","),
 			env:  func(f fixture) []string { return base(f) },
-			args: func(f fixture) []string { return []string{"--norc", "--noprofile", "--", f.script} },
+			argv: func(f fixture) []string { return []string{"bash", "--norc", "--noprofile", "--", f.script} },
 		},
 		{
 			name: "without --norc an interactive shell reads .bashrc",
 			want: "bashrc",
 			env:  func(f fixture) []string { return base(f) },
-			args: func(_ fixture) []string { return []string{"-i", "-c", ":"} },
+			argv: func(_ fixture) []string { return []string{"bash", "-i", "-c", ":"} },
 		},
 		{
 			name: "without --noprofile a login shell reads .bash_profile",
 			want: "bash_profile",
 			env:  func(f fixture) []string { return base(f) },
-			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
+			argv: func(_ fixture) []string { return []string{"bash", "-l", "-c", ":"} },
 		},
 		{
 			name: "a login shell reads .bash_login when there is no .bash_profile",
@@ -458,7 +531,7 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_profile")))
 			},
 			env:  func(f fixture) []string { return base(f) },
-			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
+			argv: func(_ fixture) []string { return []string{"bash", "-l", "-c", ":"} },
 		},
 		{
 			name: "a login shell reads .profile when there is neither",
@@ -468,31 +541,37 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(f.home, ".bash_login")))
 			},
 			env:  func(f fixture) []string { return base(f) },
-			args: func(_ fixture) []string { return []string{"-l", "-c", ":"} },
+			argv: func(_ fixture) []string { return []string{"bash", "-l", "-c", ":"} },
 		},
 		{
-			name: "without env -i BASH_ENV runs",
-			want: "bash_env",
-			env:  func(f fixture) []string { return base(f, "BASH_ENV="+f.bashEnv) },
-			args: func(_ fixture) []string { return []string{"-c", ":"} },
+			name:     "without env -i BASH_ENV runs",
+			want:     "bash_env",
+			envBorne: true,
+			env:      func(f fixture) []string { return base(f, "BASH_ENV="+f.bashEnv) },
+			argv:     func(_ fixture) []string { return []string{"bash", "-c", ":"} },
 		},
 		{
-			name: "without env -i BASH_ENV's value is expanded",
-			want: "bash_env_expansion",
-			env:  func(f fixture) []string { return base(f, "BASH_ENV="+expanding(f)) },
-			args: func(_ fixture) []string { return []string{"-c", ":"} },
+			name:     "without env -i BASH_ENV's value is expanded",
+			want:     "bash_env_expansion",
+			envBorne: true,
+			env:      func(f fixture) []string { return base(f, "BASH_ENV="+expanding(f)) },
+			argv:     func(_ fixture) []string { return []string{"bash", "-c", ":"} },
 		},
 		{
-			name: "without env -i an interactive POSIX shell reads ENV",
-			want: "env",
-			env:  func(f fixture) []string { return base(f, "ENV="+f.posixEnv) },
-			args: func(_ fixture) []string { return []string{"--posix", "-i", "-c", ":"} },
+			// argv[0] "sh", not --posix: see the function comment (Apple's bash-144 reads .bashrc
+			// for `bash --posix -i`). Invoked as sh, the interactive shell reads ENV and nothing else.
+			name:     "without env -i an interactive shell invoked as sh reads ENV",
+			want:     "env",
+			envBorne: true,
+			env:      func(f fixture) []string { return base(f, "ENV="+f.posixEnv) },
+			argv:     func(_ fixture) []string { return []string{"sh", "-i", "-c", ":"} },
 		},
 		{
-			name: "without env -i an exported function is imported",
-			want: "function",
-			env:  func(f fixture) []string { return base(f, funcExport(f)) },
-			args: func(_ fixture) []string { return []string{"-c", "cat"} },
+			name:     "without env -i an exported function is imported",
+			want:     "function",
+			envBorne: true,
+			env:      func(f fixture) []string { return base(f, funcExport(f)) },
+			argv:     func(_ fixture) []string { return []string{"bash", "-c", "cat"} },
 		},
 	}
 	for _, c := range controls {
@@ -502,11 +581,32 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			if c.prep != nil {
 				c.prep(t, f)
 			}
-			run(t, c.env(f), "/bin/bash", c.args(f)...)
-			got := marks(t, f)
-			for want := range strings.SplitSeq(c.want, ",") {
-				assert.Contains(t, got, want, "the %s tripwire did not fire, so its negative case proves nothing", want)
-			}
+			run(t, c.env(f), "/bin/bash", c.argv(f)...)
+			assert.ElementsMatch(t, strings.Split(c.want, ","), marks(t, f),
+				"the control must fire exactly its own tripwire; otherwise its negative case proves nothing")
+		})
+		if !c.envBorne {
+			continue
+		}
+		// Each protection against an env-borne tripwire, on its own, in the control's environment.
+		// The ENV tripwire never fires in a non-interactive shell; it is run here for uniformity.
+		t.Run("the entry runs nothing in the environment where "+c.want+" fires", func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			assert.Equal(t, 0, parse(t, c.env(f), entry, f.script))
+			assert.Empty(t, marks(t, f))
+		})
+		t.Run("env -i alone, without -n, stops "+c.want, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			parse(t, c.env(f), without(t, "-n"), f.probe)
+			assert.Empty(t, marks(t, f), "with -n taken away, the entry's env -i did not stop the %s tripwire", c.want)
+		})
+		t.Run("-n alone, without env -i, stops "+c.want, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			parse(t, c.env(f), without(t, "-i"), f.script)
+			assert.Empty(t, marks(t, f), "with env -i taken away, the entry's -n did not stop the %s tripwire", c.want)
 		})
 	}
 }

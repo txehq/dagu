@@ -796,8 +796,17 @@ and process substitution, redirections, here-documents) and judges only what wou
       `set +n`.
 
     Each tripwire has a positive control that fires it when bash runs without the entry's
-    protections. CI runs the test on ubuntu's bash 5 and GNU env only. That is NOT proof for the
-    Mac's `/bin/bash` 3.2 and BSD env, which are checked before activation (below).
+    protections. A control owns its inputs: `/bin/bash` by absolute path, its `argv[0]`, its
+    arguments and its whole environment. It asserts the exact set of marks, so a host whose bash
+    takes another startup path fails the control and names what fired (TXE-9429). The ENV control
+    runs an interactive shell invoked as `sh`, because Apple's bash 3.2 (bash-144) reads `~/.bashrc`
+    and not `ENV` for `bash --posix -i`, against its own manual. The test reads the entry's words
+    from `guard-hook.py`'s `INERT_PARSE`. For each tripwire carried by the environment it also
+    runs each protection on its own, in that control's environment: `env -i` without `-n`, and
+    `-n` without `env -i`. `-n` alone already stops those tripwires, so without the first of these
+    runs, removing `env -i` from the entry would go unnoticed. CI runs the test on ubuntu's bash 5
+    and GNU env only. That is NOT proof for the Mac's `/bin/bash` 3.2 and BSD env, which are
+    checked before activation (below).
   - **The registry query:** `~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...`
     is `guard-hook.py`'s read-only mode, run from the pinned bytes the wrapper verifies. It prints
     one JSON document (`"query": 1`):
