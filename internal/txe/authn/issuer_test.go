@@ -74,6 +74,7 @@ func (c *testClock) Advance(d time.Duration) {
 type testIssuerServer struct {
 	server  *httptest.Server
 	fetches atomic.Int64
+	down    atomic.Bool
 
 	mu     sync.Mutex
 	body   []byte
@@ -108,6 +109,10 @@ func newTestIssuerServerAt(t *testing.T, addr string) *testIssuerServer {
 
 func (iss *testIssuerServer) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if iss.down.Load() {
+			// Cut the connection without an answer, and count nothing.
+			panic(http.ErrAbortHandler)
+		}
 		iss.fetches.Add(1)
 		iss.mu.Lock()
 		body, status, delay := iss.body, iss.status, iss.delay
@@ -137,8 +142,18 @@ func (iss *testIssuerServer) PublishRaw(status int, body []byte) {
 	iss.status, iss.body = status, body
 }
 
-// Down makes the issuer unreachable: connections are refused.
-func (iss *testIssuerServer) Down() { iss.server.Close() }
+// Down makes the issuer unreachable: every request from then on is cut off
+// unanswered and is not counted as a fetch.
+//
+// The server keeps listening. Closing it would give its port back while the
+// test goes on fetching from that address, and the tests run in parallel: a
+// server another test starts could get the port, and this test's key set
+// would then fetch that test's keys and add to its fetch count (TXE-9595).
+// The test's cleanup closes the server.
+func (iss *testIssuerServer) Down() {
+	iss.down.Store(true)
+	iss.server.CloseClientConnections()
+}
 
 func (iss *testIssuerServer) Fetches() int { return int(iss.fetches.Load()) }
 
