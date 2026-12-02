@@ -18,7 +18,6 @@ package mutate_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -376,11 +375,11 @@ func inertParseWords(t *testing.T) []string {
 // effects of system startup code are not recorded. The entry itself is non-interactive and
 // non-login, so it reads none of them (run_startup_files returns first).
 //
-// Child custody (custody_test.go): every run is its own process group, recorded at launch and
-// required to be empty after the run on every path. Past the 60 s bound the group is killed. A
-// descendant that outlives a successful run is listed, killed and fails the run. SIGTERM, SIGINT
-// and SIGHUP to the test kill every group still open. After a SIGKILL, the caller cleans up from
-// the custody record named by TXE_MUTATE_CUSTODY_FILE, and only from it.
+// Child custody (custody_test.go): every run is its own process group, whose leader the test
+// keeps unreaped until the group is confirmed to hold nothing else, so every signal to the group
+// (the 60 s bound, a leftover descendant, SIGTERM/SIGINT/SIGHUP to the test) reaches only it. A
+// group that cannot be confirmed empty stays outstanding and fails the run. After a SIGKILL, the
+// caller cleans up from the custody record named by TXE_MUTATE_CUSTODY_FILE, and only from it.
 //
 // The bash facts the controls rest on, read in both sources (shell.c, run_startup_files):
 //   - An interactive shell invoked with the name sh reads ENV, on GNU bash and on Apple's bash 3.2
@@ -492,41 +491,36 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 	// directory: a nil env is refused, so nothing is inherited from the test process. It returns
 	// the exit code (-1 for a signal) and the combined output, which every assertion message keeps.
 	// Each run is bounded: past runBound its whole process group is killed and the run fails as
-	// not completed.
+	// not completed. custody.run owns start, bound, settlement and reaping (custody_test.go).
 	const runBound = 60 * time.Second
 	run := func(t *testing.T, f fixture, env []string, path string, argv ...string) (int, string) {
 		t.Helper()
 		require.NotNil(t, env, "every run states its whole environment")
-		ctx, cancel := context.WithTimeout(context.Background(), runBound)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, path)
+		cmd := exec.Command(path)
 		cmd.Args = argv
 		cmd.Env = env
 		cmd.Dir = f.dir
 		cmd.Stdin = strings.NewReader("")
 		// Its own session, with no controlling terminal (review D2): an interactive control then
 		// cannot open /dev/tty, take the terminal's foreground, or SIGTTIN-stop the test process
-		// group when run from a terminal (the Mac activation run), exactly as on CI. The session
-		// leader's pid is also its process group's id, so the bound kills the group, not only bash.
+		// group when run from a terminal (the Mac activation run), exactly as on CI. custody.run
+		// sets Setsid; the session leader's pid is its process group's id.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		cmd.WaitDelay = 5 * time.Second
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
-		require.NoError(t, cmd.Start())
-		// Recorded before Wait can reap the leader, and settled after Wait on every path: a
-		// background descendant that outlives a successful bash is found and killed here, not
-		// left behind (cmd.Cancel covers only the bound, and WaitDelay only the pipes).
-		custody.launched(t, cmd.Process.Pid)
-		err := cmd.Wait()
-		custody.settle(t, cmd.Process.Pid)
-		if ctx.Err() != nil {
+		r := custody.run(t, cmd, runBound)
+		if !r.reaped {
+			// The copying goroutines may still own out: never read it here.
+			return -1, "[" + errNotReaped.Error() + "]"
+		}
+		if r.timedOut {
 			return -1, out.String() + "\n[killed: the run passed its " + runBound.String() + " bound]"
 		}
-		if ee, ok := err.(*exec.ExitError); ok {
+		if ee, ok := r.waitErr.(*exec.ExitError); ok {
 			return ee.ExitCode(), out.String() + "\n[" + ee.Error() + "]"
 		}
-		require.NoError(t, err, out.String())
+		require.NoError(t, r.waitErr, out.String())
 		return 0, out.String()
 	}
 	// completed requires a run to have exited 0: a shell error or a signal that left no mark must

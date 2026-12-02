@@ -819,19 +819,29 @@ and process substitution, redirections, here-documents) and judges only what wou
     of them.
 
     **Child custody (`custody_test.go`).** Every run starts its own session and process group.
-    - **Launch:** the group is recorded right after the start and before its leader can be reaped.
-      With `TXE_MUTATE_CUSTODY_FILE` set to an absolute path, it is also appended to that
-      run-specific JSON-lines record. The record holds the pgid, the test's pid, and the leader's
-      start time (`ps -o lstart=`, read while the leader exists).
-    - **After every run** (success, failure or timeout), the group must be empty. A member left
-      behind, such as a background child of a bash that exited 0, is listed without arguments,
-      killed, and fails the run.
-    - **The 60 s bound:** past it, the whole group is killed.
-    - **Signals:** SIGTERM, SIGINT or SIGHUP to the test kills every group still open.
+    - **The anchor is the leader, kept unreaped.** A process that has not been reaped (running or
+      a zombie) keeps its pid, and so the group id, from being reused. The test therefore never
+      calls `Process.Wait` early: `Cmd.Wait` reaps first. It polls the leader's state with
+      argument-free `ps` until the leader is a zombie, and reaps it (`Cmd.Wait`) only when the group
+      holds nothing else. Every signal it sends to a group therefore goes while the group is
+      anchored: the 60 s bound, a leftover descendant, or a handled signal to the test.
+    - **Launch and record.** `Start` and registration happen under the same lock the signal
+      handler takes, so a handled signal cannot fall between them. With
+      `TXE_MUTATE_CUSTODY_FILE` set to an absolute path, each group is appended to that
+      run-specific JSON-lines record: `launched` (pgid, test, test pid), then `leader` (its
+      `ps -o lstart=`).
+    - **Only confirmed emptiness closes custody.** A member left behind, such as a background
+      child of a bash that exited 0, is listed, the group is killed, and the run fails. The record
+      says `settled` only once the group holds nothing but the zombie leader and that leader is
+      reaped. A group that cannot be confirmed empty stays `outstanding`, keeps its leader
+      unreaped, and fails the run.
+    - **Signals.** SIGTERM, SIGINT or SIGHUP makes the test mark custody closing, so nothing new
+      starts. It then kills every open group (each still anchored), records it, and exits.
+    - **Record failures are never silent.** Every write is checked, including short writes, and so
+      are sync and close. A failure fails the test as incomplete custody. The signal handler
+      reports its failures on stderr.
     - **After SIGKILL,** the caller cleans up from the record only. It never infers ownership from
       a process listing.
-    - **Residual:** a group could empty, and the kernel reuse that exact pid as a new group, in the
-      microseconds between `Wait` and the check.
 
     The test reads the entry's words from `guard-hook.py`'s `INERT_PARSE`. `-n` alone already stops
     the tripwires carried by the environment, so the full entry would still run nothing with

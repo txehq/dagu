@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,29 +25,40 @@ import (
 )
 
 // custodyFileEnv names a run-specific custody record. When it is set, every process group the
-// shell test starts is appended to it as JSON lines: once at launch (pgid, launch time) with the
-// leader's start time read while the leader still exists, and again when the group settles.
-// A caller that had to SIGKILL the test cleans up from this record only (TXE-9429).
+// shell test starts is appended to it as JSON lines (launched, leader, settled or outstanding),
+// and a caller that had to SIGKILL the test cleans up from this record only (TXE-9429).
 const custodyFileEnv = "TXE_MUTATE_CUSTODY_FILE"
 
 // groupCustody owns the process groups one test starts. Each child is started with Setsid, so its
-// pid is its session's and process group's id. Ownership is never inferred from a listing:
-//   - From Start until Wait returns, the leader is our unreaped child, so its pid, and with it the
-//     group id, cannot be reused.
-//   - After Wait, settle checks the group at once. A group that still has members keeps its id
-//     reserved (POSIX does not reuse a pid that is a live process group's id), and only our
-//     descendants can be in our session's group. So a non-empty group is ours: settle lists its
-//     members (argument-free), kills it and waits until it is empty. An empty group is settled.
-//     The residual: the group empties and the kernel reuses that exact pid as a new group between
-//     Wait returning and the check, a few microseconds later.
-//   - On SIGTERM, SIGINT or SIGHUP to the test process, the handler kills every group still open
-//     (launched and not yet settled) and exits. SIGKILL cannot be handled: the caller then works
-//     from the custody record (plan-r4 §5).
+// pid is its session's and process group's id.
+//
+// The ownership anchor is the leader itself, kept UNREAPED: a process that has not been reaped,
+// running or a zombie, keeps its pid, and so the group id, from being reused. So the test reaps
+// the leader itself, and only at the very end. It polls the leader's state with ps until it is a
+// zombie (never Process.Wait, which reaps first), then makes sure no other member of the group is
+// left, killing the group if one is, and only when the group is confirmed to hold nothing but the
+// zombie leader does it reap it (cmd.Wait) and close custody, in one step under c.mu. Every
+// signal this code sends to a group (the run's bound, settlement, the signal handler) is sent
+// while that group's leader is unreaped, so it can never reach a reused id.
+//
+// A group that cannot be confirmed empty stays OUTSTANDING: its leader is left unreaped, it stays
+// in c.open, the record says "outstanding", and the run fails. Only confirmed emptiness writes
+// "settled".
+//
+// Launch and the signal handler are serialised by c.mu: Start and registration happen under the
+// lock, and the handler takes the lock, marks custody closing (no new launch), kills every open
+// group and exits while holding it. A handled signal therefore cannot fall between Start and
+// registration. SIGKILL cannot be handled: the caller then works from the record (plan-r5 §2).
+//
+// Every record write is checked. The first failure is kept, reported, and fails the test as
+// incomplete custody; the signal handler reports its write and sync failures on stderr.
 type groupCustody struct {
-	mu     sync.Mutex
-	open   map[int]string // pgid -> test name, launched and not yet settled
-	record *os.File       // the custody record, or nil
-	stop   chan struct{}
+	mu        sync.Mutex
+	open      map[int]string // pgid -> test name: launched, leader not yet reaped
+	closing   bool           // a handled signal arrived; no new launch
+	record    *os.File       // the custody record, or nil
+	recordErr error          // the first failed record write
+	stop      chan struct{}
 }
 
 // newGroupCustody opens the custody record named by custodyFileEnv, if set, and installs the
@@ -57,7 +69,7 @@ func newGroupCustody(t *testing.T) *groupCustody {
 	if path := os.Getenv(custodyFileEnv); path != "" {
 		require.True(t, filepath.IsAbs(path), "%s must be an absolute path", custodyFileEnv)
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-		require.NoError(t, err)
+		require.NoError(t, err, "custody record %s", path)
 		c.record = f
 	}
 	signals := make(chan os.Signal, 1)
@@ -65,15 +77,23 @@ func newGroupCustody(t *testing.T) *groupCustody {
 	go func() {
 		select {
 		case sig := <-signals:
-			c.mu.Lock()
+			c.mu.Lock() // held until exit: no launch, reap or close can follow
+			c.closing = true
 			for pgid := range c.open {
+				// Every open group's leader is unreaped (see the type comment), so pgid is ours.
 				err := syscall.Kill(-pgid, syscall.SIGKILL)
-				c.write(map[string]any{"event": "killed-on-signal", "pgid": pgid, "signal": sig.String(), "error": errText(err)})
+				if werr := c.write(map[string]any{"event": "killed-on-signal", "pgid": pgid, "signal": sig.String(), "error": errText(err)}); werr != nil {
+					fmt.Fprintf(os.Stderr, "custody: record write failed for group %d: %v\n", pgid, werr)
+				}
 			}
 			if c.record != nil {
-				_ = c.record.Sync()
+				if err := c.record.Sync(); err != nil {
+					fmt.Fprintf(os.Stderr, "custody: record sync failed: %v\n", err)
+				}
 			}
-			c.mu.Unlock()
+			if c.recordErr != nil {
+				fmt.Fprintf(os.Stderr, "custody: record incomplete: %v\n", c.recordErr)
+			}
 			os.Exit(2)
 		case <-c.stop:
 		}
@@ -84,67 +104,147 @@ func newGroupCustody(t *testing.T) *groupCustody {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		for pgid, name := range c.open {
-			t.Errorf("process group %d (%s) was never settled", pgid, name)
+			t.Errorf("custody: process group %d (%s) was never confirmed empty; its leader is left unreaped and the record says outstanding", pgid, name)
 		}
 		if c.record != nil {
-			require.NoError(t, c.record.Close())
+			if err := c.record.Sync(); err != nil {
+				c.fail(err)
+			}
+			if err := c.record.Close(); err != nil {
+				c.fail(err)
+			}
+		}
+		if c.recordErr != nil {
+			t.Errorf("custody: the record is incomplete, so a caller cannot rely on it: %v", c.recordErr)
 		}
 	})
 	return c
 }
 
-// write appends one JSON line to the record. The caller holds c.mu.
-func (c *groupCustody) write(entry map[string]any) {
+// fail keeps the first record failure. The caller holds c.mu.
+func (c *groupCustody) fail(err error) {
+	if c.recordErr == nil {
+		c.recordErr = err
+	}
+}
+
+// write appends one JSON line to the record and checks it fully. The caller holds c.mu.
+func (c *groupCustody) write(entry map[string]any) error {
 	if c.record == nil {
-		return
+		return nil
 	}
 	entry["at"] = time.Now().UTC().Format(time.RFC3339Nano)
-	line, _ := json.Marshal(entry)
-	_, _ = c.record.Write(append(line, '\n'))
+	line, err := json.Marshal(entry)
+	if err == nil {
+		var n int
+		line = append(line, '\n')
+		n, err = c.record.Write(line)
+		if err == nil && n != len(line) {
+			err = fmt.Errorf("short write: %d of %d bytes", n, len(line))
+		}
+	}
+	if err != nil {
+		err = fmt.Errorf("custody record %v: %w", entry["event"], err)
+		c.fail(err)
+	}
+	return err
 }
 
-// launched records a group right after Start, before its leader can be reaped: first the bare
-// fact, then the leader's start time, read while the leader is alive (empty if it has already
-// exited and become a zombie that ps no longer reports a start for).
-func (c *groupCustody) launched(t *testing.T, pgid int) {
-	c.mu.Lock()
-	c.open[pgid] = t.Name()
-	c.write(map[string]any{"event": "launched", "pgid": pgid, "test": t.Name(), "test_pid": os.Getpid()})
-	c.mu.Unlock()
-	lstart := processStart(pgid)
-	c.mu.Lock()
-	c.write(map[string]any{"event": "leader", "pgid": pgid, "leader_lstart": lstart})
-	c.mu.Unlock()
+// runResult is what custody.run reports about one run.
+type runResult struct {
+	waitErr  error // cmd.Wait's error, when the leader was reaped
+	reaped   bool  // the group was confirmed empty and the leader reaped
+	timedOut bool  // the bound passed and the group was killed
 }
 
-// settle runs after Wait on every path (success, failure, timeout): the group must be empty. If
-// it is not, its members are listed, the group is killed, and the run fails, because no fixture
-// here starts a background process.
-func (c *groupCustody) settle(t *testing.T, pgid int) {
+// run starts cmd in its own session and process group, records it, and keeps its leader
+// unreaped until the group is confirmed to hold nothing else; then it reaps the leader with
+// cmd.Wait and closes custody. bound limits the run; past it the group is killed.
+func (c *groupCustody) run(t *testing.T, cmd *exec.Cmd, bound time.Duration) runResult {
 	t.Helper()
-	how, members := "empty", ""
-	switch err := syscall.Kill(-pgid, 0); {
-	case errors.Is(err, syscall.ESRCH):
-	case errors.Is(err, syscall.EPERM):
-		// A group we may not signal is not one of ours: never touch it.
-		how = "foreign"
-		t.Errorf("process group %d exists but is not signalable by this user; left alone", pgid)
-	default:
-		members = groupMembers(pgid)
+	var r runResult
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setsid = true
+
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		t.Fatal("custody: a signal is being handled; no new run starts")
+	}
+	if err := cmd.Start(); err != nil {
+		c.mu.Unlock()
+		require.NoError(t, err)
+	}
+	pgid := cmd.Process.Pid
+	c.open[pgid] = t.Name()
+	werr := c.write(map[string]any{"event": "launched", "pgid": pgid, "test": t.Name(), "test_pid": os.Getpid()})
+	c.mu.Unlock()
+	if werr != nil {
+		t.Errorf("custody: %v", werr)
+	}
+	lstart := processStart(pgid) // the leader is unreaped, so this is its own start time
+	c.mu.Lock()
+	werr = c.write(map[string]any{"event": "leader", "pgid": pgid, "leader_lstart": lstart})
+	c.mu.Unlock()
+	if werr != nil {
+		t.Errorf("custody: %v", werr)
+	}
+
+	// Wait for the leader to exit WITHOUT reaping it. Past the bound, kill the group (anchored).
+	deadline, giveUp := time.Now().Add(bound), time.Now().Add(bound+10*time.Second)
+	for !isZombie(pgid) {
+		if !r.timedOut && time.Now().After(deadline) {
+			r.timedOut = true
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
+		if time.Now().After(giveUp) {
+			c.outstanding(t, pgid, "the leader did not exit 10 s after its group was killed", groupMembers(pgid))
+			return r
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The leader is a zombie we have not reaped: the group is still ours. Nothing else may be in it.
+	how := "empty"
+	if members := otherMembers(pgid); members != "" {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		how = "not-confirmed-empty"
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-			if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-				how = "killed"
-				break
+		how = "killed"
+		for until := time.Now().Add(5 * time.Second); otherMembers(pgid) != ""; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(until) {
+				c.outstanding(t, pgid, "members survived SIGKILL for 5 s", groupMembers(pgid))
+				return r
 			}
 		}
-		t.Errorf("process group %d outlived its run's leader (%s); members:\n%s", pgid, how, members)
+		t.Errorf("custody: process group %d outlived its leader (a background descendant); killed and confirmed gone. members were:\n%s", pgid, members)
 	}
+
+	// Confirmed: only the unreaped leader is left. Reap it and close custody in one step, so the
+	// signal handler can never see an open group whose leader is already reaped. The pipes have
+	// no writer left, so cmd.Wait returns at once (WaitDelay bounds only the pipes).
 	c.mu.Lock()
+	r.waitErr = cmd.Wait()
+	r.reaped = true
 	delete(c.open, pgid)
-	c.write(map[string]any{"event": "settled", "pgid": pgid, "how": how, "members": members})
+	werr = c.write(map[string]any{"event": "settled", "pgid": pgid, "how": how})
 	c.mu.Unlock()
+	if werr != nil {
+		t.Errorf("custody: %v", werr)
+	}
+	return r
+}
+
+// outstanding leaves a group open, its leader unreaped, and records why. The run fails.
+func (c *groupCustody) outstanding(t *testing.T, pgid int, why, members string) {
+	t.Helper()
+	c.mu.Lock()
+	werr := c.write(map[string]any{"event": "outstanding", "pgid": pgid, "why": why, "members": members})
+	c.mu.Unlock()
+	t.Errorf("custody: process group %d is outstanding: %s; members:\n%s", pgid, why, members)
+	if werr != nil {
+		t.Errorf("custody: %v", werr)
+	}
 }
 
 // psListing runs ps with an argument-free format and a fixed locale and PATH. Nothing it prints
@@ -160,19 +260,35 @@ func psListing(args ...string) string {
 	return out.String()
 }
 
-// processStart is pid's start time as ps prints lstart, or "" when ps no longer reports one.
+// processStart is pid's start time as ps prints lstart, or "" when ps reports none.
 func processStart(pid int) string {
 	return strings.TrimSpace(psListing("-o", "lstart=", "-p", strconv.Itoa(pid)))
 }
 
+// isZombie reports whether pid has exited and is waiting to be reaped.
+func isZombie(pid int) bool {
+	return strings.HasPrefix(strings.TrimSpace(psListing("-o", "stat=", "-p", strconv.Itoa(pid))), "Z")
+}
+
 // groupMembers lists, without arguments, every process whose process group is pgid.
 func groupMembers(pgid int) string {
+	return members(pgid, false)
+}
+
+// otherMembers lists the members of pgid's group other than its leader.
+func otherMembers(pgid int) string {
+	return members(pgid, true)
+}
+
+func members(pgid int, skipLeader bool) string {
 	var b strings.Builder
-	for line := range strings.SplitSeq(psListing("-axo", "pid=,ppid=,pgid=,lstart=,comm="), "\n") {
+	id := strconv.Itoa(pgid)
+	for line := range strings.SplitSeq(psListing("-axo", "pid=,pgid=,stat=,lstart=,comm="), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[2] == strconv.Itoa(pgid) {
-			b.WriteString(strings.TrimSpace(line) + "\n")
+		if len(fields) < 2 || fields[1] != id || (skipLeader && fields[0] == id) {
+			continue
 		}
+		b.WriteString(strings.TrimSpace(line) + "\n")
 	}
 	return b.String()
 }
@@ -183,3 +299,5 @@ func errText(err error) string {
 	}
 	return err.Error()
 }
+
+var errNotReaped = errors.New("the run's process group was not confirmed empty, so its leader was not reaped")

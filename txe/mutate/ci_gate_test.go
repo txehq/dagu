@@ -39,12 +39,14 @@ func TestCIMacOSGuardJobGate(t *testing.T) {
 	// The changes job publishes the output.
 	assert.Contains(t, wf, "      txe_mutate: ${{ steps.filter.outputs.txe_mutate }}\n")
 
-	// Every exit path of the filter script sets it. The script's only early exits are
-	// `if ...; then ... exit 0; fi` blocks: each line that mentions exit must be exactly `exit 0`,
-	// and the lines between it and the `if` that opens its block must set txe_mutate=true. The
-	// normal path must set it from txe_mutate_changed after the loop that computes it. What this
-	// does not cover: an exit hidden in a function, a sourced file or an `||` (each line naming exit
-	// must be a bare `exit 0`, so those fail here instead of passing).
+	// Every exit path of the filter script sets it. Only one shape of early exit is accepted: a
+	// block of its own, `if ...; then` on one line, straight-line statements that include the
+	// txe_mutate=true assignment, `exit 0` as its last statement, then `fi`. Each line that
+	// mentions exit must be exactly `exit 0`, and any other shape around it (else, elif, a second
+	// then, a nested block, an exit after the fi) fails the check instead of passing it. The normal
+	// path must set the output from txe_mutate_changed after the loop that computes it. What this
+	// does not cover: an exit hidden in a function or a sourced file; those cannot be written as a
+	// bare `exit 0` line here, but a call to such a function would not be seen.
 	_, script, found := strings.Cut(wf, "      - name: Detect changed paths\n")
 	require.True(t, found, "ci.yaml has no Detect changed paths step")
 	// The step is the job's last; it ends where the next job (or its comment) starts at two spaces.
@@ -61,24 +63,36 @@ func TestCIMacOSGuardJobGate(t *testing.T) {
 		}
 		exits++
 		require.Equal(t, "exit 0", strings.TrimSpace(line), "line %d: an exit this check cannot pair with its block: %q", i, line)
-		// Walk back to the `if` that opens this exit's block. Meeting a `fi` or another exit first
-		// means this exit is not inside its own block, so it cannot borrow an earlier block's line.
+		// Only the simple shape is accepted: `if ...; then` on one line, straight-line statements,
+		// `exit 0` as the block's last statement, then `fi`. Walk back to the `if`: meeting a `fi`,
+		// another exit, `else`, `elif` or a second `then` first means some other shape, which fails
+		// here rather than letting the exit borrow an assignment from another branch or block.
 		opened := false
 		setsIt := false
 		for j := i - 1; j >= 0; j-- {
 			trimmed := strings.TrimSpace(lines[j])
-			if trimmed == "fi" || exitWord.MatchString(trimmed) {
+			word := strings.SplitN(trimmed, " ", 2)[0]
+			if trimmed == "fi" || exitWord.MatchString(trimmed) || word == "else" || word == "elif" || word == "then" ||
+				strings.HasPrefix(word, "else;") || strings.HasSuffix(trimmed, "; else") {
 				break
 			}
-			if strings.HasPrefix(trimmed, "if ") {
-				opened = true
+			if word == "if" {
+				opened = strings.HasSuffix(trimmed, "; then")
 				break
 			}
 			if trimmed == set {
 				setsIt = true
 			}
 		}
-		assert.True(t, opened, "line %d: exit 0 outside an if block", i)
+		closes := false
+		for j := i + 1; j < len(lines); j++ {
+			if trimmed := strings.TrimSpace(lines[j]); trimmed != "" {
+				closes = trimmed == "fi"
+				break
+			}
+		}
+		assert.True(t, opened, "line %d: exit 0 is not in a simple `if ...; then` block of its own", i)
+		assert.True(t, closes, "line %d: exit 0 is not the last statement before its block's fi", i)
 		assert.True(t, setsIt, "line %d: an early exit of the changes job does not set txe_mutate first", i)
 	}
 	assert.Positive(t, exits, "the filter script's early exits were not found")
