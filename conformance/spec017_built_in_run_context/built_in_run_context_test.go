@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/dagucloud/dagu/v2/conformance/harness"
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 )
 
 func TestValidateBuiltInRunContextNotices(t *testing.T) {
@@ -203,7 +204,7 @@ func TestStepTraceContext(t *testing.T) {
 	t.Parallel()
 
 	dagu := harness.NewRunner(t)
-	dagu.WriteFile("trace_context.yaml", fmt.Sprintf(traceContextDAG, harness.FreePort(t)))
+	dagu.WriteFile("trace_context.yaml", fmt.Sprintf(traceContextDAG, unreachable.Port(t)))
 	result := dagu.Run("start", "trace_context.yaml")
 	result.ExpectExitCode(0)
 

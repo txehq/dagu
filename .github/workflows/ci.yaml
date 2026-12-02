@@ -214,6 +214,11 @@ jobs:
       - name: Run cleanuplint
         run: go run ./internal/tools/cleanuplint -v
 
+      # A closed server's address is never dialled again: its port can
+      # already belong to another test's server (TXE-9595, TXE-9609).
+      - name: Run closedaddrlint
+        run: go run ./internal/tools/closedaddrlint -v
+
       # Every Go version a Dockerfile or workflow pins equals go.mod's (TXE-7844).
       - name: Check Go version pins
         run: go test -count=1 ./internal/tools/gopin

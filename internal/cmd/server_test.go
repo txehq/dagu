@@ -56,5 +56,6 @@ func findPort(t *testing.T) string {
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
+	//closedaddrlint:allow free-port helper whose port a test server binds later, TXE-9615
 	return fmt.Sprintf("%d", port)
 }

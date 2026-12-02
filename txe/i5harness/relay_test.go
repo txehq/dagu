@@ -98,6 +98,7 @@ func freePort(t *testing.T) int {
 	require.NoError(t, err)
 	port := ln.Addr().(*net.TCPAddr).Port
 	require.NoError(t, ln.Close())
+	//closedaddrlint:allow free-port helper whose port a test server binds later, TXE-9615
 	return port
 }
 

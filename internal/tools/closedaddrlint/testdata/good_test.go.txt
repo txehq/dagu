@@ -1,0 +1,166 @@
+package fixture
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestCleanupClose(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	dial(srv.URL)
+}
+
+func TestCleanupLiteral(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	dial(srv.URL)
+}
+
+func TestDeferClose(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	dial(srv.URL)
+}
+
+func TestUseBeforeClose(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	dial(srv.URL)
+	srv.Close()
+	report("closed")
+}
+
+func TestReplacedAfterClose(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	srv = httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	dial(srv.URL)
+}
+
+func TestReassignedVariable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	url = "http://example.invalid"
+	srv.Close()
+	dial(url)
+}
+
+// A server that is returned while still open is not a released port.
+func startServer(t *testing.T) *httptest.Server {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func listenAddr() (string, func() error) {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	return ln.Addr().String(), ln.Close
+}
+
+func TestOtherCloseIsNotAServer(t *testing.T) {
+	f := openThing()
+	url := f.URL
+	f.Close()
+	dial(url)
+}
+
+// A server closed on a path that ends the function stays open after it.
+func serveOrFail(t *testing.T) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ready() {
+		_ = ln.Close()
+		return ""
+	}
+	addr := ln.Addr().String()
+	t.Cleanup(func() { _ = ln.Close() })
+	return addr
+}
+
+// What a run against the server returned is not the server's address.
+func TestResultIsNotTheAddress(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	result := run(srv.URL)
+	srv.Close()
+	check(result)
+}
+
+// A result computed while the server is still open is not a released
+// address, even though the server closes in a deferred call.
+func runAgainst(t *testing.T) int {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	return run(srv.URL)
+}
+
+// The branches of an if are alternatives: what one closes is open in the
+// other.
+func TestExclusiveIfBranches(t *testing.T, stop bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	if stop {
+		srv.Close()
+	} else {
+		dial(srv.URL)
+		srv.Close()
+	}
+}
+
+func TestExclusiveElseIf(t *testing.T, mode int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	if mode == 0 {
+		srv.Close()
+	} else if mode == 1 {
+		dial(srv.URL)
+		srv.Close()
+	} else {
+		dial(srv.URL)
+	}
+}
+
+// So are the cases of a switch and a select.
+func TestExclusiveSwitchCases(t *testing.T, mode int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	switch mode {
+	case 0:
+		srv.Close()
+	case 1:
+		dial(srv.URL)
+	default:
+		dial(srv.URL)
+		srv.Close()
+	}
+}
+
+func TestExclusiveSelectCases(t *testing.T, a, b chan int) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	select {
+	case <-a:
+		srv.Close()
+	case <-b:
+		dial(srv.URL)
+	}
+}
+
+type thing struct{ URL string }
+
+func ready() bool { return true }
+
+func run(string) int { return 0 }
+
+func check(int) {}
+
+func (thing) Close() {}
+
+func openThing() thing { return thing{} }
+
+func dial(string) {}
+
+func report(string) {}

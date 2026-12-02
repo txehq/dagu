@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/crypto"
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/dagucloud/dagu/v2/internal/txe/cliauth/cliauthtest"
 )
 
@@ -82,11 +82,8 @@ func TestRefreshVerdicts(t *testing.T) {
 }
 
 func TestRefreshUnreachableProviderIsUnverifiable(t *testing.T) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
-	_, err = Refresh(context.Background(), Provider{Issuer: "http://" + addr, ClientID: "c"}, Identity{Issuer: "http://" + addr, Subject: "s"}, "rt", nil)
+	addr := unreachable.Addr(t)
+	_, err := Refresh(context.Background(), Provider{Issuer: "http://" + addr, ClientID: "c"}, Identity{Issuer: "http://" + addr, Subject: "s"}, "rt", nil)
 	var unverifiable *UnverifiableError
 	require.ErrorAs(t, err, &unverifiable)
 }
@@ -480,12 +477,8 @@ func TestRefreshFailuresWithoutVerdictAreUnverifiable(t *testing.T) {
 			f.IssuerOverride = f.Issuer() + "/"
 		},
 		"signing keys unreachable": func(t *testing.T, f *cliauthtest.Provider) {
-			ln, err := net.Listen("tcp4", "127.0.0.1:0")
-			require.NoError(t, err)
-			addr := ln.Addr().String()
-			require.NoError(t, ln.Close())
 			f.RefreshIDToken = true
-			f.JWKSURI = "http://" + addr + "/jwks"
+			f.JWKSURI = unreachable.URL(t) + "/jwks"
 		},
 	}
 	for name, breakIt := range cases {

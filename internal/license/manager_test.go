@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1106,13 +1107,10 @@ func TestManager_doHeartbeat(t *testing.T) {
 		claims := validClaims()
 		token := signToken(t, priv, claims)
 
-		// Start and immediately close the server to produce connection-refused errors.
-		deadSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-		deadSrv.Close()
-
+		// An address nothing answers on, so connections are refused.
 		m := NewManager(ManagerConfig{
 			LicenseDir: t.TempDir(),
-			CloudURL:   deadSrv.URL,
+			CloudURL:   unreachable.URL(t),
 		}, pub, nil, slog.Default())
 		m.state.Update(claims, token)
 

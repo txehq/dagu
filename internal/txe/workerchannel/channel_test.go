@@ -32,6 +32,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dagucloud/dagu/v2/internal/service/coordinator"
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/dagucloud/dagu/v2/internal/txe/authn"
 	"github.com/dagucloud/dagu/v2/internal/txe/authz"
 	"github.com/dagucloud/dagu/v2/internal/txe/pkg"
@@ -623,10 +624,7 @@ func TestARedirectIsNeverFollowed(t *testing.T) {
 }
 
 func TestAHubThatCannotBeReachedIsUnavailable(t *testing.T) {
-	gone := httptest.NewServer(http.NotFoundHandler())
-	url := gone.URL
-	gone.Close()
-	conn, err := workerchannel.NewConn(workerchannel.ClientConfig{BaseURL: url, Credentials: &staticAuth{token: tokenA}})
+	conn, err := workerchannel.NewConn(workerchannel.ClientConfig{BaseURL: unreachable.URL(t), Credentials: &staticAuth{token: tokenA}})
 	require.NoError(t, err)
 	client := coordinatorv1.NewCoordinatorServiceClient(conn)
 	_, err = client.Heartbeat(context.Background(), heartbeat(machineA))

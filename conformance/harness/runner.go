@@ -169,6 +169,7 @@ func FreePort(t *testing.T) int {
 			t.Fatalf("releasing TCP port: %v", err)
 		}
 	}()
+	//closedaddrlint:allow free-port helper whose port a test server binds later, TXE-9615
 	return listener.Addr().(*net.TCPAddr).Port
 }
 

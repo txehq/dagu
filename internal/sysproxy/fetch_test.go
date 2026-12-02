@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -97,9 +98,7 @@ func TestFetchPAC(t *testing.T) {
 
 func TestSystemConfigPACWhenScriptUnreachable(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.NotFoundHandler())
-	scriptURL := server.URL + "/proxy.pac"
-	server.Close()
+	scriptURL := unreachable.URL(t) + "/proxy.pac"
 
 	script, warnings := systemConfig{
 		autoConfigURL: scriptURL,

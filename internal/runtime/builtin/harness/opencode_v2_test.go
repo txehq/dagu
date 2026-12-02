@@ -22,6 +22,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -461,12 +462,13 @@ func TestV2ResumeErrors(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"_tag":%q}`, tc.tag)
 			}))
 			defer server.Close()
+			url := server.URL
 			if tc.name == "host" {
-				server.Close()
+				url = unreachable.URL(t)
 			}
 			executor := &harnessExecutor{agentSession: &ir.AgentSession{SessionID: "ses_test", SessionOwned: false}}
 			ctx := runtime.WithEnv(t.Context(), runtime.Env{})
-			output, err := executor.runManagedOpenCode(ctx, providerConfig{}, opencodehost.Config{URL: server.URL, Version: "2.1.4"})
+			output, err := executor.runManagedOpenCode(ctx, providerConfig{}, opencodehost.Config{URL: url, Version: "2.1.4"})
 			if tc.state == ir.AgentSessionFailed {
 				require.ErrorContains(t, err, tc.tag)
 				require.Nil(t, output)

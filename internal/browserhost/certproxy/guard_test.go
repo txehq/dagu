@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagucloud/dagu/v2/internal/test/unreachable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -183,12 +184,7 @@ func TestServeAnswersUnreachableSite(t *testing.T) {
 	ca := newTestCA(t, "corp CA")
 	cfg := guardConfig(t, ca, "")
 	ready := serveProxy(t, cfg)
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := closed.Addr().String()
-	require.NoError(t, closed.Close())
-
-	conn, status, err := connectThrough(fmt.Sprintf("127.0.0.1:%d", ready.GuardPort), addr)
+	conn, status, err := connectThrough(fmt.Sprintf("127.0.0.1:%d", ready.GuardPort), unreachable.Addr(t))
 	require.NoError(t, err)
 	_ = conn.Close()
 	assert.Equal(t, http.StatusBadGateway, status)
