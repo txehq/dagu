@@ -796,8 +796,77 @@ and process substitution, redirections, here-documents) and judges only what wou
       `set +n`.
 
     Each tripwire has a positive control that fires it when bash runs without the entry's
-    protections. CI runs the test on ubuntu's bash 5 and GNU env only. That is NOT proof for the
-    Mac's `/bin/bash` 3.2 and BSD env, which are checked before activation (below).
+    protections. What the test shows is that none of these execution tripwires fires for the
+    commands it runs. It is not a sandbox guarantee, and a mark that did not fire does not prove a
+    file was never opened or parsed.
+
+    Each control is built so that a different host cannot pass it by accident (TXE-9429):
+    - **It owns its inputs:** `/bin/bash` by absolute path, its `argv[0]`, its arguments, its whole
+      environment and its working directory.
+    - **It must exit 0, and it keeps its output.** A shell error or a signal never passes as
+      "nothing fired".
+    - **It asserts the exact set of marks.** A host whose bash takes another startup path fails the
+      control and names what fired.
+    - **The ENV control runs an interactive shell invoked as `sh`.** Apple's bash 3.2 (bash-144)
+      reads `~/.bashrc` and not `ENV` for `bash --posix -i`, against its own manual.
+
+    The login controls, and the interactive `.bashrc` control, read the host's system startup files
+    first: Apple's managed profile or `/etc/profile`, and a compiled-in system bashrc where the
+    build defines one, such as Debian's `/etc/bash.bashrc`. bash cannot skip those and still read
+    the owned dotfile, so the dependency is stated, not removed. The test logs the sha256 of those
+    files, of `/bin/bash` and of `/usr/bin/env`, and any top-level entry a run added to the owned
+    HOME. Other side effects of system startup code are not recorded. The entry itself reads none
+    of them.
+
+    **Child custody (`custody_test.go`).** Every run starts its own session and process group.
+    - **The anchor is the leader, kept unreaped.** A process that has not been reaped (running or
+      a zombie) keeps its pid, and so the group id, from being reused. The test therefore never
+      calls `Process.Wait` early: `Cmd.Wait` reaps first. It polls the leader's state with
+      argument-free `ps` until the leader is a zombie, and reaps it (`Cmd.Wait`) only when the group
+      holds nothing else. Every signal it sends to a group therefore goes while the group is
+      anchored: the 60 s bound, a leftover descendant, or a handled signal to the test.
+    - **Launch and record.** `Start` and registration happen under the same lock the signal
+      handler takes, so a handled signal cannot fall between them. With
+      `TXE_MUTATE_CUSTODY_FILE` set to an absolute path, each group is appended to that
+      run-specific JSON-lines record: `launched` (pgid, test, test pid), then `leader` (its
+      `ps -o lstart=`).
+    - **Only confirmed emptiness closes custody.** A member left behind, such as a background
+      child of a bash that exited 0, is listed, the group is killed, and the run fails. The record
+      says `settled` only once the group holds nothing but the zombie leader and that leader is
+      reaped. A group that cannot be confirmed empty stays `outstanding`, keeps its leader
+      unreaped, and fails the run.
+    - **Inspection fails closed.** Every `ps` call is bounded to 10 s. A non-zero exit, a signal,
+      the bound or an unparseable line is an error, and no output comes back with it. Emptiness is
+      read only from a listing that succeeded, parsed in full, and showed the group's own leader as
+      a zombie. Anything else leaves the group `outstanding`, so the run fails.
+    - **Signals.** SIGTERM, SIGINT or SIGHUP makes the test mark custody closing, so nothing new
+      starts. It then kills every open group (each still anchored), records it, and exits.
+    - **Record failures are never silent.** Every write is checked, including short writes, and so
+      are sync and close. A failure fails the test as incomplete custody. The signal handler
+      reports its failures on stderr.
+    - **After SIGKILL,** the caller reports from the record and signals nothing. Once the test
+      process is gone, its unreaped leaders are reaped by launchd or init, so nothing anchors their
+      group ids any more. A later check of a leader's start time cannot be bound to a later
+      `kill`: the leader can exit, and its id be reused, in between. Any kill is then a separate,
+      explicit decision with that race stated.
+
+    The test reads the entry's words from `guard-hook.py`'s `INERT_PARSE`. `-n` alone already stops
+    the tripwires carried by the environment, so the full entry would still run nothing with
+    `env -i` removed. For each of those tripwires that a non-interactive shell can fire, the test
+    therefore runs each protection on its own (`env -i` without `-n`, then `-n` without `env -i`),
+    each beside a twin that lacks that one protection too. The twin must fire its mark. Removing
+    `env -i` or `-n` from `INERT_PARSE` then fails a run that completed and fired.
+
+    `--norc`, `--noprofile` and `--` change nothing a tripwire can see for this non-interactive,
+    non-login invocation on an owned absolute file. Only the parity check against the grammar
+    tests, and the shape check, catch their removal.
+
+    CI runs the test on ubuntu's bash 5 and GNU env. Its `test-txe-mutate-macos` job runs every
+    `TestGuardMention` test on macos-15's Apple bash and BSD env, and logs their sha256. That job
+    is gated on `txe/mutate`, `go.mod`, `go.sum` and `ci.yaml` itself, which
+    `TestCIMacOSGuardJobGate` holds. macos-15 names an OS generation, not this Mac's binary. So a
+    CI pass is NOT proof for this Mac's `/bin/bash` 3.2 unless the hashes match, and this Mac is
+    still checked before activation (below).
   - **The registry query:** `~/.coding_global/hooks/mutant-run-guard --query [--ref REV] -- PATH...`
     is `guard-hook.py`'s read-only mode, run from the pinned bytes the wrapper verifies. It prints
     one JSON document (`"query": 1`):

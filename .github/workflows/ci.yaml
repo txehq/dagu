@@ -103,6 +103,7 @@ jobs:
       go: ${{ steps.filter.outputs.go }}
       e2e: ${{ steps.filter.outputs.e2e }}
       windows_installer: ${{ steps.filter.outputs.windows_installer }}
+      txe_mutate: ${{ steps.filter.outputs.txe_mutate }}
     steps:
       - name: Check out code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -117,6 +118,7 @@ jobs:
             echo "go=true" >> "${GITHUB_OUTPUT}"
             echo "e2e=true" >> "${GITHUB_OUTPUT}"
             echo "windows_installer=true" >> "${GITHUB_OUTPUT}"
+            echo "txe_mutate=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
@@ -134,6 +136,7 @@ jobs:
             echo "go=true" >> "${GITHUB_OUTPUT}"
             echo "e2e=true" >> "${GITHUB_OUTPUT}"
             echo "windows_installer=true" >> "${GITHUB_OUTPUT}"
+            echo "txe_mutate=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
@@ -142,6 +145,7 @@ jobs:
             echo "go=true" >> "${GITHUB_OUTPUT}"
             echo "e2e=true" >> "${GITHUB_OUTPUT}"
             echo "windows_installer=true" >> "${GITHUB_OUTPUT}"
+            echo "txe_mutate=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
@@ -151,6 +155,7 @@ jobs:
           go_changed=false
           e2e_changed=false
           windows_installer_changed=false
+          txe_mutate_changed=false
           while IFS= read -r file; do
             case "${file}" in
               *.go|go.mod|go.sum|Makefile|scripts/ci/*|txe/*|.github/opencode/*|.github/actions/setup-go-cache/*|.github/workflows/ci.yaml)
@@ -169,11 +174,21 @@ jobs:
                 windows_installer_changed=true
                 ;;
             esac
+
+            # The macOS guard job's real inputs: the package, the modules it
+            # compiles against, and this workflow, so a change to the job
+            # alone runs it (TXE-9429).
+            case "${file}" in
+              txe/mutate/*|go.mod|go.sum|.github/workflows/ci.yaml)
+                txe_mutate_changed=true
+                ;;
+            esac
           done <<< "${changed_files}"
 
           echo "go=${go_changed}" >> "${GITHUB_OUTPUT}"
           echo "e2e=${e2e_changed}" >> "${GITHUB_OUTPUT}"
           echo "windows_installer=${windows_installer_changed}" >> "${GITHUB_OUTPUT}"
+          echo "txe_mutate=${txe_mutate_changed}" >> "${GITHUB_OUTPUT}"
 
   # Test and harness code never runs go clean -modcache/-cache/-fuzzcache and
   # never deletes a tree whose path comes from the environment (TXE-7550,
@@ -427,6 +442,54 @@ jobs:
           name: ubuntu-${{ matrix.suite }}-${{ matrix.shard }}
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  # The mutant-run guard's mention tests run the host's /bin/bash, so their facts depend on the
+  # shell: Apple's bash 3.2 and GNU bash 5 take different startup paths, and an ubuntu-only run
+  # let a Mac-only failure reach main (TXE-9429). This job runs them on Apple's bash. Its gate
+  # (txe_mutate, above) includes this workflow, so a change to the job alone runs it; the test
+  # TestCIMacOSGuardJobGate holds that. It calls actions/setup-go directly: the composite
+  # setup-go-cache action runs GNU `touch -d '61 minutes ago'`, which BSD touch refuses, and this
+  # job keeps no cache.
+  test-txe-mutate-macos:
+    name: txe/mutate guard mention tests on macos-15
+    needs: changes
+    if: needs.changes.outputs.txe_mutate == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      # The identities the test also logs, so a run names the exact binaries and startup files
+      # it exercised. macos-15 selects an OS generation, not an immutable image.
+      - name: Record the shell and startup-file identities
+        shell: bash
+        run: |
+          sw_vers
+          for p in /bin/bash /bin/sh /usr/bin/env /etc/profile \
+            /private/var/db/ManagedConfigurationFiles/com.apple.bash/etc/profile \
+            /etc/bash.bashrc /etc/bashrc; do
+            if [ -e "$p" ]; then
+              shasum -a 256 "$p"
+            else
+              echo "absent $p"
+            fi
+          done
+          grep -a -o 'PROJECT:bash-[0-9.]*' /bin/bash | sort -u
+          git --version
+          python3 --version
+
+      - name: Test
+        timeout-minutes: 10
+        run: go test -count=1 -v -timeout 8m -run '^TestGuardMention' ./txe/mutate/
 
   # Checks that need a different toolchain setup than the test shards.
   test-compat:
