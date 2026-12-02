@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"maps"
 	"os"
 	"os/exec"
@@ -111,24 +112,30 @@ type parsedFile struct {
 	fset *token.FileSet
 	file *ast.File
 	data []byte
+	// info resolves the identifiers of the file's package to the
+	// declarations they name.
+	info *types.Info
 }
 
 // lintSources lints Go sources. Files that do not parse are skipped: the
 // compiler reports them.
 func lintSources(srcs []source) Result {
-	var files []parsedFile
+	var files []*parsedFile
+	// One file set for every file, so a declaration's position names it.
+	fset := token.NewFileSet()
 	// serverFuncs holds, per package (directory and package name), the
 	// functions declared to return a server.
 	serverFuncs := map[string]map[string]bool{}
+	packages := map[string][]*parsedFile{}
 	for _, s := range srcs {
-		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, s.rel, s.data, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
 			continue
 		}
-		pf := parsedFile{rel: s.rel, fset: fset, file: f, data: s.data}
+		pf := &parsedFile{rel: s.rel, fset: fset, file: f, data: s.data}
 		files = append(files, pf)
-		key := pkgKey(pf)
+		key := pkgKey(*pf)
+		packages[key] = append(packages[key], pf)
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Type.Results == nil {
@@ -143,8 +150,16 @@ func lintSources(srcs []source) Result {
 		}
 	}
 
+	for key, pfs := range packages {
+		info := resolve(fset, key, pfs)
+		for _, pf := range pfs {
+			pf.info = info
+		}
+	}
+
 	res := Result{Files: len(files)}
-	for _, pf := range files {
+	for _, p := range files {
+		pf := *p
 		var raw []Finding
 		ast.Inspect(pf.file, func(n ast.Node) bool {
 			switch fn := n.(type) {
@@ -213,18 +228,89 @@ func isServerSource(e ast.Expr, funcs map[string]bool) bool {
 // addressMembers are the members of a server that carry its address.
 var addressMembers = map[string]bool{"URL": true, "Listener": true, "Addr": true, "Client": true, "Certificate": true}
 
-// chain prints an identifier or a selector chain of identifiers (hub.http),
-// or "" for anything else.
-func chain(e ast.Expr) string {
+// resolve type-checks one package's files to learn which declaration each
+// identifier names. Every import is refused, so nothing is built or loaded:
+// go/types gives a refused import a fake package and reports no follow-on
+// errors for its members, and still resolves every local name, parameter,
+// range and type-switch variable. Type errors are ignored; an identifier it
+// cannot resolve is keyed by its name, as if it were not type-checked.
+func resolve(fset *token.FileSet, key string, pfs []*parsedFile) *types.Info {
+	info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+	files := make([]*ast.File, 0, len(pfs))
+	for _, pf := range pfs {
+		files = append(files, pf.file)
+	}
+	conf := types.Config{Importer: refuseImports{}, Error: func(error) {}}
+	_, _ = conf.Check(key, fset, files, info) // errors are expected: no import resolves
+	return info
+}
+
+type refuseImports struct{}
+
+func (refuseImports) Import(path string) (*types.Package, error) {
+	return nil, fmt.Errorf("closedaddrlint reads source only and does not load %s", path)
+}
+
+// keyMark separates a name from the position of its declaration in a key.
+const keyMark = "@"
+
+// chain keys an identifier, or a selector chain of identifiers (hub.http),
+// by the declaration its first identifier names, so a nested block's own
+// srv is another key than the srv it shadows. It returns "" for anything
+// else.
+func (st *bodyState) chain(e ast.Expr) string {
 	switch x := e.(type) {
 	case *ast.Ident:
-		return x.Name
+		return st.ident(x)
 	case *ast.SelectorExpr:
-		if p := chain(x.X); p != "" {
+		if p := st.chain(x.X); p != "" {
 			return p + "." + x.Sel.Name
 		}
 	}
 	return ""
+}
+
+func (st *bodyState) ident(id *ast.Ident) string {
+	if id.Name == "_" {
+		return "_"
+	}
+	if st.pf.info != nil {
+		obj := st.pf.info.Defs[id]
+		if obj == nil {
+			obj = st.pf.info.Uses[id]
+		}
+		if obj != nil && obj.Pos().IsValid() {
+			return fmt.Sprintf("%s%s%d", id.Name, keyMark, obj.Pos())
+		}
+	}
+	return id.Name
+}
+
+var keyMarkRe = regexp.MustCompile(keyMark + `[0-9]+`)
+
+// display prints a key as the source spells it.
+func display(k string) string {
+	return keyMarkRe.ReplaceAllString(k, "")
+}
+
+// flow is what one path through a body knows at a statement.
+type flow struct {
+	// closed is where a server was closed by a call that is not deferred.
+	closed map[string]int
+	// derived maps a variable to every server whose address it may hold.
+	derived map[string]map[string]bool
+}
+
+func newFlow() flow {
+	return flow{closed: map[string]int{}, derived: map[string]map[string]bool{}}
+}
+
+func (f flow) clone() flow {
+	out := flow{closed: maps.Clone(f.closed), derived: make(map[string]map[string]bool, len(f.derived))}
+	for k, srcs := range f.derived {
+		out.derived[k] = maps.Clone(srcs)
+	}
+	return out
 }
 
 // bodyState follows one function body in source order.
@@ -232,27 +318,24 @@ type bodyState struct {
 	pf      parsedFile
 	funcs   map[string]bool
 	servers map[string]bool
-	// derived maps a local variable to the server whose address it holds.
-	derived map[string]string
-	// closedLine is where a server was closed by a call that is not
-	// deferred; deferred records servers closed by a deferred call.
-	closedLine map[string]int
-	deferred   map[string]bool
-	findings   []Finding
-	reported   map[string]bool
+	cur     flow
+	// deferred records servers closed by a deferred call.
+	deferred map[string]bool
+	findings []Finding
+	reported map[string]bool
 }
 
 func lintBody(pf parsedFile, funcs map[string]bool, body *ast.BlockStmt) []Finding {
 	st := &bodyState{
 		pf: pf, funcs: funcs,
-		servers: map[string]bool{}, derived: map[string]string{},
-		closedLine: map[string]int{}, deferred: map[string]bool{}, reported: map[string]bool{},
+		servers: map[string]bool{}, cur: newFlow(),
+		deferred: map[string]bool{}, reported: map[string]bool{},
 	}
 	// Deferred closes count for the whole body, wherever the defer is.
 	ast.Inspect(body, func(n ast.Node) bool {
 		if d, ok := n.(*ast.DeferStmt); ok {
 			ast.Inspect(d, func(m ast.Node) bool {
-				if k := closeTarget(m); k != "" {
+				if k := st.closeTarget(m); k != "" {
 					st.deferred[k] = true
 				}
 				return true
@@ -271,7 +354,7 @@ func lintBody(pf parsedFile, funcs map[string]bool, body *ast.BlockStmt) []Findi
 }
 
 // closeTarget returns the server key of a call X.Close(), or "".
-func closeTarget(n ast.Node) string {
+func (st *bodyState) closeTarget(n ast.Node) string {
 	call, ok := n.(*ast.CallExpr)
 	if !ok || len(call.Args) != 0 {
 		return ""
@@ -280,7 +363,7 @@ func closeTarget(n ast.Node) string {
 	if !ok || sel.Sel.Name != "Close" {
 		return ""
 	}
-	return chain(sel.X)
+	return st.chain(sel.X)
 }
 
 func (st *bodyState) walk(n ast.Node) {
@@ -296,20 +379,21 @@ func (st *bodyState) walk(n ast.Node) {
 				st.walk(x.Init)
 			}
 			st.walk(x.Cond)
-			pre := maps.Clone(st.closedLine)
-			exits := []map[string]int{st.alternative(pre, x.Body.List)}
+			pre := st.cur.clone()
+			exits := []*flow{st.alternative(pre, x.Body.List)}
 			switch e := x.Else.(type) {
 			case nil:
-				exits = append(exits, pre)
+				exits = append(exits, &pre)
 			case *ast.BlockStmt:
 				exits = append(exits, st.alternative(pre, e.List))
 			default:
 				// else if: its own alternatives, from the same state.
-				st.closedLine = maps.Clone(pre)
+				st.cur = pre.clone()
 				st.walk(e)
-				exits = append(exits, st.closedLine)
+				exit := st.cur
+				exits = append(exits, &exit)
 			}
-			st.closedLine = merge(pre, exits)
+			st.cur = merge(pre, exits)
 			return false
 		case *ast.SwitchStmt:
 			if x.Init != nil {
@@ -335,11 +419,9 @@ func (st *bodyState) walk(n ast.Node) {
 				// A returned value that is itself the address of a server
 				// this function closes is a released port. Anything else
 				// returned is checked like any other expression.
-				if k := st.addressSource(r); k != "" {
-					if _, closed := st.closedLine[k]; closed || st.deferred[k] {
-						st.report(st.line(r.Pos()), ruleReturn, fmt.Sprintf("returns the address of %s, which this function closes: whoever binds that port later races every other test for it", k))
-						continue
-					}
+				if k := st.closedSource(r); k != "" {
+					st.report(st.line(r.Pos()), ruleReturn, fmt.Sprintf("returns the address of %s, which this function closes: whoever binds that port later races every other test for it", display(k)))
+					continue
 				}
 				st.walk(r)
 			}
@@ -377,21 +459,21 @@ func (st *bodyState) walk(n ast.Node) {
 			}
 			return false
 		case *ast.CallExpr:
-			if k := closeTarget(x); k != "" && st.servers[k] {
-				if _, done := st.closedLine[k]; !done {
-					st.closedLine[k] = st.line(x.Pos())
+			if k := st.closeTarget(x); k != "" && st.servers[k] {
+				if _, done := st.cur.closed[k]; !done {
+					st.cur.closed[k] = st.line(x.Pos())
 				}
 				return false
 			}
 		case *ast.SelectorExpr:
 			if addressMembers[x.Sel.Name] {
-				if k := chain(x.X); k != "" && st.servers[k] {
+				if k := st.chain(x.X); k != "" && st.servers[k] {
 					st.use(k, x.Pos())
 					return false
 				}
 			}
 		case *ast.Ident:
-			if k, ok := st.derived[x.Name]; ok {
+			for _, k := range sortedKeys(st.cur.derived[st.ident(x)]) {
 				st.use(k, x.Pos())
 			}
 		}
@@ -401,58 +483,83 @@ func (st *bodyState) walk(n ast.Node) {
 
 // assign records what an assignment makes of its left-hand side.
 func (st *bodyState) assign(l ast.Expr, rhs ast.Expr) {
-	k := chain(l)
+	k := st.chain(l)
 	if k == "" || k == "_" {
 		return
 	}
 	if rhs != nil && isServerSource(rhs, st.funcs) {
 		st.servers[k] = true
-		delete(st.closedLine, k)
-		delete(st.derived, k)
+		delete(st.cur.closed, k)
+		delete(st.cur.derived, k)
 		delete(st.reported, "use:"+k)
 		return
 	}
 	if id, ok := l.(*ast.Ident); ok {
-		if src := st.addressSource(rhs); src != "" && id.Name != "err" && id.Name != "ok" {
-			st.derived[id.Name] = src
+		if srcs := st.addressSource(rhs); len(srcs) > 0 && id.Name != "err" && id.Name != "ok" {
+			st.cur.derived[k] = srcs
 		} else {
-			delete(st.derived, id.Name)
+			delete(st.cur.derived, k)
 		}
 	}
 }
 
-// addressSource returns the server whose address the value of e is, or "".
+// closedSource returns a server whose address the value of e may be and
+// which this function closes, or "".
+func (st *bodyState) closedSource(e ast.Expr) string {
+	for _, k := range sortedKeys(st.addressSource(e)) {
+		if _, closed := st.cur.closed[k]; closed || st.deferred[k] {
+			return k
+		}
+	}
+	return ""
+}
+
+// addressSource returns every server whose address the value of e may be.
 // Only an expression that evaluates to the address counts: the address
 // itself (srv.URL, ln.Addr().(*net.TCPAddr).Port), a variable derived from
 // it, text joined to it, or a formatter or parser of it. A value merely
 // computed by a call that was given the address, such as the result of a
 // run against it, is not the address.
-func (st *bodyState) addressSource(e ast.Expr) string {
-	switch x := e.(type) {
-	case nil:
-		return ""
-	case *ast.ParenExpr:
-		return st.addressSource(x.X)
-	case *ast.Ident:
-		return st.derived[x.Name]
-	case *ast.BinaryExpr:
-		if k := st.addressSource(x.X); k != "" {
-			return k
-		}
-		return st.addressSource(x.Y)
-	case *ast.CallExpr:
-		if isAddressFormatter(x.Fun) {
-			for _, a := range x.Args {
-				if k := st.addressSource(a); k != "" {
-					return k
+func (st *bodyState) addressSource(e ast.Expr) map[string]bool {
+	out := map[string]bool{}
+	var add func(e ast.Expr)
+	add = func(e ast.Expr) {
+		switch x := e.(type) {
+		case nil:
+		case *ast.ParenExpr:
+			add(x.X)
+		case *ast.Ident:
+			maps.Copy(out, st.cur.derived[st.ident(x)])
+		case *ast.BinaryExpr:
+			add(x.X)
+			add(x.Y)
+		case *ast.CallExpr:
+			if isAddressFormatter(x.Fun) {
+				for _, a := range x.Args {
+					add(a)
 				}
+				return
 			}
-			return ""
+			if k := st.addressChain(x); k != "" {
+				out[k] = true
+			}
+		default:
+			if k := st.addressChain(e); k != "" {
+				out[k] = true
+			}
 		}
-		return st.addressChain(x)
-	default:
-		return st.addressChain(e)
 	}
+	add(e)
+	return out
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // addressChain follows a chain of selectors, calls, type assertions and
@@ -462,7 +569,7 @@ func (st *bodyState) addressChain(e ast.Expr) string {
 		switch x := e.(type) {
 		case *ast.SelectorExpr:
 			if addressMembers[x.Sel.Name] {
-				if k := chain(x.X); k != "" && st.servers[k] {
+				if k := st.chain(x.X); k != "" && st.servers[k] {
 					return k
 				}
 			}
@@ -505,70 +612,80 @@ func isAddressFormatter(fun ast.Expr) bool {
 // reach them: its last statement returns, panics or fails the test. A break,
 // continue or goto only moves within the function, so a server closed before
 // one stays closed.
-func (st *bodyState) alternative(pre map[string]int, list []ast.Stmt) map[string]int {
-	st.closedLine = maps.Clone(pre)
+func (st *bodyState) alternative(pre flow, list []ast.Stmt) *flow {
+	st.cur = pre.clone()
 	for _, stmt := range list {
 		st.walk(stmt)
 	}
 	if terminates(list) {
 		return nil
 	}
-	return st.closedLine
+	exit := st.cur
+	return &exit
 }
 
 // clauses walks the cases of a switch or select as alternatives. Without a
 // default case, no case may run, so the state before them also reaches the
 // statements after them.
 func (st *bodyState) clauses(body *ast.BlockStmt) {
-	pre := maps.Clone(st.closedLine)
-	var exits []map[string]int
+	pre := st.cur.clone()
+	var exits []*flow
 	hasDefault := false
 	for _, c := range body.List {
 		switch cl := c.(type) {
 		case *ast.CaseClause:
-			st.closedLine = maps.Clone(pre)
+			st.cur = pre.clone()
 			for _, e := range cl.List {
 				st.walk(e)
 			}
 			if cl.List == nil {
 				hasDefault = true
 			}
-			exits = append(exits, st.alternative(st.closedLine, cl.Body))
+			exits = append(exits, st.alternative(st.cur, cl.Body))
 		case *ast.CommClause:
-			st.closedLine = maps.Clone(pre)
+			st.cur = pre.clone()
 			if cl.Comm != nil {
 				st.walk(cl.Comm)
 			} else {
 				hasDefault = true
 			}
-			exits = append(exits, st.alternative(st.closedLine, cl.Body))
+			exits = append(exits, st.alternative(st.cur, cl.Body))
 		}
 	}
 	if !hasDefault {
-		exits = append(exits, pre)
+		exits = append(exits, &pre)
 	}
-	st.closedLine = merge(pre, exits)
+	st.cur = merge(pre, exits)
 }
 
-// merge is the state after a set of alternatives: a server is closed if any
-// alternative that reaches the next statement leaves it closed. When none
-// does, the statements after are unreachable and the state before is kept.
-func merge(pre map[string]int, exits []map[string]int) map[string]int {
-	out := map[string]int{}
+// merge is the state after a set of alternatives that reach the next
+// statement: a server is closed if any of them leaves it closed, and a
+// variable may hold the address of every server any of them leaves it
+// holding, so a variable reassigned on one path only keeps its server from
+// the others. When none reaches, the statements after are unreachable and
+// the state before is kept.
+func merge(pre flow, exits []*flow) flow {
+	out := newFlow()
 	reached := false
 	for _, e := range exits {
 		if e == nil {
 			continue
 		}
 		reached = true
-		for k, line := range e {
-			if old, ok := out[k]; !ok || line < old {
-				out[k] = line
+		for k, line := range e.closed {
+			if old, ok := out.closed[k]; !ok || line < old {
+				out.closed[k] = line
 			}
+		}
+		for k, srcs := range e.derived {
+			if out.derived[k] == nil {
+				out.derived[k] = map[string]bool{}
+			}
+			maps.Copy(out.derived[k], srcs)
 		}
 	}
 	if !reached {
-		return maps.Clone(pre)
+		return pre.clone()
 	}
 	return out
 }
@@ -600,12 +717,12 @@ func terminates(list []ast.Stmt) bool {
 
 func (st *bodyState) use(server string, pos token.Pos) {
 	line := st.line(pos)
-	closed, ok := st.closedLine[server]
+	closed, ok := st.cur.closed[server]
 	if !ok || st.reported["use:"+server] {
 		return
 	}
 	st.reported["use:"+server] = true
-	st.report(line, ruleUse, fmt.Sprintf("%s was closed on line %d and its address is used here: its port can already belong to another test's server; use internal/test/unreachable", server, closed))
+	st.report(line, ruleUse, fmt.Sprintf("%s was closed on line %d and its address is used here: its port can already belong to another test's server; use internal/test/unreachable", display(server), closed))
 }
 
 func (st *bodyState) report(line int, rule, msg string) {

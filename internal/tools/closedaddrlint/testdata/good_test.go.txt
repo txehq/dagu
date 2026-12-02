@@ -149,6 +149,56 @@ func TestExclusiveSelectCases(t *testing.T, a, b chan int) {
 	}
 }
 
+// A nested block's own srv is another server: closing it leaves the outer
+// one open (TXE-9644, review thread 4777229698).
+func TestShadowedServerInNestedBlock(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	{
+		srv := httptest.NewServer(http.NotFoundHandler())
+		srv.Close()
+	}
+	dial(srv.URL)
+}
+
+func TestShadowedServerInIfBody(t *testing.T, retry bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	if retry {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		srv.Close()
+	}
+	dial(srv.URL)
+}
+
+// A nested url is another variable: the outer one still holds the address
+// of a server that is open.
+func TestShadowedAddressInNestedBlock(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	url := srv.URL
+	{
+		other := httptest.NewServer(http.NotFoundHandler())
+		url := other.URL
+		dial(url)
+		other.Close()
+	}
+	dial(url)
+}
+
+// An address replaced on every path no longer holds the server's address.
+func TestDerivedReassignedInBothBranches(t *testing.T, change bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	if change {
+		url = "http://a.invalid"
+	} else {
+		url = "http://b.invalid"
+	}
+	srv.Close()
+	dial(url)
+}
+
 type thing struct{ URL string }
 
 func ready() bool { return true }

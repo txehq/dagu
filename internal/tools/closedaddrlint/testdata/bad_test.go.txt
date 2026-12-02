@@ -171,6 +171,44 @@ func TestClosedInOneCaseThenUsed(t *testing.T, mode int) {
 	dial(srv.URL) // want:closed-address-use
 }
 
+// An address replaced on one path only still holds the server's address on
+// the other path (TXE-9644, review thread 4777229686).
+func TestDerivedReassignedInOneBranch(t *testing.T, change bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	if change {
+		url = "http://example.invalid"
+	}
+	srv.Close()
+	dial(url) // want:closed-address-use
+}
+
+// A variable that may hold either of two addresses is reported when the
+// server behind one of them closes.
+func TestDerivedFromEitherServer(t *testing.T, pick bool) {
+	a := httptest.NewServer(http.NotFoundHandler())
+	b := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(b.Close)
+	url := b.URL
+	if pick {
+		url = a.URL
+	}
+	a.Close()
+	dial(url) // want:closed-address-use
+}
+
+// A server that shadows another and closes is reported inside its own block.
+func TestShadowClosedInsideBlock(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	{
+		srv := httptest.NewServer(http.NotFoundHandler())
+		srv.Close()
+		dial(srv.URL) // want:closed-address-use
+	}
+	dial(srv.URL)
+}
+
 func flaky() bool { return true }
 
 type config struct{ URL string }
