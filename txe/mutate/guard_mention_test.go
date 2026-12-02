@@ -497,7 +497,7 @@ func TestGuardMentionParseEntryNoExecution(t *testing.T) {
 			}
 			run(t, c.env(f), "/bin/bash", c.args(f)...)
 			got := marks(t, f)
-			for _, want := range strings.Split(c.want, ",") {
+			for want := range strings.SplitSeq(c.want, ",") {
 				assert.Contains(t, got, want, "the %s tripwire did not fire, so its negative case proves nothing", want)
 			}
 		})
