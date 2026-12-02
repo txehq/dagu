@@ -25,7 +25,11 @@ import (
 // With argv[3] == "locked" a file in the seed carries the user-immutable flag (macOS chflags),
 // which no chmod clears: the removal must fail and say so. With argv[3] == "sealed" a directory
 // in the seed has mode 0000; the runner never changes a directory it cannot open, on any
-// platform, so the removal must fail and say so there too.
+// platform, so the removal must fail and say so there too. With argv[3] == "foreign" the runner
+// sees an effective uid that owns none of the tree (os.geteuid is replaced in this process only:
+// a directory of another uid cannot be made without root), so it must change no directory's mode,
+// and the removal must fail and say so. A fifth line gives the toolchain directory's mode after
+// the cleanup, or "gone".
 const cleanupProg = `
 import argparse, importlib.util, os, stat, sys
 from pathlib import Path
@@ -56,20 +60,26 @@ if sys.argv[3] == "locked":
     os.chflags(locked, stat.UF_IMMUTABLE)
 if sys.argv[3] == "sealed":
     os.chmod(sealed, 0)
+real_geteuid = os.geteuid
+if sys.argv[3] == "foreign":
+    os.geteuid = lambda: real_geteuid() + 1
 try:
     args = argparse.Namespace(keep=False, report=None)
     report = {}
     code = ms.finish(args, report, work, ms.EXIT_OK)
+    os.geteuid = real_geteuid
     print(code)
     print("gone" if not work.path.exists() else "kept")
     print(report.get("cleanup_error", ""))
     print(oct(os.lstat(outside).st_mode & 0o777), oct(os.lstat(outside / "keep").st_mode & 0o777))
+    print(oct(os.lstat(mod).st_mode & 0o777) if os.path.lexists(mod) else "gone")
 finally:
+    os.geteuid = real_geteuid
     if os.path.lexists(locked):
         os.chflags(locked, 0)
 `
 
-// runCleanup runs cleanupProg and returns its four lines. The test's TempDir is made writable
+// runCleanup runs cleanupProg and returns its five lines. The test's TempDir is made writable
 // again afterwards, so a failing runner cannot leave it unremovable.
 func runCleanup(t *testing.T, mode string) []string {
 	t.Helper()
@@ -89,7 +99,7 @@ func runCleanup(t *testing.T, mode string) []string {
 	out, err := cmd.Output()
 	require.NoError(t, err, string(out)+stderr.String())
 	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
-	require.Len(t, lines, 4, string(out)+stderr.String())
+	require.Len(t, lines, 5, string(out)+stderr.String())
 	return lines
 }
 
@@ -102,6 +112,7 @@ func TestCleanupRemovesReadOnlyModuleTree(t *testing.T) {
 	assert.Equal(t, "gone", lines[1], "the work directory is removed")
 	assert.Equal(t, "", lines[2], "no cleanup error")
 	assert.Equal(t, "0o555 0o444", lines[3], "a path outside the work directory keeps its modes")
+	assert.Equal(t, "gone", lines[4])
 }
 
 // What chmod cannot make removable is still reported: exit 5, the directory kept, cleanup_error set.
@@ -117,8 +128,8 @@ func TestCleanupStillReportsWhatItCannotRemove(t *testing.T) {
 }
 
 // A directory the runner cannot open is never changed, on any platform (Linux has no chmod by
-// name that refuses to follow a link), so it is reported, not removed. TestUnexpectedErrorIsFinding
-// relies on this for its trigger off macOS.
+// name that refuses to follow a link), so it is reported, not removed. Off macOS this is the
+// check, in CI, that a cleanup that cannot remove something is a finding.
 func TestCleanupLeavesAnUnopenableDirectory(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root opens through permissions")
@@ -128,4 +139,19 @@ func TestCleanupLeavesAnUnopenableDirectory(t *testing.T) {
 	assert.Equal(t, "kept", lines[1])
 	assert.Contains(t, lines[2], "/seed/gomodcache/golang.org/toolchain@", "the error names what could not be removed")
 	assert.Equal(t, "0o555 0o444", lines[3])
+}
+
+// The runner changes the mode only of a directory its own effective uid owns. Seen through an
+// euid that owns none of the tree, cleanup changes no mode (the read-only toolchain directory
+// stays 0555) and the removal's failure is reported.
+func TestCleanupChangesNoDirectoryItDoesNotOwn(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root removes through permissions")
+	}
+	lines := runCleanup(t, "foreign")
+	assert.Equal(t, "5", lines[0], "a pass whose cleanup failed is a finding")
+	assert.Equal(t, "kept", lines[1])
+	assert.Contains(t, lines[2], "/seed/gomodcache/golang.org/toolchain@", "the error names what could not be removed")
+	assert.Equal(t, "0o555 0o444", lines[3])
+	assert.Equal(t, "0o555", lines[4], "no fchmod of a directory another uid owns")
 }

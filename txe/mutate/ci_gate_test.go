@@ -27,7 +27,8 @@ func TestCIMacOSGuardJobGate(t *testing.T) {
 	// below is written with "\n" (TXE-9429: push 1 failed here on windows-latest).
 	wf := strings.ReplaceAll(string(src), "\r\n", "\n")
 
-	// The job: gated on its own output, on macOS, running the mention tests.
+	// The job: gated on its own output, on macOS, running the mention tests and the two cleanup
+	// tests whose trigger exists only on macOS (TXE-9551).
 	_, job, found := strings.Cut(wf, "\n  test-txe-mutate-macos:\n")
 	require.True(t, found, "ci.yaml has no test-txe-mutate-macos job")
 	if next := regexp.MustCompile(`\n  [a-z][a-z0-9_-]*:\n`).FindStringIndex(job); next != nil {
@@ -36,7 +37,7 @@ func TestCIMacOSGuardJobGate(t *testing.T) {
 	assert.Contains(t, job, "    needs: changes\n")
 	assert.Contains(t, job, "    if: needs.changes.outputs.txe_mutate == 'true'\n")
 	assert.Contains(t, job, "    runs-on: macos-15\n")
-	assert.Contains(t, job, "-run '^TestGuardMention' ./txe/mutate/")
+	assert.Contains(t, job, "-run '^(TestGuardMention|TestUnexpectedErrorIsFinding|TestCleanupStillReportsWhatItCannotRemove)' ./txe/mutate/")
 
 	// The changes job publishes the output.
 	assert.Contains(t, wf, "      txe_mutate: ${{ steps.filter.outputs.txe_mutate }}\n")
