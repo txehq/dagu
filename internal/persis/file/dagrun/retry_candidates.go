@@ -318,7 +318,15 @@ func (scan *retryCandidateScan) read(dir string, entry os.DirEntry) (*retryCandi
 		return &candidate, nil
 	}
 
-	candidate, info, err := readRetryCandidateFile(dir, entry.Name())
+	// The entry is remembered with the directory entry's info, the same source
+	// the next scan compares against. A handle's Stat need not agree with it on
+	// Windows: a directory entry read from a volume that reports no object-ID
+	// support (ReFS) carries no file ID, so os.SameFile against a handle's info
+	// is false there and every scan missed. On windows-latest hosts whose temp
+	// drive is ReFS that was 0 of 8 files, against 8 of 8 entry-to-entry
+	// (TXE-9448). If the file changes after this Info, the next scan sees
+	// different info and reads it again.
+	candidate, err := readRetryCandidateFile(dir, entry.Name())
 	if err != nil {
 		return nil, err
 	}
@@ -346,13 +354,13 @@ func sameRetryCandidateFile(cached, current os.FileInfo) bool {
 		cached.ModTime().Equal(current.ModTime())
 }
 
-func readRetryCandidateFile(dir, name string) (*retryCandidateFile, os.FileInfo, error) {
+func readRetryCandidateFile(dir, name string) (*retryCandidateFile, error) {
 	if filepath.Base(name) != name || !strings.HasSuffix(name, retryCandidateExt) {
-		return nil, nil, fmt.Errorf("invalid retry candidate file name %q", name)
+		return nil, fmt.Errorf("invalid retry candidate file name %q", name)
 	}
 	file, err := os.OpenInRoot(dir, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer func() {
 		_ = file.Close()
@@ -360,17 +368,13 @@ func readRetryCandidateFile(dir, name string) (*retryCandidateFile, os.FileInfo,
 
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var candidate retryCandidateFile
 	if err := json.Unmarshal(data, &candidate); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	info, err := file.Stat()
-	if err != nil {
-		return nil, nil, err
-	}
-	return &candidate, info, nil
+	return &candidate, nil
 }
 
 func retryCandidatePath(dayDir string, status ir.DAGRunStatus) string {
