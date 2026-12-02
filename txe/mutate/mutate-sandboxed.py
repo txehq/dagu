@@ -32,11 +32,20 @@ runner owns the boundary, so no single test has to:
   never a flake. The unmutated tree must pass before the first mutant and after the last.
 - The work directory is removed only when its identity and its ownership token still match what
   this run recorded when it created it. It is never chosen from an environment variable later.
+- Every docker process goes to ONE pinned endpoint (TXE-9403), checked before any work directory,
+  image inspect or bind: a trusted client by realpath, an enrolled local socket whose path and
+  ancestors only trusted principals can write, each of the caller's DOCKER_HOST, DOCKER_CONTEXT and
+  config currentContext agreeing with that socket on its own (TLS variables refused), an empty
+  install-provisioned DOCKER_CONFIG, and the daemon id pinned at install. See pin_docker_endpoint.
 
 Usage:
   mutate-sandboxed.py --mutants mutants.json [--tree DIR] --image IMAGE -- go test ./pkg/...
   mutate-sandboxed.py --diagnostic [--tree DIR] --image IMAGE [--ro-mount SRC:DST:SHA256] -- CMD...
   mutate-sandboxed.py --ro-manifest DIR
+  mutate-sandboxed.py --provision-docker-state --docker-config-dir DIR --docker-daemon-id-file FILE
+
+Every run also takes the endpoint options (the pinned launcher supplies them): --docker-client ABS,
+--docker-socket PATH, --docker-config-dir DIR and --docker-daemon-id-file FILE.
   mutate-sandboxed.py --node-seed-build NEWDIR --tree PNPM_WORKSPACE --image IMAGE [--node-seed-allow-build PKG]
   mutate-sandboxed.py --node-seed DIR --no-seed --mutants mutants.json --tree PNPM_WORKSPACE --image IMAGE -- CMD...
 
@@ -69,6 +78,7 @@ own name and this run's owner token on it.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -82,8 +92,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 SENTINEL = ".mutate-sandboxed-fixture-sentinel"
 OWNER_FILE = ".mutate-sandboxed-owned"
@@ -329,7 +342,7 @@ def check_mounts(mounts: list[tuple[Path, str, bool]], owned: Path, forbidden: d
 
     Every source must lie inside the run's own work directory, and must neither contain nor lie
     inside a forbidden path (the shared caches, GOPATH, HOME, the Docker socket, the live tree).
-    Every source and target is exactly what docker_argv writes (check_mount_field).
+    Every source and target is exactly what DockerEndpoint.run_container writes (check_mount_field).
     """
     owned = real(owned)
     for src, dst, _ro in mounts:
@@ -910,16 +923,16 @@ def call_limit(cap: float, end: float | None) -> float:
     return min(cap, left)
 
 
-def remove_owned_container(docker: str, cidfile: Path, name: str, token: str, env: dict[str, str],
+def remove_owned_container(endpoint: "DockerEndpoint", cidfile: Path, name: str, token: str,
                            end: float | None = None) -> str:
     """Force-remove one container this run started, and nothing else.
 
     The container is the one docker recorded in cidfile (kept outside every mount, so no sandboxed
     code can rewrite it), or failing that the run's unique name. It is removed only when docker
-    reports that exact name and this run's owner label on it. Every docker call consumes what is
-    left of the cleanup budget ending at `end` (call_limit). Returns what happened.
+    reports that exact name and this run's owner label on it. Every docker call goes through the
+    pinned endpoint (which re-checks its socket first) and consumes what is left of the cleanup
+    budget ending at `end` (call_limit). Returns what happened.
     """
-    hard_end = end
     target = name
     try:
         cid = cidfile.read_text().strip()
@@ -927,23 +940,24 @@ def remove_owned_container(docker: str, cidfile: Path, name: str, token: str, en
             target = cid
     except OSError:
         pass
-    probe = subprocess.run([docker, "inspect", "--format", "{{.Name}} {{index .Config.Labels \"" + OWNER_LABEL + "\"}}",
-                            target], capture_output=True, text=True, env=env, timeout=call_limit(15, hard_end))
-    if probe.returncode != 0:
-        if NO_SUCH.search(probe.stderr):
-            return f"{target}: absent"
-        return f"{target}: cleanup error: inspect failed: {probe.stderr.strip()[-200:]}"
-    if probe.stdout.strip() != f"/{name} {token}":
-        return f"{target}: not ours ({probe.stdout.strip()!r}); left alone"
-    rm = subprocess.run([docker, "rm", "-f", target], capture_output=True, text=True, env=env,
-                        timeout=call_limit(30, hard_end))
+    try:
+        probe = endpoint.inspect_owner(target).run(timeout=call_limit(15, end))
+    except Refused as e:
+        return f"{target}: cleanup error: inspect failed: {e}"
+    if probe is ABSENT:
+        return f"{target}: absent"
+    if (probe.name, probe.owner) != (f"/{name}", token):
+        return f"{target}: not ours ({probe.name!r} {probe.owner!r}); left alone"
+    rm = endpoint.rm_force(target).run(timeout=call_limit(30, end))
     if rm.returncode == 0:
         return f"{target}: removed"
     # rm -f can fail while docker's own --rm is still removing it ("removal already in progress"):
     # look once more, and count only docker's own "no such" as absent.
-    again = subprocess.run([docker, "inspect", "--format", "{{.Name}}", target], capture_output=True, text=True,
-                           env=env, timeout=call_limit(15, hard_end))
-    if again.returncode != 0 and NO_SUCH.search(again.stderr):
+    try:
+        again = endpoint.inspect_owner(target).run(timeout=call_limit(15, end))
+    except Refused:
+        again = None
+    if again is ABSENT:
         return f"{target}: absent"
     return f"{target}: rm failed: {rm.stderr.strip()[-200:]}"
 
@@ -1021,27 +1035,1004 @@ def dir_usage(d: Path, max_entries: int, budget: float, max_depth: int = 256,
     return tally[0], tally[1], None
 
 
-def refuse_declared_volumes(image: str, volumes_json: str) -> None:
+def refuse_declared_volumes(image: str, volumes: tuple[str, ...]) -> None:
     """An image that declares a VOLUME gets an anonymous host-backed writable volume on every run,
     even with --read-only: a writable path outside the run's own mount and its disk bounds. Such
-    an image is refused. volumes_json is `docker image inspect --format '{{json .Config.Volumes}}'`."""
-    text = volumes_json.strip()
-    if text in ("", "null", "{}"):
-        return
-    try:
-        declared = sorted(json.loads(text))
-    except (ValueError, TypeError):
-        raise Refused(f"cannot read the volumes image {image} declares: {text[:200]!r}") from None
-    if declared:
-        raise Refused(f"image {image} declares VOLUME {', '.join(declared)}: each would be a writable host "
+    an image is refused. volumes is ImageConfig.volumes (parse_image_config): sorted keys, never
+    raw JSON."""
+    if volumes:
+        raise Refused(f"image {image} declares VOLUME {', '.join(volumes)}: each would be a writable host "
                       "path outside the sandbox's bounds; use an image without declared volumes")
 
 
-def docker_client_env() -> dict[str, str]:
-    """What the docker client itself needs from the caller, unchanged; none of it reaches a
-    container (docker run passes only --env values)."""
-    keep = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "USER", "LANG")
-    return {k: os.environ[k] for k in keep if k in os.environ}
+# ---------------------------------------------------------------- the Docker endpoint (TXE-9403)
+#
+# Every docker process this runner starts goes to ONE endpoint, chosen explicitly and checked
+# before any work directory, image inspect or bind exists: a trusted client (by realpath), an
+# enrolled local socket under the namespace policy, the caller's DOCKER_* settings each agreeing
+# with that socket on its own, an empty install-provisioned DOCKER_CONFIG, and the daemon id
+# pinned at install. Nothing else in this file reads DOCKER_* or names a docker client; the
+# structural test (mutate_test.go, TestDockerSitesClosedAllowlist) fails when anything does.
+
+# Clients by realpath, per platform. One `*` matches exactly one path segment.
+TRUSTED_CLIENTS = {
+    "darwin": ("/opt/homebrew/Cellar/docker/*/bin/docker",
+               "/Applications/OrbStack.app/Contents/MacOS/xbin/docker",
+               "/Applications/Docker.app/Contents/Resources/bin/docker"),
+    # /usr/local/bin/docker on ARC is the TXE-5956 bash wrapper, not a docker binary (TXE-9406 F3).
+    "linux": ("/usr/bin/docker",),
+}
+# THE LOCAL MAC POLICY: these sockets under the account home (pw_dir, never $HOME); the first is
+# the default. Trusted principals: root, the uid and admin (gid 80, sudo-capable).
+MAC_SOCKETS = (".orbstack/run/docker.sock", ".docker/run/docker.sock")
+MAC_ADMIN_GID = 80
+
+
+@dataclass(frozen=True)
+class Enrolled:
+    """An ENROLLED CI POLICY entry: one canonical socket path, the daemon's user (trusted for this
+    socket and its ancestors only) and its group (may own the socket and hold write on it, read and
+    search on its directory, never write there). Added only by a reviewed change, from measured
+    facts, with its trust boundary written beside it and failing negative coverage."""
+    path: str
+    daemon_user: int
+    daemon_group: int
+    trust_boundary: str
+
+
+# ZERO entries in TXE-9403: every Linux endpoint fails closed until its pool is enrolled (TXE-9419).
+# Root's reviewed TARGET for ARC (not deployed, not enrolled here): /run/txe-dind/docker.sock in a
+# dedicated 0750 root:docker volume directory, with /run not world-writable.
+ENROLLED: tuple[Enrolled, ...] = ()
+
+# The caller's settings the resolver reads, as data; nothing else in the runner reads DOCKER_*.
+DOCKER_INHERITED = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
+                    "DOCKER_TLS", "HOME")
+DOCKER_TLS_VARS = ("DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_TLS")
+PROBE_S = 15.0
+INFO_S = 15.0
+CONFIG_JSON_CAP = 1 << 20
+DAEMON_ID = re.compile(r"^[A-Za-z0-9:_-]{1,256}$")
+CONTEXT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
+URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]{0,15}$")
+CONTAINER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+NETWORK_NAME = re.compile(r"^(none|bridge|[A-Za-z0-9][A-Za-z0-9_.-]{0,63})$")
+MEMORY_LIMIT = re.compile(r"^[1-9][0-9]{0,5}[mg]$")
+CPUS_LIMIT = re.compile(r"^[0-9]{1,2}(\.[0-9]{1,2})?$")
+ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+OWNER_TOKEN = re.compile(r"^[0-9a-f]{32}$")
+IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,511}$")
+DIGEST_REF = re.compile(r"^(?P<name>[a-z0-9][a-z0-9._/:-]{0,255})@sha256:[0-9a-f]{64}$")
+WORKDIR_PATH = re.compile(r"^/[A-Za-z0-9._/-]{0,255}$")
+IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+# The typed reads' templates, owned here and never supplied by a caller. Every Config field goes
+# through `index`: on Docker 29.10.1 `{{json .Config.Volumes}}` failed on an absent key (TXE-8590)
+# while the index form gives null; on 29.7.1 both gave null (TXE-9403 evidence, 2026-12-02).
+TEMPLATE_RUNNING = "{{json .State.Running}}"
+TEMPLATE_OWNER = '{{json .Name}}\t{{json (index .Config.Labels "' + OWNER_LABEL + '")}}'
+TEMPLATE_IMAGE = ('{{json .Id}}\t{{json (index .Config "Env")}}\t{{json (index .Config "User")}}'
+                  '\t{{json (index .Config "Volumes")}}')
+TEMPLATE_INFO = "{{json .ID}}\t{{json .Name}}"
+TEMPLATE_CONTEXT = "{{json .Endpoints.docker.Host}}"
+# An allow entry granting one of these on an ancestor (or on the provisioned store) is refused.
+ACL_WRITE_PERMS = {"write", "add_file", "add_subdirectory", "delete_child", "append", "writesecurity", "chown"}
+MAC_ACL_LINE = re.compile(r"^\d+: (?P<who>\S+) (?:inherited )?(?P<kind>allow|deny) (?P<perms>\S+)$")
+
+
+# Seams: the unit tests replace these through importlib (never read at import).
+def _platform() -> str:
+    return sys.platform
+
+
+def _uid() -> int:
+    return os.getuid()
+
+
+def _account_home() -> str:
+    """The account's home from the password database, never $HOME."""
+    import pwd
+    try:
+        return pwd.getpwuid(_uid()).pw_dir
+    except KeyError:
+        raise Refused(f"uid {_uid()} has no password entry, so the account home is unknown") from None
+
+
+def _primary_gid() -> int:
+    return os.getgid()
+
+
+def read_acl(path: str) -> list[str]:
+    """The ACL entries on path, one line each; [] when there are none. macOS: `ls -lde`, parsed by
+    acl_write_entry. Linux: a POSIX access ACL holding more than the three base entries."""
+    if _platform() == "darwin":
+        out = subprocess.run(["/bin/ls", "-lde", path], capture_output=True, text=True, timeout=10,
+                             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        if out.returncode != 0:
+            raise Refused(f"cannot read the ACL of {path}")
+        return [ln.strip() for ln in out.stdout.splitlines()[1:] if ln.strip()]
+    try:
+        raw = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError as e:
+        if e.errno in (getattr(errno, "ENODATA", 61), errno.ENOTSUP, errno.EOPNOTSUPP):
+            return []
+        raise Refused(f"cannot read the ACL of {path}: {e.strerror}") from None
+    entries = (len(raw) - 4) // 8
+    return [] if entries <= 3 else [f"a POSIX ACL with {entries} entries"]
+
+
+def acl_write_entry(lines: list[str]) -> str | None:
+    """The first entry that lets anyone write (or that cannot be read as an entry); None when every
+    entry is a deny entry or an allow entry without a write permission. Deny entries, such as a
+    macOS home directory's `group:everyone deny delete`, are fine."""
+    for line in lines:
+        if _platform() != "darwin":
+            return line
+        m = MAC_ACL_LINE.match(line)
+        if not m:
+            return line
+        if m["kind"] == "allow" and ACL_WRITE_PERMS & set(m["perms"].split(",")):
+            return line
+    return None
+
+
+@dataclass(frozen=True)
+class Policy:
+    """Which policy an endpoint is checked under: "mac" (the LOCAL MAC POLICY), "enrolled" (one
+    ENROLLED CI POLICY entry) or "test-double" (the Go tests' client; no endpoint guarantee)."""
+    kind: str
+    entry: Enrolled | None = None
+
+    @property
+    def admin_group(self) -> bool:
+        return self.kind == "mac" or (self.kind == "test-double" and _platform() == "darwin")
+
+    def trusted_uids(self, socket_scope: bool) -> set[int]:
+        uids = {0, _uid()}
+        if socket_scope and self.entry is not None:
+            uids.add(self.entry.daemon_user)
+        return uids
+
+    def write_bits_ok(self, st: os.stat_result) -> bool:
+        """For a directory on the way to a checked path: no other-write bit ever (sticky or not), and
+        a group-write bit only for admin (gid 80) under the Mac policy."""
+        if st.st_mode & stat.S_IWOTH:
+            return False
+        if st.st_mode & stat.S_IWGRP:
+            return self.admin_group and st.st_gid == MAC_ADMIN_GID
+        return True
+
+    @property
+    def id_required(self) -> bool:
+        # A DinD pod's daemon is new on every job; the id read is still recorded.
+        return self.kind != "enrolled"
+
+
+def check_namespace(path: str, what: str, policy: Policy, socket_scope: bool = False) -> os.stat_result:
+    """path is absolute and canonical, no component is a symlink, and every ancestor from / down is
+    owned by a trusted principal, writable only by trusted principals (Policy.write_bits_ok) and
+    carries no ACL entry that allows writing. Returns the lstat of path itself, whose own checks are
+    the caller's."""
+    if not path or not os.path.isabs(path):
+        raise Refused(f"the {what} {path!r} is not an absolute path")
+    if os.path.realpath(path) != path:
+        raise Refused(f"the {what} {path} is not canonical (a symlink or a relative component); pass its real path")
+    uids = policy.trusted_uids(socket_scope)
+    p = Path(path)
+    for d in [*reversed(p.parents), p]:
+        try:
+            st = os.lstat(d)
+        except OSError as e:
+            raise Refused(f"the {what}: cannot read {d}: {e.strerror}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise Refused(f"the {what}: {d} is a symlink")
+        if d == p:
+            return st
+        if st.st_uid not in uids:
+            raise Refused(f"the {what}: its ancestor {d} is owned by uid {st.st_uid}, not a trusted principal")
+        if not policy.write_bits_ok(st):
+            raise Refused(f"the {what}: its ancestor {d} is writable by its group or other users")
+        bad = acl_write_entry(read_acl(str(d)))
+        if bad:
+            raise Refused(f"the {what}: its ancestor {d} has an ACL entry that allows writing ({bad})")
+    raise AssertionError("unreachable")
+
+
+def _client_listed(real_path: str, plat: str) -> bool:
+    parts = real_path.split("/")
+    for pattern in TRUSTED_CLIENTS.get(plat, ()):
+        pp = pattern.split("/")
+        if len(pp) == len(parts) and all(a == "*" and b not in ("", ".", "..") or a == b for a, b in zip(pp, parts)):
+            return True
+    return False
+
+
+def check_client(inputs: "EndpointInputs", policy: Policy, plat: str) -> str:
+    """The client the runner executes: the realpath of --docker-client (absolute), else of `docker`
+    on the caller's PATH. It must be a listed client (unless a test double) and pass the namespace
+    policy, itself included. The validated realpath is what runs, never the PATH name."""
+    if inputs.docker_client is not None:
+        if not os.path.isabs(inputs.docker_client):
+            raise Refused(f"the docker client {inputs.docker_client!r} is not an absolute path")
+        found = inputs.docker_client
+    else:
+        found = shutil.which("docker", path=inputs.path or "")
+        if found is None:
+            raise Refused("no docker client on PATH; give --docker-client ABS")
+    real_path = os.path.realpath(found)
+    if not policy.kind == "test-double" and not _client_listed(real_path, plat):
+        raise Refused(f"the docker client {real_path} is not a trusted client for {plat}")
+    st = check_namespace(real_path, "docker client", policy)
+    if not stat.S_ISREG(st.st_mode) or not st.st_mode & stat.S_IXUSR:
+        raise Refused(f"the docker client {real_path} is not an executable regular file")
+    if st.st_uid not in policy.trusted_uids(False) or not policy.write_bits_ok(st):
+        raise Refused(f"the docker client {real_path} is writable by an untrusted principal")
+    bad = acl_write_entry(read_acl(real_path))
+    if bad:
+        raise Refused(f"the docker client {real_path} has an ACL entry that allows writing ({bad})")
+    return real_path
+
+
+def select_socket(inputs: "EndpointInputs", plat: str) -> tuple[str, Policy]:
+    if inputs.test_double:
+        if not inputs.docker_socket:
+            raise Refused("--docker-test-double needs --docker-socket")
+        return inputs.docker_socket, Policy("test-double")
+    if plat == "darwin":
+        home = _account_home()
+        allowed = [os.path.join(home, s) for s in MAC_SOCKETS]
+        sock = inputs.docker_socket or allowed[0]
+        if sock not in allowed:
+            raise Refused(f"the docker socket {sock} is not enrolled under the local Mac policy "
+                          f"(enrolled: {', '.join(allowed)})")
+        return sock, Policy("mac")
+    if plat.startswith("linux"):
+        for e in ENROLLED:
+            if inputs.docker_socket == e.path:
+                return e.path, Policy("enrolled", e)
+        raise Refused("unenrolled Linux endpoint: --docker-socket must name an enrolled socket, and none is "
+                      "enrolled yet (TXE-9419 enrolls the CI pools)")
+    raise Refused(f"no Docker endpoint policy exists for platform {plat}")
+
+
+def check_socket(sock: str, policy: Policy) -> os.stat_result:
+    st = check_namespace(sock, "docker socket", policy, socket_scope=True)
+    if not stat.S_ISSOCK(st.st_mode):
+        raise Refused(f"the docker socket {sock} is not a socket")
+    owners = {_uid()} if policy.kind == "mac" else policy.trusted_uids(True)
+    if st.st_uid not in owners:
+        raise Refused(f"the docker socket {sock} is owned by uid {st.st_uid}, not a trusted owner")
+    if st.st_mode & stat.S_IWOTH:
+        raise Refused(f"the docker socket {sock} is writable by other users")
+    if st.st_mode & stat.S_IWGRP:
+        # rev 4.2 erratum (TXE-9406 F8): group write only for the enrolled daemon group, or under the
+        # Mac policy the uid's primary group or admin.
+        ok = (policy.entry is not None and st.st_gid == policy.entry.daemon_group) or \
+             (policy.admin_group and st.st_gid in (_primary_gid(), MAC_ADMIN_GID))
+        if not ok:
+            raise Refused(f"the docker socket {sock} is writable by group {st.st_gid}, not the enrolled daemon group")
+    return st
+
+
+def check_store(store: str | None, policy: Policy) -> str:
+    """The provisioned operational DOCKER_CONFIG: canonical, under the namespace policy, owned by the
+    uid, mode 0500 or 0700, no ACL entry that allows writing on the store itself, and empty."""
+    if store is None:
+        raise Refused("--docker-config-dir is required: an empty directory provisioned at install")
+    st = check_namespace(store, "docker config dir", policy)
+    if not stat.S_ISDIR(st.st_mode):
+        raise Refused(f"the docker config dir {store} is not a directory")
+    if st.st_uid != _uid() or stat.S_IMODE(st.st_mode) not in (0o500, 0o700):
+        raise Refused(f"the docker config dir {store} must be owned by uid {_uid()} with mode 0500 or 0700")
+    bad = acl_write_entry(read_acl(store))
+    if bad:
+        raise Refused(f"the docker config dir {store} has an ACL entry that allows writing ({bad})")
+    try:
+        if os.listdir(store):
+            raise Refused(f"the docker config dir {store} is not empty")
+    except OSError as e:
+        raise Refused(f"cannot list the docker config dir {store}: {e.strerror}") from None
+    return store
+
+
+def read_daemon_id_file(path: str | None, policy: Policy) -> str | None:
+    """The pinned daemon id: one line in the ID grammar, in a canonical uid-owned 0400/0600 file
+    with no ACL entry of any kind; its ancestors follow the namespace policy (deny entries fine)."""
+    if path is None:
+        if policy.id_required:
+            raise Refused("--docker-daemon-id-file is required under this policy (the id is pinned at install)")
+        return None
+    st = check_namespace(path, "daemon id file", policy)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != _uid() or stat.S_IMODE(st.st_mode) not in (0o400, 0o600):
+        raise Refused(f"the daemon id file {path} must be a regular file owned by uid {_uid()} with mode 0400 or 0600")
+    if read_acl(path):
+        raise Refused(f"the daemon id file {path} carries an ACL")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            text = os.read(fd, 1024).decode("ascii")
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeDecodeError):
+        raise Refused(f"cannot read the daemon id file {path}") from None
+    lines = text.split("\n")
+    if len(lines) > 2 or (len(lines) == 2 and lines[1] != "") or not DAEMON_ID.fullmatch(lines[0]):
+        raise Refused(f"the daemon id file {path} is not one line holding a daemon id")
+    return lines[0]
+
+
+def _bound(cap: float, deadline: float | None, what: str) -> float:
+    if deadline is None:
+        return cap
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise Stopped(f"the whole-run deadline passed before {what}")
+    return min(cap, left)
+
+
+def read_store_config(store: str) -> dict:
+    """The caller's config.json, bounded; {} when absent. Its values are never printed."""
+    p = os.path.join(store, "config.json")
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise Refused(f"cannot read {p}: {e.strerror}") from None
+    try:
+        raw = os.read(fd, CONFIG_JSON_CAP + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > CONFIG_JSON_CAP:
+        raise Refused(f"{p} is larger than {CONFIG_JSON_CAP} bytes")
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        raise Refused(f"cannot parse {p}") from None
+    if not isinstance(data, dict):
+        raise Refused(f"{p} is not a JSON object")
+    return data
+
+
+def host_agrees(value: str, sock: str, ident: tuple[int, int]) -> tuple[str, bool]:
+    """(the scheme, whether `value` names the pinned socket): unix://P agrees when realpath(P) is the
+    pinned canonical path and lstat of it has the pinned (dev, ino). Any other scheme disagrees."""
+    scheme = value.split("://", 1)[0] if "://" in value else ""
+    shown = scheme if URL_SCHEME.fullmatch(scheme) else "(unrecognised)"
+    if scheme != "unix":
+        return shown, False
+    p = value[len("unix://"):]
+    if not p.startswith("/"):
+        return shown, False
+    r = os.path.realpath(p)
+    try:
+        st = os.lstat(r)
+    except OSError:
+        return shown, False
+    return shown, r == sock and (st.st_dev, st.st_ino) == ident
+
+
+def _probe(client: str, path_env: str, store: str, name: str, source: str, deadline: float | None) -> str:
+    """One `docker context inspect NAME`: metadata only, no daemon contacted, stderr discarded (it
+    can echo a host), PATH and DOCKER_CONFIG only. Returns the context's docker endpoint value."""
+    if not CONTEXT_NAME.fullmatch(name):
+        raise Refused(f"cannot resolve {source}: not a context name")
+    limit = _bound(PROBE_S, deadline, f"resolving {source}")
+    try:
+        out = subprocess.run([client, "context", "inspect", name, "--format", TEMPLATE_CONTEXT],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env={"PATH": path_env, "DOCKER_CONFIG": store}, timeout=limit)
+    except subprocess.TimeoutExpired:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise Stopped(f"the whole-run deadline passed while resolving {source}") from None
+        raise Refused(f"cannot resolve {source}: no answer in {limit:.0f}s") from None
+    text = out.stdout.decode("utf-8", "replace")
+    if out.returncode != 0 or not text.endswith("\n") or text.count("\n") != 1:
+        raise Refused(f"cannot resolve {source}")
+    try:
+        host = json.loads(text)
+    except ValueError:
+        raise Refused(f"cannot resolve {source}") from None
+    if not isinstance(host, str) or not host:
+        raise Refused(f"cannot resolve {source}")
+    return host
+
+
+@dataclass(frozen=True)
+class EndpointInputs:
+    """Everything pin_docker_endpoint reads, carried as data (TXE-9394 E1)."""
+    docker_socket: str | None
+    docker_config_dir: str | None
+    docker_daemon_id_file: str | None
+    docker_client: str | None
+    inherited: Mapping[str, str]  # DOCKER_INHERITED, from the caller
+    deadline: float | None  # monotonic
+    path: str | None = None  # the caller's PATH, used only to find `docker` when docker_client is None
+    test_double: bool = False
+
+
+def endpoint_inputs(args, environ: Mapping[str, str]) -> EndpointInputs:
+    """The ONE adapter from parsed arguments and an environment to EndpointInputs."""
+    double = getattr(args, "docker_test_double", None)
+    return EndpointInputs(
+        docker_socket=args.docker_socket, docker_config_dir=args.docker_config_dir,
+        docker_daemon_id_file=args.docker_daemon_id_file,
+        docker_client=double if double is not None else args.docker_client,
+        inherited=MappingProxyType({k: environ[k] for k in DOCKER_INHERITED if k in environ}),
+        deadline=args.deadline_at, path=environ.get("PATH"), test_double=double is not None)
+
+
+def pin_docker_endpoint(inputs: EndpointInputs) -> "DockerEndpoint":
+    """The only resolver. Steps, each a refusal (Refused, exit 2) before any work directory, image
+    inspect or bind: client and socket; TLS variables; DOCKER_HOST with DOCKER_CONTEXT; every
+    supplied source agreeing on its own (fail closed, even a losing one); the provisioned store;
+    the daemon identity against the pinned id. A whole-run deadline passing is Stopped (exit 6)."""
+    return _pin(inputs, compare=True)
+
+
+def _pin(inputs: EndpointInputs, compare: bool) -> "DockerEndpoint":
+    """pin_docker_endpoint; compare=False (the install step only) skips the daemon id file."""
+    plat = _platform()
+    sock, policy = select_socket(inputs, plat)
+    client = check_client(inputs, policy, plat)
+    sock_st = check_socket(sock, policy)
+    ident = (sock_st.st_dev, sock_st.st_ino)
+    inherited = {k: v for k, v in inputs.inherited.items() if k in DOCKER_INHERITED and v}  # empty is unset
+    for k in DOCKER_TLS_VARS:
+        if k in inherited:
+            raise Refused(f"{k} is set: a TLS endpoint is never used; unset it")
+    if "DOCKER_HOST" in inherited and "DOCKER_CONTEXT" in inherited:
+        raise Refused("DOCKER_HOST and DOCKER_CONTEXT are both set: unset one")
+    path_env = f"{os.path.dirname(client)}:/usr/bin:/bin"
+    trace: list[dict] = []
+
+    def agree(source: str, value: str) -> None:
+        scheme, ok = host_agrees(value, sock, ident)
+        trace.append({"source": source, "set": True, "scheme": scheme, "agrees": ok})
+        if not ok:
+            raise Refused(f"{source} does not name the pinned socket {sock} (scheme {scheme})")
+
+    if "DOCKER_HOST" in inherited:
+        agree("DOCKER_HOST", inherited["DOCKER_HOST"])
+    if "DOCKER_CONFIG" in inherited:
+        store = inherited["DOCKER_CONFIG"]
+    elif "HOME" in inherited:
+        store = os.path.join(inherited["HOME"], ".docker")
+    else:
+        store = os.path.join(_account_home(), ".docker")
+    if "DOCKER_CONTEXT" in inherited:
+        agree("DOCKER_CONTEXT", _probe(client, path_env, store, inherited["DOCKER_CONTEXT"], "DOCKER_CONTEXT",
+                                       inputs.deadline))
+    current = read_store_config(store).get("currentContext")
+    if current:
+        source = "DOCKER_CONFIG currentContext" if "DOCKER_CONFIG" in inherited else "currentContext"
+        if not isinstance(current, str):
+            raise Refused(f"cannot resolve {source}")
+        agree(source, _probe(client, path_env, store, current, source, inputs.deadline))
+    opstore = check_store(inputs.docker_config_dir, policy)
+    pinned = read_daemon_id_file(inputs.docker_daemon_id_file, policy) if compare else None
+    ep = DockerEndpoint(client=client, socket=sock, ident=ident, sock_uid=sock_st.st_uid, store=opstore,
+                        guarantee=policy.kind != "test-double", trace=trace, deadline=inputs.deadline,
+                        policy=policy.kind)
+    daemon_id, _name = ep.daemon_identity()
+    if pinned is not None and daemon_id != pinned:
+        raise Refused(f"the daemon at {sock} is not the pinned daemon (its id differs from the daemon id file)")
+    return ep
+
+
+# ---- the typed results
+
+
+class Absent:
+    """The CLI's own no-such answer: exit 1 and NO_SUCH on stderr. Nothing else establishes absence."""
+    def __repr__(self) -> str:
+        return "Absent"
+
+
+ABSENT = Absent()
+
+
+@dataclass(frozen=True)
+class Running:
+    running: bool
+
+
+@dataclass(frozen=True)
+class Present:
+    name: str
+    owner: str | None
+
+
+@dataclass(frozen=True)
+class ImageConfig:
+    id: str
+    env: tuple[str, ...]
+    user: str
+    volumes: tuple[str, ...]
+
+
+def _json_fields(text: str, n: int, what: str) -> list:
+    if not text.endswith("\n") or text.count("\n") != 1:
+        raise Refused(f"cannot read {what}: not one line")
+    parts = text[:-1].split("\t")
+    if len(parts) != n:
+        raise Refused(f"cannot read {what}: {len(parts)} fields, not {n}")
+    out = []
+    for i, part in enumerate(parts):
+        try:
+            out.append(json.loads(part))
+        except ValueError:
+            raise Refused(f"cannot read {what}: field {i + 1} is not JSON") from None
+    return out
+
+
+def parse_image_config(text: str) -> ImageConfig:
+    """THE ImageConfig contract (DESIGN rev 4.2 §5), the one reader of TEMPLATE_IMAGE's output:
+    id a sha256 id (absent or null is invalid); env an array of NAME=value strings, null or absent
+    giving (); user a string of at most 256 printable characters, null or absent giving "";
+    volumes an object whose keys are kept sorted, null or absent giving (). Anything else raises
+    Refused naming the field, never its value."""
+    def bad(field_name: str) -> Refused:
+        return Refused(f"cannot read image config: {field_name}")
+    if not text.endswith("\n") or text.count("\n") != 1 or len(text[:-1].split("\t")) != 4:
+        raise bad("shape")
+    values = []
+    for name, part in zip(("id", "env", "user", "volumes"), text[:-1].split("\t")):
+        try:
+            values.append(json.loads(part))
+        except ValueError:
+            raise bad(name) from None
+    iid, env, user, volumes = values
+    if not isinstance(iid, str) or not IMAGE_ID.fullmatch(iid):
+        raise bad("id")
+    if env is None:
+        env = []
+    if not isinstance(env, list) or not all(isinstance(e, str) and "=" in e for e in env):
+        raise bad("env")
+    if user is None:
+        user = ""
+    if not isinstance(user, str) or len(user) > 256 or not user.isprintable():
+        raise bad("user")
+    if volumes is None:
+        volumes = {}
+    if not isinstance(volumes, dict):
+        raise bad("volumes")
+    return ImageConfig(iid, tuple(env), user, tuple(sorted(volumes)))
+
+
+def _stderr_absent(returncode: int, stderr: str) -> bool:
+    return returncode == 1 and bool(NO_SUCH.search(stderr))
+
+
+def parse_running(returncode: int, stdout: str, stderr: str) -> "Running | Absent":
+    if returncode != 0:
+        if _stderr_absent(returncode, stderr):
+            return ABSENT
+        raise Refused(f"docker inspect failed: {stderr.strip()[-200:]}")
+    (value,) = _json_fields(stdout, 1, "the container's running state")
+    if not isinstance(value, bool):
+        raise Refused("cannot read the container's running state")
+    return Running(value)
+
+
+def parse_owner(returncode: int, stdout: str, stderr: str) -> "Present | Absent":
+    if returncode != 0:
+        if _stderr_absent(returncode, stderr):
+            return ABSENT
+        raise Refused(f"docker inspect failed: {stderr.strip()[-200:]}")
+    name, owner = _json_fields(stdout, 2, "the container's name and owner")
+    if not isinstance(name, str) or not (owner is None or isinstance(owner, str)):
+        raise Refused("cannot read the container's name and owner")
+    return Present(name, owner)
+
+
+def parse_info(returncode: int, stdout: str, stderr: str) -> tuple[str, str]:
+    if returncode != 0:
+        raise Refused("cannot identify the daemon: docker info failed")
+    try:
+        did, name = _json_fields(stdout, 2, "the daemon")
+    except Refused:
+        raise Refused("cannot identify the daemon") from None
+    if not isinstance(did, str) or not DAEMON_ID.fullmatch(did) or not isinstance(name, str) \
+            or not 1 <= len(name) <= 255 or not name.isprintable():
+        raise Refused("cannot identify the daemon")
+    return did, name
+
+
+def parse_image(returncode: int, stdout: str, stderr: str) -> ImageConfig:
+    if returncode != 0:
+        raise Refused(f"cannot inspect the image ({stderr.strip()[-200:] or 'no reason given'}); this runner never pulls")
+    return parse_image_config(stdout)
+
+
+def _text(b) -> str:
+    return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else (b or "")
+
+
+# ---- sealed invocations
+
+
+class PreparedCall:
+    """One docker invocation built and sealed by the endpoint. Callers choose only how it runs:
+    bounded and captured (run) or as a Popen on their own streams, with start_new_session their
+    choice. No accessor exposes the argv, the environment or the client."""
+    __slots__ = ("_endpoint", "_argv")
+
+    def __init__(self, endpoint: "DockerEndpoint", argv: tuple[str, ...]):
+        self._endpoint = endpoint
+        self._argv = argv
+
+    def _exec(self, *, stdout, stderr, start_new_session: bool, env: Mapping[str, str] | None = None):
+        """THE docker execution point: the socket is re-checked first, every time."""
+        self._endpoint.recheck()
+        return subprocess.Popen(list(self._argv), stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                env=dict(self._endpoint._env if env is None else env),
+                                start_new_session=start_new_session)
+
+    def _run(self, timeout: float, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
+        proc = self._exec(stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=False, env=env)
+        try:
+            out, errb = proc.communicate(timeout=timeout)
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        return subprocess.CompletedProcess(["docker"], proc.returncode, _text(out), _text(errb))
+
+    def run(self, *, timeout: float) -> subprocess.CompletedProcess:
+        return self._run(timeout)
+
+    def popen(self, *, stdout, stderr, start_new_session: bool = False) -> subprocess.Popen:
+        return self._exec(stdout=stdout, stderr=stderr, start_new_session=start_new_session)
+
+
+class PreparedRead(PreparedCall):
+    """A PreparedCall whose output has a typed parser."""
+    __slots__ = ("_parser",)
+
+    def __init__(self, endpoint: "DockerEndpoint", argv: tuple[str, ...], parser):
+        super().__init__(endpoint, argv)
+        self._parser = parser
+
+    def run(self, *, timeout: float):
+        done = self._run(timeout)
+        return self._parser(done.returncode, done.stdout, done.stderr)
+
+    def parse(self, returncode: int, stdout, stderr):
+        """After a popen run under the caller's own custody: the bytes handed back, parsed."""
+        return self._parser(returncode, _text(stdout), _text(stderr))
+
+
+_PULL_PARENT: list[str] = []
+
+
+def _pull_parent() -> str:
+    """One 0700 per-process parent for the temporary pull stores, made when first needed."""
+    if not _PULL_PARENT:
+        _PULL_PARENT.append(tempfile.mkdtemp(prefix="mutate-sandboxed-pull-"))
+    return _PULL_PARENT[0]
+
+
+def _remove_store(store: str) -> None:
+    shutil.rmtree(store, ignore_errors=True)
+
+
+def _reap_and_remove(proc: subprocess.Popen, store: str, group: bool) -> None:
+    try:
+        if proc.poll() is None:
+            try:
+                if group:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+        proc.wait()
+    finally:
+        _remove_store(store)
+
+
+class PullProcess:
+    """A running pull and the temporary credential store it owns. The store is removed only after
+    the child has exited and been reaped: on wait(), terminate_and_reap(), the context manager's
+    exit, or (a dropped handle) the finalizer."""
+
+    def __init__(self, proc: subprocess.Popen, store: str, group: bool):
+        self._proc = proc
+        self._finalize = weakref.finalize(self, _reap_and_remove, proc, store, group)
+
+    @property
+    def pid(self) -> int:
+        return self._proc.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._proc.returncode
+
+    def poll(self) -> int | None:
+        code = self._proc.poll()
+        if code is not None:
+            self._finalize()
+        return code
+
+    def wait(self, timeout: float | None = None) -> int:
+        code = self._proc.wait(timeout)
+        self._finalize()
+        return code
+
+    def terminate_and_reap(self) -> int | None:
+        self._finalize()
+        return self._proc.returncode
+
+    def __enter__(self) -> "PullProcess":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._finalize()
+
+
+def read_auth_entry(auths_from: Path, host: str) -> dict | None:
+    """auths[host] from the caller's store, or None. A credsStore, or a credHelpers entry for host,
+    is refused: a helper is executable code. The value is never printed."""
+    data = read_store_config(str(auths_from))
+    if data.get("credsStore"):
+        raise Refused(f"{auths_from}/config.json names a credsStore; pull_image takes only an inline auth")
+    helpers = data.get("credHelpers") or {}
+    if not isinstance(helpers, dict) or host in helpers:
+        raise Refused(f"{auths_from}/config.json names a credential helper for {host}")
+    auths = data.get("auths") or {}
+    if not isinstance(auths, dict):
+        raise Refused(f"cannot read the auths in {auths_from}/config.json")
+    entry = auths.get(host)
+    if entry is not None and not isinstance(entry, dict):
+        raise Refused(f"cannot read the auth for {host} in {auths_from}/config.json")
+    return entry
+
+
+class PreparedPull:
+    """A single-use pull. No credential exists until it executes: the auth entry is read and the
+    temporary store written immediately before the spawn, and that execution owns the store."""
+
+    def __init__(self, endpoint: "DockerEndpoint", ref: str, host: str, auths_from: Path):
+        self._call = PreparedCall(endpoint, endpoint._argv("pull", ref))
+        self._endpoint = endpoint
+        self._host = host
+        self._auths_from = auths_from
+        self._used = False
+
+    def _claim(self) -> None:
+        if self._used:
+            raise Refused("a prepared pull runs once")
+        self._used = True
+
+    def _make_store(self) -> tuple[str, dict]:
+        entry = read_auth_entry(self._auths_from, self._host)
+        store = tempfile.mkdtemp(prefix="pull-", dir=_pull_parent())
+        try:
+            os.chmod(store, 0o700)
+            fd = os.open(os.path.join(store, "config.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"auths": {self._host: entry}} if entry is not None else {}, fh)
+        except BaseException:
+            _remove_store(store)
+            raise
+        self._endpoint._pull_auth_hosts.append(self._host if entry is not None else None)
+        env = dict(self._endpoint._env)
+        env["DOCKER_CONFIG"] = store
+        return store, env
+
+    def run(self, *, timeout: float) -> subprocess.CompletedProcess:
+        self._claim()
+        store, env = self._make_store()
+        try:
+            return self._call._run(timeout, env)
+        finally:
+            _remove_store(store)
+
+    def popen(self, *, stdout, stderr, start_new_session: bool = False) -> PullProcess:
+        self._claim()
+        store, env = self._make_store()
+        try:
+            proc = self._call._exec(stdout=stdout, stderr=stderr, start_new_session=start_new_session, env=env)
+        except BaseException:
+            _remove_store(store)
+            raise
+        return PullProcess(proc, store, start_new_session)
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """One sandboxed container. Every field is validated by the endpoint, not trusted."""
+    name: str
+    cidfile: Path
+    owner_token: str
+    network: str
+    pids: int
+    memory: str
+    cpus: str
+    user: tuple[int, int]
+    workdir: str
+    mounts: tuple[tuple[Path, str, bool], ...]
+    env: tuple[tuple[str, str], ...]
+    image: str
+    command: tuple[str, ...]
+
+
+def check_limits(network: str, pids: int, memory: str, cpus: str) -> None:
+    """The run limits' grammars, shared by the early argument check and run_container."""
+    if not NETWORK_NAME.fullmatch(network):
+        raise Refused(f"--network {network!r} is not a network name")
+    if not isinstance(pids, int) or not 1 <= pids <= 32768:
+        raise Refused(f"--pids {pids!r} is not between 1 and 32768")
+    if not MEMORY_LIMIT.fullmatch(memory):
+        raise Refused(f"--memory {memory!r} is not a size like 512m or 8g")
+    if not CPUS_LIMIT.fullmatch(cpus) or float(cpus) <= 0:
+        raise Refused(f"--cpus {cpus!r} is not a positive number like 2 or 1.5")
+
+
+def _operand(value: str, what: str) -> str:
+    if not isinstance(value, str) or not value or value.startswith("-"):
+        raise Refused(f"the {what} {value!r} is refused: empty or option-like")
+    return value
+
+
+class DockerEndpoint:
+    """The pinned endpoint, built only by pin_docker_endpoint. Every operation builds its whole argv
+    here, `[client, "--host", "unix://"+socket, <subcommand>, <generated options>, <operands>]`, and
+    returns it sealed."""
+
+    def __init__(self, *, client: str, socket: str, ident: tuple[int, int], sock_uid: int, store: str,
+                 guarantee: bool, trace: list[dict], deadline: float | None, policy: str):
+        self._client = client
+        self._socket = socket
+        self._ident = ident
+        self._sock_uid = sock_uid
+        self._store = store
+        self._guarantee = guarantee
+        self._trace = tuple(dict(t) for t in trace)
+        self._deadline = deadline
+        self._policy = policy
+        self._daemon: tuple[str, str] | None = None
+        self._pull_auth_hosts: list[str | None] = []
+        # HOME is the store itself: with DOCKER_CONFIG set the CLI reads nothing from HOME, and no
+        # caller value reaches the client.
+        self._env = MappingProxyType({"PATH": f"{os.path.dirname(client)}:/usr/bin:/bin", "HOME": store,
+                                      "LANG": "C", "DOCKER_CONFIG": store})
+
+    def _argv(self, *words: str) -> tuple[str, ...]:
+        return (self._client, "--host", "unix://" + self._socket, *words)
+
+    def recheck(self) -> None:
+        """Before every operational call, cleanup included: the socket is still the pinned inode.
+        This narrows the check-to-connect window; it does not close it (README)."""
+        try:
+            st = os.lstat(self._socket)
+        except OSError as e:
+            raise Refused(f"the pinned docker socket {self._socket} is gone: {e.strerror}") from None
+        if not stat.S_ISSOCK(st.st_mode) or (st.st_dev, st.st_ino) != self._ident:
+            raise Refused(f"the pinned docker socket {self._socket} was replaced since the pin")
+
+    def run_container(self, spec: RunSpec) -> PreparedCall:
+        if not CONTAINER_NAME.fullmatch(spec.name):
+            raise Refused(f"container name {spec.name!r} is outside its grammar")
+        if not OWNER_TOKEN.fullmatch(spec.owner_token):
+            raise Refused("the owner token is not 32 lowercase hex digits")
+        check_limits(spec.network, spec.pids, spec.memory, spec.cpus)
+        uid, gid = spec.user
+        if not all(isinstance(x, int) and x >= 0 for x in (uid, gid)):
+            raise Refused(f"user {spec.user!r} is not two non-negative integers")
+        if not WORKDIR_PATH.fullmatch(spec.workdir):
+            raise Refused(f"workdir {spec.workdir!r} is outside its grammar")
+        if not IMAGE_REF.fullmatch(spec.image or ""):
+            raise Refused(f"image {spec.image!r} is outside its grammar")
+        cidfile = str(spec.cidfile)
+        check_mount_field("cidfile", cidfile)
+        _operand(cidfile, "cidfile")
+        env = {}
+        for k, v in spec.env:
+            if not ENV_KEY.fullmatch(k) or k == "MUTATE_SANDBOXED":
+                raise Refused(f"env key {k!r} is refused")
+            if not isinstance(v, str) or "\n" in v or "\r" in v or "\0" in v:
+                raise Refused(f"env {k} has a value that cannot be passed")
+            env[k] = v
+        env["MUTATE_SANDBOXED"] = "1"
+        words = ["run", "--rm", "--pull", "never", "--log-driver", "none", "--name", spec.name,
+                 "--cidfile", cidfile, "--label", f"{OWNER_LABEL}={spec.owner_token}", "--network", spec.network,
+                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(spec.pids),
+                 "--memory", spec.memory, "--cpus", spec.cpus,
+                 "--read-only", "--tmpfs", "/tmp:rw,size=256m", "--user", f"{uid}:{gid}",
+                 "--workdir", spec.workdir, "--entrypoint", ""]
+        for src, dst, ro in spec.mounts:
+            source = str(real(src))
+            check_mount_field("mount source", source)
+            check_mount_field("mount target", dst)
+            if not dst.startswith("/"):
+                raise Refused(f"mount target {dst!r} is not absolute")
+            words += ["--mount", f"type=bind,source={source},target={dst}" + (",readonly" if ro else "")]
+        for k in sorted(env):
+            words += ["--env", f"{k}={env[k]}"]
+        if not all(isinstance(c, str) for c in spec.command):
+            raise Refused("the command must be strings")
+        return PreparedCall(self, self._argv(*words, spec.image, *spec.command))
+
+    def inspect_running(self, target: str) -> PreparedRead:
+        return PreparedRead(self, self._argv("inspect", "--format", TEMPLATE_RUNNING,
+                                             _operand(target, "container")), parse_running)
+
+    def inspect_owner(self, target: str) -> PreparedRead:
+        return PreparedRead(self, self._argv("inspect", "--format", TEMPLATE_OWNER,
+                                             _operand(target, "container")), parse_owner)
+
+    def rm_force(self, target: str) -> PreparedCall:
+        return PreparedCall(self, self._argv("rm", "-f", _operand(target, "container")))
+
+    def image_config(self, image: str) -> PreparedRead:
+        if not IMAGE_REF.fullmatch(image or ""):
+            raise Refused(f"image {image!r} is outside its grammar")
+        return PreparedRead(self, self._argv("image", "inspect", "--format", TEMPLATE_IMAGE, image), parse_image)
+
+    def pull_image(self, ref: str, auths_from: Path) -> PreparedPull:
+        """txe's trusted --pull prep step (TXE-9406 F4). The runner itself never pulls."""
+        m = DIGEST_REF.fullmatch(ref or "")
+        if not m:
+            raise Refused(f"pull_image needs a reference pinned by digest (name@sha256:<64 hex>), not {ref!r}")
+        first = m["name"].split("/", 1)[0]
+        host = first if "/" in m["name"] and ("." in first or ":" in first or first == "localhost") \
+            else "https://index.docker.io/v1/"
+        return PreparedPull(self, ref, host, Path(auths_from))
+
+    def daemon_identity(self) -> tuple[str, str]:
+        """(id, name), read once through the provisioned empty store, bounded at INFO_S."""
+        if self._daemon is None:
+            read = PreparedRead(self, self._argv("info", "--format", TEMPLATE_INFO), parse_info)
+            limit = _bound(INFO_S, self._deadline, "identifying the daemon")
+            try:
+                self._daemon = read.run(timeout=limit)
+            except subprocess.TimeoutExpired:
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    raise Stopped("the whole-run deadline passed while identifying the daemon") from None
+                raise Refused(f"cannot identify the daemon: no answer in {limit:.0f}s") from None
+        return self._daemon
+
+    def store_empty(self) -> bool:
+        try:
+            return not os.listdir(self._store)
+        except OSError:
+            return False
+
+    def report(self) -> dict:
+        st = {"path": self._socket, "dev": self._ident[0], "ino": self._ident[1], "uid": self._sock_uid}
+        daemon = {"id": self._daemon[0], "name": self._daemon[1]} if self._daemon else None
+        out = {"guarantee": self._guarantee, "policy": self._policy, "endpoint": "unix://" + self._socket,
+               "socket": st, "client": self._client, "daemon": daemon, "trace": [dict(t) for t in self._trace],
+               "config": "empty" if self.store_empty() else "changed"}
+        if self._pull_auth_hosts:
+            out["pull_auth_hosts"] = [h for h in self._pull_auth_hosts if h]
+        return out
+
+
+def provision_docker_state(inputs: EndpointInputs) -> str:
+    """The install step (run under its own START): create the empty 0500 operational store when it
+    is absent, validate it by the same checks as every run (refusing, never repairing, an existing
+    one), read the daemon id once through it, and write the 0400 daemon id file, refusing to
+    overwrite one that exists (a re-pin is its own reviewed step)."""
+    store, id_file = inputs.docker_config_dir, inputs.docker_daemon_id_file
+    if store is None or id_file is None:
+        raise Refused("--provision-docker-state needs --docker-config-dir and --docker-daemon-id-file")
+    if os.path.lexists(id_file):
+        raise Refused(f"the daemon id file {id_file} exists; a re-pin is its own reviewed step")
+    if not os.path.lexists(store):
+        os.mkdir(store, 0o500)
+        os.chmod(store, 0o500)
+    _sock, policy = select_socket(inputs, _platform())
+    check_store(store, policy)  # an existing store is validated first, and refused rather than repaired
+    ep = _pin(inputs, compare=False)
+    did, _name = ep.daemon_identity()
+    check_namespace(id_file, "daemon id file", Policy("test-double" if inputs.test_double else "mac"))
+    fd = os.open(id_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o400)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(did + "\n")
+    os.chmod(id_file, 0o400)
+    return did
 
 
 @dataclass
@@ -1056,13 +2047,13 @@ class Result:
 
 
 class Runner:
-    def __init__(self, args, watch: Watch, forbidden: dict[str, Path], work: WorkDir, docker: str,
+    def __init__(self, args, watch: Watch, forbidden: dict[str, Path], work: WorkDir, endpoint: DockerEndpoint,
                  live_targets: list[Mutant]):
         self.args = args
         self.watch = watch
         self.forbidden = forbidden
         self.work = work
-        self.docker = docker
+        self.endpoint = endpoint
         self.seq = 0
         # The budgets under --deadline, none ever extended (TXE-8053; the sum is at EMERGENCY_CLEANUP_S):
         # - the COMMAND budget: every run ends by `deadline` (hard_end - reserve), each at most --timeout;
@@ -1143,20 +2134,18 @@ class Runner:
             self.pending[name] = cidfile
             raise Stopped(f"the whole-run deadline passed before checking that {result.name} stopped")
         try:
-            probe = subprocess.run([self.docker, "inspect", "--format", "{{.State.Running}}", target],
-                                   capture_output=True, text=True, env=self.docker_env(), timeout=limit)
+            probe = self.endpoint.inspect_running(target).run(timeout=limit)
         except subprocess.TimeoutExpired as e:
             self.pending[name] = cidfile
             raise Stopped(f"docker did not say inside the deadline whether {result.name} stopped") from e
-        if probe.returncode == 0:
-            if probe.stdout.strip() != "false":
-                self.pending[name] = cidfile  # the finalizer removes it, ownership-checked
-                raise Refused(f"the container of {result.name} ({target}) is still running; "
-                              "the host will not read its files")
-        elif not NO_SUCH.search(probe.stderr):
+        except Refused as e:
             self.pending[name] = cidfile
             raise Refused(f"cannot establish that the container of {result.name} ({target}) has stopped "
-                          f"({probe.stderr.strip()[-200:]}); the host will not read its files")
+                          f"({e}); the host will not read its files") from e
+        if probe is not ABSENT and probe.running:
+            self.pending[name] = cidfile  # the finalizer removes it, ownership-checked
+            raise Refused(f"the container of {result.name} ({target}) is still running; "
+                          "the host will not read its files")
 
     def discard(self, result: "Result") -> None:
         """A finished run's directory goes once its result is recorded (its log, outside it, stays),
@@ -1183,9 +2172,8 @@ class Runner:
         end = self.cleanup_end if emergency else self.hard_end
         for name, cidfile in list(self.pending.items()):
             try:
-                outcome = remove_owned_container(self.docker, cidfile, name, self.work.token,
-                                                 self.docker_env(), end)
-            except (OSError, subprocess.TimeoutExpired) as e:
+                outcome = remove_owned_container(self.endpoint, cidfile, name, self.work.token, end)
+            except (OSError, subprocess.TimeoutExpired, Refused) as e:
                 outcome = f"{name}: cleanup error {e}"
             self.cleanup_log.append(outcome)
             if outcome.endswith(": removed") or outcome.endswith(": absent"):
@@ -1253,8 +2241,8 @@ class Runner:
             clone_dir(warm, sb / "gocache", self.deadline)
         return d
 
-    def docker_argv(self, d: Path, name: str, cidfile: Path, command: list[str] | None = None,
-                    network: str | None = None) -> list[str]:
+    def run_spec(self, d: Path, name: str, cidfile: Path, command: list[str] | None = None,
+                 network: str | None = None) -> RunSpec:
         """The container for one run. `command` and `network` are given only for the node seed's
         install (TXE-8348); every other run takes the caller's command and --network."""
         mounts: list[tuple[Path, str, bool]] = [(d, "/work", False)]
@@ -1277,7 +2265,7 @@ class Runner:
             "GOFLAGS": "-modcacherw -count=1",
             "GOTOOLCHAIN": "local",
             "GOENV": "off",
-            "MUTATE_SANDBOXED": "1",
+            # MUTATE_SANDBOXED=1 is emitted by the endpoint itself (run_container).
             # Docker adds proxy settings from the client's config.json to every container unless
             # the command line sets them; set each to empty, so no proxy URL (or credential in
             # one) reaches sandboxed code.
@@ -1291,23 +2279,16 @@ class Runner:
             # git skips its optional index refresh, which would try .git/index.lock on a read-only
             # view; a command that needs a lock fails on the read-only mount instead of half-writing.
             env["GIT_OPTIONAL_LOCKS"] = "0"
-        # --log-driver none: Docker keeps no second, unbounded copy of the output on its data root;
-        # the attached stream the runner captures (and bounds) is unaffected.
-        argv = [self.docker, "run", "--rm", "--pull", "never", "--log-driver", "none", "--name", name,
-                "--cidfile", str(cidfile),
-                "--label", f"{OWNER_LABEL}={self.work.token}", "--network", network or self.args.network,
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(self.args.pids),
-                "--memory", self.args.memory, "--cpus", self.args.cpus,
-                "--read-only", "--tmpfs", "/tmp:rw,size=256m", "--user", f"{os.getuid()}:{os.getgid()}",
-                "--workdir", "/work/src", "--entrypoint", ""]
-        for src, dst, ro in mounts:
-            argv += ["--mount", f"type=bind,source={real(src)},target={dst}" + (",readonly" if ro else "")]
-        for k in sorted(env):
-            argv += ["--env", f"{k}={env[k]}"]
-        # Node runs launch by the immutable id resolved once at the start (resolve_image_id), the id the
+        # The endpoint emits the literal flags (--log-driver none: Docker keeps no second, unbounded
+        # copy of the output on its data root; the attached stream the runner captures is unaffected).
+        # Node runs launch by the immutable id read once at the start (the image check), the id the
         # seed records and is checked against: a tag retargeted mid-run cannot swap the image.
         image = self.args.image_id if self.node and getattr(self.args, "image_id", None) else self.args.image
-        return argv + [image, *(self.args.command if command is None else command)]
+        return RunSpec(name=name, cidfile=cidfile, owner_token=self.work.token, network=network or self.args.network,
+                       pids=self.args.pids, memory=self.args.memory, cpus=self.args.cpus,
+                       user=(os.getuid(), os.getgid()), workdir="/work/src", mounts=tuple(mounts),
+                       env=tuple(sorted(env.items())), image=image,
+                       command=tuple(self.args.command if command is None else command))
 
     def run(self, label: str, pristine: Path, mutant: Mutant | None, inputs: dict[str, str] | None = None,
             command: list[str] | None = None, network: str | None = None) -> Result:
@@ -1320,7 +2301,7 @@ class Runner:
         # Outside every mount: sandboxed code cannot rewrite which container cleanup removes.
         cidfile = self.work.path / "cids" / f"{self.seq:03d}.cid"
         cidfile.parent.mkdir(exist_ok=True)
-        argv = self.docker_argv(d, name, cidfile, command, network)
+        call = self.endpoint.run_container(self.run_spec(d, name, cidfile, command, network))
         limit = self.remaining(label)
         # Outside every mount: sandboxed code cannot truncate or replace its own output log.
         log_path = self.work.path / "logs" / f"{self.seq:03d}.log"
@@ -1337,8 +2318,7 @@ class Runner:
         self.overrun = None
         with open(log_path, "wb") as log, open(self.err_path or os.devnull, "wb") as errf:
             self.err_log = errf if self.err_path else None
-            proc = subprocess.Popen(argv, stdout=log, stderr=errf if self.err_path else subprocess.STDOUT,
-                                    env=self.docker_env())
+            proc = call.popen(stdout=log, stderr=errf if self.err_path else subprocess.STDOUT)
             try:
                 code = self.watch_run(proc, d, log, start, limit)
             except BaseException:
@@ -1383,9 +2363,6 @@ class Runner:
             else:
                 outcome = "FAILED" if mutant is None else "KILLED"
         return Result(label, outcome, code, round(secs, 2), str(log_path), output_tail(log_path), str(d))
-
-    def docker_env(self) -> dict[str, str]:
-        return docker_client_env()
 
     def over_output(self, log) -> str | None:
         size = os.fstat(log.fileno()).st_size
@@ -2051,21 +3028,20 @@ def project_dirs(inputs: dict[str, str]) -> list[str]:
     return sorted({os.path.dirname(rel) or "." for rel in inputs if Path(rel).name == "package.json"})
 
 
-def resolve_image_id(args) -> str:
-    """The local image's immutable id: a node seed is bound to the image it was built with (its
-    platform, libc and node decide which native packages pnpm installs)."""
+def inspect_image(args, endpoint: DockerEndpoint) -> ImageConfig:
+    """One typed read of the local image (parse_image_config): its immutable id, which a node seed
+    is bound to (its platform, libc and node decide which native packages pnpm installs), and its
+    declared volumes, from the SAME read, so a tag retargeted between two reads cannot pair one
+    image's id with another's volumes."""
     left = args.deadline_at - time.monotonic() if args.deadline_at else 60.0
     if left <= 0:
-        raise Stopped("the whole-run deadline passed before the image id was read")
+        raise Stopped(f"the whole-run deadline ({args.deadline}s) passed before the image check")
     try:
-        out = subprocess.run([args.docker, "image", "inspect", "--format", "{{.Id}}", args.image],
-                             capture_output=True, text=True, env=docker_client_env(), timeout=min(left, 60.0))
+        return endpoint.image_config(args.image).run(timeout=min(left, 60.0))
     except subprocess.TimeoutExpired as e:
-        raise Stopped("docker image inspect took too long") from e
-    iid = out.stdout.strip()
-    if out.returncode != 0 or not re.fullmatch(r"sha256:[0-9a-f]{64}", iid):
-        raise Refused(f"cannot read the id of image {args.image}: {out.stderr.strip()[-200:] or iid!r}")
-    return iid
+        raise Stopped(f"docker image inspect took longer than {min(left, 60.0):.0f}s") from e
+    except Refused as e:
+        raise Refused(f"image {args.image}: {e}") from None
 
 
 # ---------------------------------------------------------------- writing the seed (TXE-8385)
@@ -2523,7 +3499,8 @@ def apply_node_seed(args, pristine: Path, deadline: float | None) -> dict:
 
 
 def parse(argv: list[str]):
-    p = argparse.ArgumentParser(description="Run mutation tests in a sandbox that cannot reach shared host state.")
+    p = argparse.ArgumentParser(description="Run mutation tests in a sandbox that cannot reach shared host state.",
+                                allow_abbrev=False)
     p.add_argument("--mutants", type=Path, help="the mutant list; required unless --diagnostic")
     p.add_argument("--diagnostic", action="store_true",
                    help="one run of the unmutated tree, no mutants: its raw stdout, stderr and exit status are "
@@ -2595,7 +3572,24 @@ def parse(argv: list[str]):
                    help="run a tree with a root package.json or pnpm-lock.yaml without a seed (no node_modules)")
     p.add_argument("--keep", action="store_true", help="keep the work directory")
     p.add_argument("--report", type=Path, help="also write the JSON report here")
-    p.add_argument("--docker", default="docker")
+    # TXE-9403: the Docker endpoint. Absence of the socket, store and id file is refused by
+    # pin_docker_endpoint, never by argparse (txe's CI entry calls parse with a fixed argv).
+    p.add_argument("--docker-client", metavar="ABS",
+                   help="the docker client, an absolute path; its realpath must be a trusted client (default: "
+                        "docker on PATH, checked the same way)")
+    p.add_argument("--docker-socket", metavar="PATH",
+                   help="the enrolled local socket, by its canonical path (macOS default: OrbStack's under the "
+                        "account home; Linux: no default)")
+    p.add_argument("--docker-config-dir", metavar="DIR",
+                   help="the empty DOCKER_CONFIG provisioned at install (mode 0500 or 0700); required")
+    p.add_argument("--docker-daemon-id-file", metavar="FILE",
+                   help="the daemon id pinned at install (mode 0400 or 0600); required on macOS")
+    p.add_argument("--docker-test-double", metavar="PATH",
+                   help="tests only: a stand-in client; client and socket allowlists are waived and the run "
+                        "records no endpoint guarantee. The pinned launcher refuses it")
+    p.add_argument("--provision-docker-state", action="store_true",
+                   help="the install step: create (or validate) the empty --docker-config-dir, read the daemon "
+                        "id through it and write --docker-daemon-id-file; runs nothing else")
     p.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args(argv)
     if args.command[:1] == ["--"]:
@@ -2603,6 +3597,12 @@ def parse(argv: list[str]):
     # The deadline clock starts here, before any preflight, so it bounds the whole run.
     args.deadline_at = time.monotonic() + args.deadline if args.deadline else None
     args.tree = real(args.tree)
+    if args.docker_test_double is not None and args.docker_client is not None:
+        p.error("--docker-test-double and --docker-client exclude each other")
+    if args.provision_docker_state:
+        if args.command or args.mutants or args.diagnostic or args.ro_mount or args.image or args.ro_manifest:
+            p.error("--provision-docker-state takes only the --docker-* options")
+        return args
     if args.ro_manifest is not None:
         if args.command or args.mutants or args.diagnostic or args.ro_mount or args.image:
             p.error("--ro-manifest DIR prints a manifest digest and takes no run options")
@@ -2839,9 +3839,19 @@ def main(argv: list[str]) -> int:
                 err(f"mutate-sandboxed: the digest could not be written: {(STREAM_ERRORS + BROKEN_STREAMS)[-1]}")
                 return EXIT_FINDINGS
             return EXIT_OK
+        if args.provision_docker_state:
+            out(f"daemon id written: {provision_docker_state(endpoint_inputs(args, os.environ))}")
+            return EXIT_OK
         mutants = [] if args.diagnostic or args.node_seed_build is not None else load_mutants(args.mutants, args.tree)
         ro_mounts = parse_ro_mounts(args.ro_mount)
         modcache, gocache, gopath, go_facts = resolve_shared(args)
+        check_limits(args.network, args.pids, args.memory, args.cpus)
+        if args.node_seed_build is not None:
+            check_limits(args.node_seed_network, args.pids, args.memory, args.cpus)
+        # TXE-9403: the endpoint is pinned before any work directory, image inspect or bind.
+        endpoint = pin_docker_endpoint(endpoint_inputs(args, os.environ))
+        if args.docker_test_double is not None:
+            err("TEST DOUBLE: no endpoint guarantee")
     except Refused as e:
         err(f"mutate-sandboxed: refused: {e}")
         return EXIT_REFUSED
@@ -2850,7 +3860,8 @@ def main(argv: list[str]) -> int:
         return EXIT_STOPPED
     home = real(os.environ.get("HOME") or Path.home())
     forbidden = {"shared GOMODCACHE": modcache, "shared GOCACHE": gocache, "GOPATH": gopath, "HOME": home,
-                 "live tree": args.tree, "docker socket": Path("/var/run/docker.sock")}
+                 "live tree": args.tree, "docker socket": Path("/var/run/docker.sock"),
+                 "pinned docker socket": Path(endpoint.report()["socket"]["path"])}
     watch = Watch({"GOMODCACHE": modcache, "GOMODCACHE/cache/download": modcache / "cache" / "download",
                    "GOCACHE": gocache, "GOPATH": gopath, "HOME": home, "live tree": args.tree},
                   children={"GOMODCACHE": modcache, "GOMODCACHE/cache/download": modcache / "cache" / "download",
@@ -2859,7 +3870,8 @@ def main(argv: list[str]) -> int:
         if (root / SENTINEL).exists():
             watch.files[f"{name}/{SENTINEL}"] = root / SENTINEL
     report: dict = {"tree": str(args.tree), "image": args.image, "seeded": not args.no_seed,
-                    "watched": {k: str(v) for k, v in watch.dirs.items()}, "results": []}
+                    "watched": {k: str(v) for k, v in watch.dirs.items()}, "results": [],
+                    "docker_endpoint": endpoint.report()}
     if args.diagnostic:
         report.update(mode="diagnostic", gate="never")
     if args.node_seed_build is not None:
@@ -2879,29 +3891,16 @@ def main(argv: list[str]) -> int:
         for m in ro_mounts:  # refused before anything is created or run
             check_ro_source(m, forbidden, ro_limits(args), args.deadline_at)
         check_node_mode(args, forbidden)  # TXE-8348: before any docker call
-        args.image_id = None
-        if args.node_seed is not None or args.node_seed_build is not None:
-            # Node runs launch by the immutable id, so the id is resolved FIRST and the volume check
-            # reads that same image: a tag retargeted between two inspections cannot admit another
-            # image's volumes (root's review of b51ba7c9).
-            args.image_id = resolve_image_id(args)
-        left = args.deadline_at - time.monotonic() if args.deadline_at else 60.0
-        if left <= 0:
-            raise Stopped(f"the whole-run deadline ({args.deadline}s) passed before the image check")
-        try:
-            inspected = subprocess.run([args.docker, "image", "inspect", "--format", "{{json .Config.Volumes}}",
-                                        args.image_id or args.image], capture_output=True, text=True,
-                                       env=docker_client_env(), timeout=min(left, 60.0))
-        except subprocess.TimeoutExpired as e:
-            raise Stopped(f"docker image inspect took longer than {min(left, 60.0):.0f}s") from e
-        if inspected.returncode != 0:
-            raise Refused(f"image {args.image} is not present locally (or {args.docker} cannot reach a daemon); "
-                          "this runner never pulls")
-        refuse_declared_volumes(args.image_id or args.image, inspected.stdout)
+        # One typed read gives the immutable id and the declared volumes of the SAME image: a tag
+        # retargeted between two inspections cannot admit another image's volumes (root's review of
+        # b51ba7c9). Node runs launch by that id.
+        image = inspect_image(args, endpoint)
+        args.image_id = image.id if args.node_seed is not None or args.node_seed_build is not None else None
+        refuse_declared_volumes(args.image_id or args.image, image.volumes)
         work = WorkDir(args.workdir_root)
         report["workdir"] = str(work.path)
         check_workdir(work.path, {k: v for k, v in forbidden.items() if k != "HOME"})
-        runner = Runner(args, watch, forbidden, work, args.docker, mutants)  # reads live targets first
+        runner = Runner(args, watch, forbidden, work, endpoint, mutants)  # reads live targets first
         pristine = work.path / "pristine"
         runner.room("copying the tree", (args.tree,), tuple(args.exclude))
         copy_tree(args.tree, pristine, tuple(args.exclude), runner.deadline)
@@ -2958,6 +3957,13 @@ def main(argv: list[str]) -> int:
             report["container_cleanup"] = runner.cleanup_log
             for line in runner.cleanup_log:
                 err(f"mutate-sandboxed: container {line}")
+        if not endpoint.store_empty():  # the provisioned DOCKER_CONFIG must stay empty (TXE-9403)
+            report["docker_config_changed"] = True
+            err("mutate-sandboxed: the provisioned docker config dir is no longer empty")
+            if code in (EXIT_OK, EXIT_DIAGNOSTIC):
+                code = EXIT_FINDINGS
+            args.keep = True
+        report["docker_endpoint"] = endpoint.report()
         # Every exit path, a stop by the deadline or a signal included, ends with the host check
         # against the state read at the start: a boundary failure is never reported as exit 6.
         if code != EXIT_SHARED_CHANGED:

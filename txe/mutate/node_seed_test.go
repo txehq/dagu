@@ -154,11 +154,11 @@ func (f nodeFixture) launch(t *testing.T, interp []string, args ...string) outco
 	t.Helper()
 	report := filepath.Join(f.root, "report.json")
 	_ = os.Remove(report)
-	all := append(append(interp, "--tree", f.tree,
+	all := append(append(append(interp, "--tree", f.tree,
 		"--shared-modcache", f.modcache, "--shared-gocache", f.gocache, "--workdir-root", f.workRoot,
-		"--docker", f.docker, "--report", report, "--timeout", "60"), args...)
+		"--report", report, "--timeout", "60"), dockerFlags(t, f.docker)...), args...)
 	cmd := exec.Command(python(t), all...)
-	cmd.Env = append(os.Environ(), "MUTATE_TEST_CANARY=host-only-value")
+	cmd.Env = append(runnerEnv(t, f.docker), "MUTATE_TEST_CANARY=host-only-value")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -242,8 +242,7 @@ func TestNodeTreeWithoutSeedRefused(t *testing.T) {
 			require.Equal(t, 2, o.code, o.stdout+o.stderr)
 			assert.Contains(t, o.stderr, "is a JavaScript workspace (package.json at its root) and no --node-seed was given")
 			assert.Contains(t, o.stderr, "--node-seed-build DIR")
-			_, err := os.Stat(f.log)
-			assert.True(t, os.IsNotExist(err), "no docker call at all, not even the image check")
+			assert.True(t, onlyIdentityRead(t, f.log), "no docker call but the endpoint's identity read, not even the image check")
 		})
 	}
 	t.Run("a lockfile alone marks the tree", func(t *testing.T) {
@@ -422,9 +421,9 @@ func dockerInspects(t *testing.T, log string) [][]string {
 
 // The volume check reads the image the run launches (root's review of b51ba7c9). The fake tag
 // names image A until its first inspection and image B, which declares a volume, from then on.
-// The runner resolves the tag's id first and checks that id's volumes, so A is checked and A is
-// launched; checking the tag first would have read A's volumes and then launched B. Once the tag
-// names B, B's volume is refused.
+// Since TXE-9403 one typed read gives the id and the volumes of the SAME image, so A is checked
+// and A is launched; two reads could have paired A's volumes with B. Once the tag names B, B's
+// volume is refused.
 func TestNodeVolumeCheckReadsTheResolvedImage(t *testing.T) {
 	f := newNodeFixture(t)
 	require.NoError(t, os.WriteFile(f.log+".voltag", []byte("node-image"), 0o644))
@@ -432,10 +431,10 @@ func TestNodeVolumeCheckReadsTheResolvedImage(t *testing.T) {
 	o := f.build(t, filepath.Join(f.root, "seed"))
 	require.Equal(t, 0, o.code, o.stdout+o.stderr)
 	inspects := dockerInspects(t, f.log)
-	require.Len(t, inspects, 2)
-	assert.Equal(t, []string{"image", "inspect", "--format", "{{.Id}}", "node-image"}, inspects[0], "the id first")
-	assert.Equal(t, []string{"image", "inspect", "--format", "{{json .Config.Volumes}}", imageA}, inspects[1],
-		"then the volumes of that id, not of the tag, which has moved")
+	require.Len(t, inspects, 1, "one read: the id and the volumes together")
+	assert.Equal(t, []string{"image", "inspect", "--format",
+		`{{json .Id}}	{{json (index .Config "Env")}}	{{json (index .Config "User")}}	{{json (index .Config "Volumes")}}`,
+		"node-image"}, inspects[0])
 	for _, argv := range dockerRuns(t, f.log) {
 		assert.Contains(t, argv, imageA)
 		assert.NotContains(t, argv, imageB)
@@ -518,8 +517,7 @@ except ms.Refused as e:
 	o := f.build(t, filepath.Join(dirs["other-writable"], "seed"))
 	require.Equal(t, 2, o.code, o.stdout+o.stderr)
 	assert.Contains(t, o.stderr, "put the seed in a directory only you (or root) can write, all the way up")
-	_, err = os.Stat(f.log)
-	assert.True(t, os.IsNotExist(err), "refused before any docker call")
+	assert.True(t, onlyIdentityRead(t, f.log), "refused before any docker call but the endpoint's identity read")
 }
 
 // The seed directory is private from the moment it exists (root's review of 1ad1243e): it is made
@@ -1437,11 +1435,10 @@ func TestNodeSeedBuildRefusals(t *testing.T) {
 			require.Equal(t, 2, o.code, o.stdout+o.stderr)
 			assert.Contains(t, o.stderr, c.want)
 			assert.NoFileExists(t, filepath.Join(seed, "seed.json"), "no seed is written")
-			_, err := os.Stat(f.log)
 			if c.ran {
 				assert.Len(t, dockerRuns(t, f.log), 1)
 			} else {
-				assert.True(t, os.IsNotExist(err), "refused before any docker call")
+				assert.True(t, onlyIdentityRead(t, f.log), "refused before any docker call but the endpoint's identity read")
 			}
 		})
 	}

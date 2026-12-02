@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A docker stand-in for a sandbox boundary that failed (TXE-7549, step 2 only).
 
-It answers `version` and `image inspect`, and for `run` executes the command directly with the
+It answers `info`, `inspect` and `image inspect` (each after the runner's `--host` pair), and for `run` executes the command directly with the
 CALLER's Go settings (the fake host's, from /fakehost/caller-env.json, since the runner gives its
 docker client only a minimal environment), ignoring every --env, mount and limit: the mutant then
 sees the fake host's GOMODCACHE, exactly as the incident's mutant saw the real one. It exists to
@@ -29,6 +29,8 @@ def parse_run(args: list[str]) -> tuple[str, list[str]]:
     """For `run <options> <image> <command...>`: the source of the /work mount and the command.
     An option it does not know is an error, never skipped, so a new runner flag cannot silently
     shift the image and command."""
+    if args[:1] == ["--host"]:
+        args = args[2:]
     if args[:1] != ["run"]:
         raise ValueError("not a run")
     i, work = 1, None
@@ -44,20 +46,30 @@ def parse_run(args: list[str]) -> tuple[str, list[str]]:
     return work, args[i + 1:]
 
 
+DAEMON_ID = "LEAKY:OUTER:DAEMON"  # negative-in-outer.sh pins this id in its daemon id file
+
+
 def main(args: list[str]) -> int:
     if not os.path.exists("/.dockerenv"):
         print("leaky-docker: refused: only inside the outer container", file=sys.stderr)
         return 2
+    # The runner pins every call: `--host unix://<socket>` comes first (TXE-9403).
+    if args[:1] == ["--host"]:
+        args = args[2:]
+    if args[:1] == ["info"]:
+        print(json.dumps(DAEMON_ID) + "\t" + json.dumps("leaky-outer"))
+        return 0
     if args[:1] == ["inspect"]:
         # Its runs complete synchronously, so a recorded container is never still running: answer
         # the runner's stopped-state check, and report no container to any other inspection.
-        if "{{.State.Running}}" in args:
+        if "{{json .State.Running}}" in args:
             print("false")
             return 0
         print("Error: No such object: " + args[-1], file=sys.stderr)
         return 1
     if args[:2] == ["image", "inspect"]:
-        print("null")  # declares no volumes
+        # The typed image read: id, Env, User, Volumes (null: declares no volumes).
+        print("\t".join([json.dumps("sha256:" + "0" * 64), "null", "null", "null"]))
         return 0
     if args[:1] != ["run"]:
         return 0
