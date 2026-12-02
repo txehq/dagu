@@ -1,9 +1,11 @@
 # TXE-9581 design: non-discriminating kills and retained evidence
 
-Status: revision 4, for review. Nothing here is implemented, activated or pinned.
-- Revision 2 answered root's five conditions and the first Codex design review (P1 FIFO, P2
-  lifecycle tests).
-- Revision 4 answers the third Codex review:
+Status: revision 5, for review. Nothing here is implemented, activated or pinned.
+- Revision 5 answers the fourth Codex review: `--outcomes-adapter unittest|pytest` is required
+  and anything else is refused before execution (new test TestOutcomesAdapterMustBeSupported),
+  and the note states subtest aggregation, pytest node ids and the explicit failure of
+  out-of-bounds ids.
+- Revision 4 answered the third Codex review:
   - the id granularity and discovery adapters (unittest and pytest only), with Go structured
     outcomes declared unsupported in this ticket;
   - `noDockerRun` handles an empty log explicitly;
@@ -15,6 +17,8 @@ Status: revision 4, for review. Nothing here is implemented, activated or pinned
   - the reserved row's wording;
   - skipped ids are reported;
   - the fixture-boundary wording.
+- Revision 2 answered root's five conditions and the first Codex design review (P1 FIFO, P2
+  lifecycle tests).
 - Root accepted the direction: default kill exits `{1}`, bounded retention of flagged runs, and
   opt-in structured outcomes with the exit-only limit stated.
 
@@ -112,13 +116,31 @@ that for an exception from harness code, such as a fixture, an injector or a rea
 - **The id granularity is the reporter's, and discovery must produce exactly that granularity.**
   The ids in `--expect-tests` and in the outcomes file are the same strings, one per test the
   reporter reports.
+- **The adapter is declared and enforced (Codex r4, P2).** `--outcomes` requires
+  `--outcomes-adapter unittest|pytest`. The runner refuses with exit 2, before any docker run:
+  - an undeclared adapter: "--outcomes needs --outcomes-adapter (unittest or pytest)";
+  - any other value, compared exactly and case-sensitively (`go`, an empty string, `Unittest`):
+    "--outcomes-adapter X is not supported (unittest or pytest)";
+  - `--outcomes-adapter` without `--outcomes`: "--outcomes-adapter needs --outcomes".
+  There is no autodetection from the command. The declared adapter is recorded in
+  `report["outcomes_adapter"]` and on the summary line. It is a declaration the campaign author
+  makes, like `--expect-tests`: the runner cannot check that the harness really uses that
+  reporter. What it removes is the silent path, in which an unsupported reporter (for example
+  one that reports top-level ids on success and subtest ids on failure) passes baseline equality
+  and then yields wrong findings, without anyone having claimed a supported granularity.
 - **Supported adapters in this ticket (Python only):**
   - unittest: ids are `module.Class.test_method`, as `TestCase.id()` gives them. Discovery is the
     same `unittest` loader call (same start directory, pattern and names) walking the suite and
-    collecting each `id()`. A unittest `subTest` is not a separate id: its failure is reported
-    on the enclosing test's id.
+    collecting each `id()`. A unittest `subTest` is never a separate id: the reporter aggregates
+    every subtest result into ONE final entry for the enclosing test (failed if any subtest
+    failed, error if any errored), which keeps ids unique.
   - pytest: ids are node ids (`path::Class::test[param]`), from `pytest --collect-only -q` with
-    the same arguments, markers and `-k`.
+    the same arguments, markers and `-k`. Discovery and reporting use identical node ids and
+    identical selection arguments, with one final entry per node (setup, call and teardown
+    reports are folded into that entry).
+  - For both adapters, an id outside the schema's bounds (non-printable-ASCII or longer than 512
+    characters) FAILS explicitly: the reporter and the generator never normalize, truncate or
+    escape an id to make it fit, so such a suite cannot use `--outcomes`.
 - **Go structured outcomes are UNSUPPORTED in this ticket (Codex r3, P2).** `go test -list` takes
   its own regexp (it is not filtered by `-run`), lists only top-level tests and never subtests,
   and does not qualify names by package. So a recipe built on it could fail a healthy baseline's
@@ -126,9 +148,9 @@ that for an exception from harness code, such as a fixture, an injector or a rea
   `go test -json`) is a design of its own. No current campaign needs it: lane C's suites are
   Python unittest (B26's ids are `__main__.HarnessReap.*` and `__main__.L3B.*`), and every
   campaign on record classifies by exit status, since structured outcomes do not exist yet. A
-  Go campaign uses the exit-only rules (§1) until a reviewed Go adapter exists. With
-  `--outcomes`, the runner does not try to detect a Go suite; the frozen list and the baseline's
-  equality check are what fail a mismatched one.
+  Go campaign uses the exit-only rules (§1) until a reviewed Go adapter exists; with
+  `--outcomes`, it is refused at `--outcomes-adapter` (above), not left to the baseline's
+  equality check.
 - It does this BEFORE any mutation, on the unmutated tree, and FREEZES the result: the file is
   written once, its sha256 is recorded in the campaign's evidence, and the runner records the
   same sha256 in `report["expect_tests_sha256"]`.
@@ -176,8 +198,10 @@ kill).
 summary line is
 
 ```
-mutants: K/N killed; non-discriminating: M; harness errors: H; findings: F; kill exits: {1}; outcomes: on
+mutants: K/N killed; non-discriminating: M; harness errors: H; findings: F; kill exits: {1}; outcomes: unittest
 ```
+
+The last field is the declared adapter, or `off` without `--outcomes`.
 
 K counts only KILLED. H counts mutants with any harness error, whatever their class. Since every
 non-KILLED and non-SURVIVED class is a finding, `findings: 0` is never printed next to a flagged
@@ -285,7 +309,7 @@ The implementation is based on main after #333 merges:
 
 ## Tests
 
-`kill_classes_test.go`, 21 top-level tests. **Behavioural red** means the test fails today because
+`kill_classes_test.go`, 22 top-level tests. **Behavioural red** means the test fails today because
 the runner classifies or retains wrongly. **Interface red** means it fails today only because the
 runner refuses a flag, or lacks a report field, that it does not have yet. Interface red is
 acceptance coverage, not evidence of the current defect.
@@ -295,6 +319,16 @@ acceptance coverage, not evidence of the current defect.
 | TestAbortedHarnessExitIsNotKill (143, 129, 2) | behavioural: classification (KILLED, exit 0) |
 | TestFlaggedRunDirectoryIsKept | behavioural: retention (the run's directory is deleted) |
 | every other test | interface |
+
+TestOutcomesAdapterMustBeSupported was added in r5, after red run 2, and is interface red by
+construction: today `--outcomes-adapter` is an unrecognized argument. Its refusal subtests are
+pinned to their specific messages, so argparse's generic exit 2 does not pass them.
+
+Red run 2 (2026-12-03, at 7bcab942, inside the installed launcher's `--diagnostic` mode with the
+pinned Go 1.27.4 image) completed red: runner exit 7, command exit 1, all 21 tests failing and
+none passing, the two behavioural families as stated, 19 interface red, and no compile,
+environment or seed error. Evidence: `~/Projects/txe-evidence/TXE-9581/red-run3-evidence/`
+(stdout sha256 `9952e8e6…`).
 
 Red run 1 (2026-12-02, under a START that root later withdrew) corrected two claims:
 - TestRetainedRunsCountAgainstWorkBound is interface red, not behavioural. Today it already

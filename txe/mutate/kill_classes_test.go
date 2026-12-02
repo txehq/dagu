@@ -73,7 +73,8 @@ func (f fixture) idList(t *testing.T, name string, ids ...string) string {
 // outcomesArgs turns on structured outcomes with the fixture's selection and harness list.
 func (f fixture) outcomesArgs(t *testing.T) []string {
 	t.Helper()
-	return []string{"--outcomes", "--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID),
+	return []string{"--outcomes", "--outcomes-adapter", "unittest",
+		"--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID),
 		"--harness-tests", f.idList(t, "harness-tests.json", reapID)}
 }
 
@@ -270,7 +271,7 @@ func TestHarnessTaggedExceptionIsNonDiscriminating(t *testing.T) {
 	f := newFixture(t, outcomesCheck)
 	tagged := `{"id":"suite.HarnessReap.test_reap","outcome":"error","harness":true}`
 	m := guardMutant("tagged", writeOutcomes(subjectPassed+","+tagged)+"; exit 1")
-	args := []string{"--outcomes", "--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID)}
+	args := []string{"--outcomes", "--outcomes-adapter", "unittest", "--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID)}
 	o := f.run(t, f.mutants(t, []map[string]any{m}), args...)
 	require.Equal(t, 5, o.code, o.stdout+o.stderr)
 	assert.Equal(t, "NON-DISCRIMINATING", o.outcomes()["tagged"])
@@ -452,7 +453,7 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 	t.Run("prefix is not a match", func(t *testing.T) {
 		f := newFixture(t, checkWith(subjectPassed+","+reapPassed+","+nearPassed))
 		m := guardMutant("near", writeOutcomes(subjectPassed+","+reapPassed+","+nearError)+"; exit 1")
-		o := f.run(t, f.mutants(t, []map[string]any{m}), "--outcomes",
+		o := f.run(t, f.mutants(t, []map[string]any{m}), "--outcomes", "--outcomes-adapter", "unittest",
 			"--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID, near),
 			"--harness-tests", f.idList(t, "harness-tests.json", reapID))
 		require.Equal(t, 0, o.code, o.stdout+o.stderr)
@@ -460,7 +461,7 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 	})
 	t.Run("pattern refused", func(t *testing.T) {
 		f := newFixture(t, outcomesCheck)
-		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes",
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes", "--outcomes-adapter", "unittest",
 			"--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID),
 			"--harness-tests", f.idList(t, "harness-tests.json", "suite.HarnessReap.*"))
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
@@ -469,9 +470,52 @@ func TestHarnessIdsMatchExactly(t *testing.T) {
 	})
 	t.Run("outcomes need a selection", func(t *testing.T) {
 		f := newFixture(t, outcomesCheck)
-		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes")
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes", "--outcomes-adapter", "unittest")
 		require.Equal(t, 2, o.code, o.stdout+o.stderr)
 		assert.Contains(t, o.stderr, "--expect-tests")
+	})
+}
+
+// Structured outcomes need a declared, supported reporter adapter (Codex r4, P2). An undeclared
+// or unsupported one (Go among them) is refused before any docker run, with no autodetection;
+// a supported one is recorded in the report.
+func TestOutcomesAdapterMustBeSupported(t *testing.T) {
+	selection := func(f fixture, t *testing.T) []string {
+		return []string{"--expect-tests", f.idList(t, "expect-tests.json", subjectID, reapID),
+			"--harness-tests", f.idList(t, "harness-tests.json", reapID)}
+	}
+	for _, c := range []struct {
+		name, want string
+		adapter    []string
+	}{
+		{"undeclared", "--outcomes needs --outcomes-adapter (unittest or pytest)", nil},
+		{"go", "--outcomes-adapter go is not supported (unittest or pytest)", []string{"--outcomes-adapter", "go"}},
+		{"empty", "--outcomes-adapter  is not supported (unittest or pytest)", []string{"--outcomes-adapter", ""}},
+		{"case", "--outcomes-adapter Unittest is not supported (unittest or pytest)", []string{"--outcomes-adapter", "Unittest"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, outcomesCheck)
+			args := append(append([]string{"--outcomes"}, c.adapter...), selection(f, t)...)
+			o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), args...)
+			require.Equal(t, 2, o.code, o.stdout+o.stderr)
+			assert.Contains(t, o.stderr, c.want)
+			noDockerRun(t, f.log)
+		})
+	}
+	t.Run("adapter without outcomes", func(t *testing.T) {
+		f := newFixture(t, passingCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", "exit 1")}), "--outcomes-adapter", "unittest")
+		require.Equal(t, 2, o.code, o.stdout+o.stderr)
+		assert.Contains(t, o.stderr, "--outcomes-adapter needs --outcomes")
+		noDockerRun(t, f.log)
+	})
+	t.Run("supported adapter is recorded", func(t *testing.T) {
+		f := newFixture(t, outcomesCheck)
+		o := f.run(t, f.mutants(t, []map[string]any{guardMutant("m", writeOutcomes(subjectFailed+","+reapPassed)+"; exit 1")}),
+			f.outcomesArgs(t)...)
+		require.Equal(t, 0, o.code, o.stdout+o.stderr)
+		assert.Equal(t, "unittest", o.report["outcomes_adapter"])
+		assert.Contains(t, o.stdout, "outcomes: unittest")
 	})
 }
 
