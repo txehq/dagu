@@ -379,7 +379,8 @@ func inertParseWords(t *testing.T) []string {
 // keeps unreaped until the group is confirmed to hold nothing else, so every signal to the group
 // (the 60 s bound, a leftover descendant, SIGTERM/SIGINT/SIGHUP to the test) reaches only it. A
 // group that cannot be confirmed empty stays outstanding and fails the run. After a SIGKILL, the
-// caller cleans up from the custody record named by TXE_MUTATE_CUSTODY_FILE, and only from it.
+// caller reports from the custody record named by TXE_MUTATE_CUSTODY_FILE and signals nothing:
+// with the test gone, nothing anchors those group ids any more.
 //
 // The bash facts the controls rest on, read in both sources (shell.c, run_startup_files):
 //   - An interactive shell invoked with the name sh reads ENV, on GNU bash and on Apple's bash 3.2

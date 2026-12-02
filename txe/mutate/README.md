@@ -835,13 +835,20 @@ and process substitution, redirections, here-documents) and judges only what wou
       says `settled` only once the group holds nothing but the zombie leader and that leader is
       reaped. A group that cannot be confirmed empty stays `outstanding`, keeps its leader
       unreaped, and fails the run.
+    - **Inspection fails closed.** Every `ps` call is bounded to 10 s. A non-zero exit, a signal,
+      the bound or an unparseable line is an error, and no output comes back with it. Emptiness is
+      read only from a listing that succeeded, parsed in full, and showed the group's own leader as
+      a zombie. Anything else leaves the group `outstanding`, so the run fails.
     - **Signals.** SIGTERM, SIGINT or SIGHUP makes the test mark custody closing, so nothing new
       starts. It then kills every open group (each still anchored), records it, and exits.
     - **Record failures are never silent.** Every write is checked, including short writes, and so
       are sync and close. A failure fails the test as incomplete custody. The signal handler
       reports its failures on stderr.
-    - **After SIGKILL,** the caller cleans up from the record only. It never infers ownership from
-      a process listing.
+    - **After SIGKILL,** the caller reports from the record and signals nothing. Once the test
+      process is gone, its unreaped leaders are reaped by launchd or init, so nothing anchors their
+      group ids any more. A later check of a leader's start time cannot be bound to a later
+      `kill`: the leader can exit, and its id be reused, in between. Any kill is then a separate,
+      explicit decision with that race stated.
 
     The test reads the entry's words from `guard-hook.py`'s `INERT_PARSE`. `-n` alone already stops
     the tripwires carried by the environment, so the full entry would still run nothing with

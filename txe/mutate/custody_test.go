@@ -7,6 +7,7 @@ package mutate_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,8 @@ import (
 
 // custodyFileEnv names a run-specific custody record. When it is set, every process group the
 // shell test starts is appended to it as JSON lines (launched, leader, settled or outstanding),
-// and a caller that had to SIGKILL the test cleans up from this record only (TXE-9429).
+// and a caller that had to SIGKILL the test reports from this record and signals nothing: with the
+// test gone, the leaders are reaped by launchd or init and their group ids are unanchored (TXE-9429).
 const custodyFileEnv = "TXE_MUTATE_CUSTODY_FILE"
 
 // groupCustody owns the process groups one test starts. Each child is started with Setsid, so its
@@ -48,7 +50,7 @@ const custodyFileEnv = "TXE_MUTATE_CUSTODY_FILE"
 // Launch and the signal handler are serialised by c.mu: Start and registration happen under the
 // lock, and the handler takes the lock, marks custody closing (no new launch), kills every open
 // group and exits while holding it. A handled signal therefore cannot fall between Start and
-// registration. SIGKILL cannot be handled: the caller then works from the record (plan-r5 §2).
+// registration. SIGKILL cannot be handled: the caller then reports from the record (plan-r6 §2).
 //
 // Every record write is checked. The first failure is kept, reported, and fails the test as
 // incomplete custody; the signal handler reports its write and sync failures on stderr.
@@ -184,40 +186,59 @@ func (c *groupCustody) run(t *testing.T, cmd *exec.Cmd, bound time.Duration) run
 	if werr != nil {
 		t.Errorf("custody: %v", werr)
 	}
-	lstart := processStart(pgid) // the leader is unreaped, so this is its own start time
+	// The leader is unreaped, so this is its own start time. It identifies the leader in a caller's
+	// report after a SIGKILL; the in-process custody does not use it, so a failure is recorded, not
+	// fatal (plan-r6).
+	lstart, lerr := processStart(pgid)
 	c.mu.Lock()
-	werr = c.write(map[string]any{"event": "leader", "pgid": pgid, "leader_lstart": lstart})
+	werr = c.write(map[string]any{"event": "leader", "pgid": pgid, "leader_lstart": lstart, "lstart_error": errText(lerr)})
 	c.mu.Unlock()
 	if werr != nil {
 		t.Errorf("custody: %v", werr)
 	}
 
 	// Wait for the leader to exit WITHOUT reaping it. Past the bound, kill the group (anchored).
+	// Only a successful ps that shows a zombie ends the wait; a failed ps is uncertainty, never exit.
 	deadline, giveUp := time.Now().Add(bound), time.Now().Add(bound+10*time.Second)
-	for !isZombie(pgid) {
+	for {
+		stat, err := leaderStat(pgid)
+		if err == nil && strings.HasPrefix(stat, "Z") {
+			break
+		}
 		if !r.timedOut && time.Now().After(deadline) {
 			r.timedOut = true
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		}
 		if time.Now().After(giveUp) {
-			c.outstanding(t, pgid, "the leader did not exit 10 s after its group was killed", groupMembers(pgid))
+			_, all, _ := groupListing(pgid, false)
+			c.outstanding(t, pgid, fmt.Sprintf("the leader was not seen to exit by %s past its bound (last state %q, last ps error: %s)", giveUp.Sub(deadline), stat, errText(err)), all)
 			return r
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// The leader is a zombie we have not reaped: the group is still ours. Nothing else may be in it.
+	// The leader is a zombie we have not reaped: the group is still ours. Nothing else may be in it,
+	// and only a validated listing can say so.
 	how := "empty"
-	if members := otherMembers(pgid); members != "" {
+	others, all, err := groupListing(pgid, true)
+	if err != nil {
+		c.outstanding(t, pgid, "the group could not be listed, so its emptiness is unproven: "+err.Error(), all)
+		return r
+	}
+	if others != "" {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		how = "killed"
-		for until := time.Now().Add(5 * time.Second); otherMembers(pgid) != ""; time.Sleep(50 * time.Millisecond) {
+		for until := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			left, now, lerr := groupListing(pgid, true)
+			if lerr == nil && left == "" {
+				break
+			}
 			if time.Now().After(until) {
-				c.outstanding(t, pgid, "members survived SIGKILL for 5 s", groupMembers(pgid))
+				c.outstanding(t, pgid, "the group was not confirmed empty 5 s after SIGKILL: "+errText(lerr), now)
 				return r
 			}
 		}
-		t.Errorf("custody: process group %d outlived its leader (a background descendant); killed and confirmed gone. members were:\n%s", pgid, members)
+		t.Errorf("custody: process group %d outlived its leader (a background descendant); killed and confirmed gone. members were:\n%s", pgid, others)
 	}
 
 	// Confirmed: only the unreaped leader is left. Reap it and close custody in one step, so the
@@ -247,50 +268,96 @@ func (c *groupCustody) outstanding(t *testing.T, pgid int, why, members string) 
 	}
 }
 
-// psListing runs ps with an argument-free format and a fixed locale and PATH. Nothing it prints
-// includes a process's arguments or environment.
-func psListing(args ...string) string {
-	cmd := exec.Command("/bin/ps", args...)
+// psBound limits each ps call, so an inspection cannot outlast the run's own bound unseen.
+const psBound = 10 * time.Second
+
+// psListing runs ps with an argument-free format and a fixed locale and PATH; nothing it prints
+// includes a process's arguments or environment. It FAILS CLOSED: a non-zero exit, a signal,
+// the bound or a failed start is an error, and no output is returned with an error, so a caller
+// can never read emptiness from a listing that did not succeed. Every use below queries a process
+// that must exist (an unreaped leader) or the whole table, so there is no "no match" exit to allow.
+func psListing(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), psBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/ps", args...) // a direct child, killed only through os.Process
 	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil && out.Len() == 0 {
-		return ""
+	cmd.WaitDelay = time.Second
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	err := cmd.Run()
+	if err == nil && ctx.Err() != nil {
+		err = ctx.Err()
 	}
-	return out.String()
+	if err != nil {
+		return "", fmt.Errorf("ps %s: %w (stderr %q)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return out.String(), nil
 }
 
-// processStart is pid's start time as ps prints lstart, or "" when ps reports none.
-func processStart(pid int) string {
-	return strings.TrimSpace(psListing("-o", "lstart=", "-p", strconv.Itoa(pid)))
+// processStart is pid's start time as ps prints lstart.
+func processStart(pid int) (string, error) {
+	out, err := psListing("-o", "lstart=", "-p", strconv.Itoa(pid))
+	if err != nil {
+		return "", err
+	}
+	if s := strings.TrimSpace(out); s != "" {
+		return s, nil
+	}
+	return "", fmt.Errorf("ps reported no start time for %d", pid)
 }
 
-// isZombie reports whether pid has exited and is waiting to be reaped.
-func isZombie(pid int) bool {
-	return strings.HasPrefix(strings.TrimSpace(psListing("-o", "stat=", "-p", strconv.Itoa(pid))), "Z")
+// leaderStat is the state ps reports for pid, which must exist (it is our unreaped leader).
+func leaderStat(pid int) (string, error) {
+	out, err := psListing("-o", "stat=", "-p", strconv.Itoa(pid))
+	if err != nil {
+		return "", err
+	}
+	if s := strings.TrimSpace(out); s != "" {
+		return s, nil
+	}
+	return "", fmt.Errorf("ps reported no state for %d", pid)
 }
 
-// groupMembers lists, without arguments, every process whose process group is pgid.
-func groupMembers(pgid int) string {
-	return members(pgid, false)
-}
-
-// otherMembers lists the members of pgid's group other than its leader.
-func otherMembers(pgid int) string {
-	return members(pgid, true)
-}
-
-func members(pgid int, skipLeader bool) string {
-	var b strings.Builder
-	id := strconv.Itoa(pgid)
-	for line := range strings.SplitSeq(psListing("-axo", "pid=,pgid=,stat=,lstart=,comm="), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[1] != id || (skipLeader && fields[0] == id) {
+// groupListing reads the whole process table once and returns the members of pgid's group other
+// than its leader, and all of them, without arguments. The listing proves something only if it
+// validates: ps succeeded, every line parses (numeric pid and pgid, a state), and it shows the
+// group's own leader (pid == pgid), as a zombie when zombieLeader is set. Otherwise it is an error,
+// and an error never counts as an empty group.
+func groupListing(pgid int, zombieLeader bool) (others, all string, err error) {
+	out, err := psListing("-axo", "pid=,pgid=,stat=,lstart=,comm=")
+	if err != nil {
+		return "", "", err
+	}
+	var o, a strings.Builder
+	sawLeader := false
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		b.WriteString(strings.TrimSpace(line) + "\n")
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			return "", "", fmt.Errorf("ps listing has an unparseable line %q", line)
+		}
+		pid, perr := strconv.Atoi(fields[0])
+		group, gerr := strconv.Atoi(fields[1])
+		if perr != nil || gerr != nil {
+			return "", "", fmt.Errorf("ps listing has an unparseable line %q", line)
+		}
+		if group != pgid {
+			continue
+		}
+		entry := strings.TrimSpace(line) + "\n"
+		a.WriteString(entry)
+		if pid == pgid {
+			sawLeader = !zombieLeader || strings.HasPrefix(fields[2], "Z")
+			continue
+		}
+		o.WriteString(entry)
 	}
-	return b.String()
+	if !sawLeader {
+		return "", a.String(), fmt.Errorf("the listing does not show group %d's own leader (zombie required: %v), so it proves nothing about the group", pgid, zombieLeader)
+	}
+	return o.String(), a.String(), nil
 }
 
 func errText(err error) string {
