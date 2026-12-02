@@ -48,8 +48,8 @@ Everything lives under `~/.local/share/txe-dagu`, outside every git worktree.
 | `packages/` | job packages (written by the CLI, TXE-3408) | kept |
 | `outputs/` | job outputs and deliverables, `outputs/<job id>/` | kept |
 | `receipts/`, `client/`, `skill/` | registration receipts, the CLI's context store with its API key, the shared skill (all owned by the CLI, TXE-3408) | kept |
-| `tunnel/kubeconfig`, `tunnel/kubeconfig.expires` | the tunnel's ServiceAccount token, mode 0600, and its expiry | renewed by `tunnel-credential.sh` |
-| `tunnel/kubeconfig.bak-<UTC>`, `tunnel/kubeconfig.expires.bak-<UTC>` | what each renewal replaced, mode 0600 | kept; yours to remove once the new credential works |
+| `tunnel/kubeconfig`, `tunnel/kubeconfig.expires` | the tunnel's ServiceAccount token, bound to Secret `dagu/dagu-tunnel-binding-<utc>` (TXE-9528), mode 0600, and its expiry | renewed by `tunnel-credential.sh` |
+| `tunnel/kubeconfig.bak-<UTC>`, `tunnel/kubeconfig.expires.bak-<UTC>` | what each renewal replaced, mode 0600; once the renewal proved the previous token revoked, that token is dead | kept; yours to remove once the new credential works |
 | `tunnel/tunnel-supervise.py`, `tunnel/supervise-state.json` | the tunnel supervisor, and the times it replaced the forward in the last hour | the script is replaced by each install |
 | `worker-credential.json`, `worker-credential.json.lock` | the worker's machine credential, mode 0600, and the lock the worker holds while renewing it | written by `dagu txe enrol`; the worker, and a job step presenting the credential, rewrite it when the provider rotates the refresh token. Every write, failed ones included, logs one `txe.machine_credential.write` event in the writing process's log (the worker's in `logs/`, a step's in its run log): the writer, the operation, the outcome, the time, the pid and the machine, never a token |
 | `worker-home/` | the worker's `DAGU_HOME` | kept |
@@ -108,6 +108,59 @@ replaces nothing and leaves no backup. A swap that begins and does not finish, b
 fails or a signal (HUP, INT, TERM) lands between the two moves, puts both files back from the
 backups before the run ends and keeps the backups; if even that fails it says so and prints the
 rollback command. No token is printed, old or new.
+
+#### Bound to its own Secret, so one token can be revoked (TXE-9528)
+
+Each run creates an empty Opaque Secret, `dagu/dagu-tunnel-binding-<utc>`, labelled
+`txe.dev/dagu-tunnel-binding=true`, and asks for the token bound to it
+(`kubectl create token dagu-tunnel --bound-object-kind Secret --bound-object-name … --bound-object-uid …`).
+The Secret holds no data. The API server accepts the token only while that Secret, with that UID,
+exists, so **deleting the Secret revokes that one token and no other**. A token with no bound object
+(every token minted before this change) can be revoked only by recreating the ServiceAccount, which
+kills every token it has (TXE-9524). The script refuses a token whose claims do not name its own
+Secret, by name, UID and namespace, before it writes anything. Any run that does not leave its token
+in place deletes the Secret it made. The Secret is created and deleted through your context, the
+same one that already asks for the token (only `txe:cluster-admins` may); the `dagu-tunnel` Role
+is unchanged, and txehq/txe `kubernetes/dagu` still declares no Secret, because these are made at
+run time.
+
+The token lasts **336 h (14 days)** by default (`--duration`). The credential watch pages 7 days
+before expiry, so in practice this is a weekly rotation by hand: your context renews through a
+browser, which no agent can do. A leak nobody noticed is bounded to 14 days instead of 30; one that
+is noticed is revoked in seconds.
+
+**Rotation never leaves the machine without a working credential.** The order is: create the new
+binding, mint, prove the candidate, back up, swap, and only then revoke the previous token. The
+script reads the Secret named in the previous token's claims (from the backup), checks that the
+Secret's UID is the one in those claims, deletes it, and proves the result:
+
+1. the previous token answered (`auth whoami`) **before** the delete, or a later 401 proves nothing,
+   and the script says so;
+2. after the delete the previous token gets **401 Unauthorized** (it retries for up to 30 s,
+   `TXE_DAGU_REVOKE_WAIT`, because the API server reads Secrets through a cache);
+3. the new token still authenticates and can port-forward.
+
+Only a 401 counts. 403 Forbidden means the token still authenticates; a network failure (connection
+refused, unreachable) or a timeout says nothing about the token. Any of these exits 3 with
+`revocation is NOT proven` and the answer it got, with the new credential in place. The running
+port-forward keeps the stream it opened; its next start reads the new file. The backup then holds a
+revoked token, so no rollback is printed. A previous token with no binding object, one for another
+server, or one bound to a Secret this script did not make is left alone and said so. `--keep-previous`
+skips the revocation and prints the command for it.
+
+To revoke the current token by hand, for example after an exposure (your context; this leaves the
+tunnel with no working credential until the script runs again):
+
+```sh
+kubectl --context <ctx> -n dagu get secrets -l txe.dev/dagu-tunnel-binding=true   # the newest is the current token's
+kubectl --kubeconfig ~/.local/share/txe-dagu/tunnel/kubeconfig auth whoami; echo rc=$?            # before: the username, rc=0
+kubectl --context <ctx> -n dagu delete secret dagu-tunnel-binding-<utc>
+kubectl --kubeconfig ~/.local/share/txe-dagu/tunnel/kubeconfig auth whoami; echo rc=$?            # after: "(Unauthorized)", rc=1
+```
+
+`error: You must be logged in to the server (Unauthorized)` is the revocation. `Forbidden`,
+`Unable to connect to the server` or a timeout is not; check again. kubectl never prints the bearer
+token in either answer.
 The tunnel agent picks the new file up at its next kubectl start; the script restarts nothing.
 
 The install refuses a machine with no alert webhook: see "Credential watch".
@@ -272,8 +325,9 @@ Upgrade while no job is running, because restarting the worker ends its running 
   cuts the worker's stream (TXE-6144: 09:16-09:29Z on 2026-11-07). A hub that stops answering entirely for over 90 seconds also meets the condition:
   the forward is then replaced once, and launchd waits up to 5 seconds (its `ThrottleInterval`)
   before the new one starts. `status.sh` prints the supervisor's latest line.
-- **Credential expiry.** The tunnel credential expires (`status.sh` shows when). Rerun
-  `tunnel-credential.sh` before then.
+- **Credential expiry.** The tunnel credential expires after 14 days (`status.sh` shows when;
+  the credential watch pages 7 days before). Rerun `tunnel-credential.sh` before then: it revokes
+  the previous token once the new one is in place.
 - **Spot node replacement.** The service Pod is rescheduled against the same volume. Runs wait
   until it is back.
 - **No high availability.** There is one service Pod and one worker.

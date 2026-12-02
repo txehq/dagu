@@ -6,6 +6,7 @@ package worker_test
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -117,8 +118,6 @@ func newTCRig(t *testing.T) tcRig {
 	tcGit(t, r.env, r.clone, "init", "-q")
 	tcGit(t, r.env, r.clone, "remote", "add", "origin", r.remote)
 
-	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1893456000,"sub":"system:serviceaccount:dagu:dagu-tunnel"}`))
-	r.set(t, "token", "eyJhbGciOiJub25lIn0."+payload+"."+tcTokenSecret)
 	r.set(t, "uid", tcContractUID)
 	r.set(t, "server", tcServer)
 	r.set(t, "ready", "true\nfalse")
@@ -130,12 +129,25 @@ func newTCRig(t *testing.T) tcRig {
 	// loudly on anything else. A file fail-<read> makes that read print its usual
 	// answer and still exit 1, as a kubectl that half-fails would. Without --raw,
 	// kubectl config view prints DATA+OMITTED for certificate data, as the real one does.
+	//
+	// It also plays the API server's side of a bound token (TXE-9528). A Secret it
+	// creates is a file secrets/<name> holding its UID. A TokenRequest bound to a
+	// Secret yields a token whose claims name it and whose signature ends in -<name>,
+	// and a plain one yields an unbound token; token-claims, when it exists, is the
+	// payload instead. auth whoami answers a token bound to a Secret that exists, or an
+	// unbound one, and a bound token whose Secret is gone gets 401, as the real API
+	// server does; whoami-<name> (or whoami-unbound) forces its answer: ok, 401, 403,
+	// network or timeout.
 	script := `#!/usr/bin/env bash
 set -euo pipefail
 s="$FAKE_KUBECTL_STATE"
 printf '%s\n' "$*" >>"$s/calls"
 a="$*"
 ctx="$(cat "$s/context")"
+mkdir -p "$s/secrets"
+b64url() { base64 | tr '+/' '-_' | tr -d '=\n'; }
+# The Secret a kubeconfig's token is bound to, from its signature ("" when unbound).
+bound_name() { grep -o '` + tcTokenSecret + `[a-z0-9-]*' "$1" | head -1 | sed 's/^` + tcTokenSecret + `-\{0,1\}//'; }
 answer() { # answer READ OUTPUT...: print, then fail when fail-READ exists
   local read="$1"; shift
   printf '%s' "$*"
@@ -146,10 +158,54 @@ case "$a" in
   "config view --minify --flatten --raw --context $ctx -o jsonpath={.clusters[0].cluster.certificate-authority-data}") answer ca 'Q0EtREFUQQ==' ;;
   "config view --minify --flatten --context $ctx -o jsonpath={.clusters[0].cluster.certificate-authority-data}") printf 'DATA+OMITTED' ;;
   "config view --minify --flatten "*) echo "error: context was not found for specified context" >&2; exit 1 ;;
-  "config view --kubeconfig "*" -o jsonpath={.clusters[0].cluster.server}") printf 'https://old.example.invalid' ;;
+  "config view --kubeconfig "*" -o jsonpath={.clusters[0].cluster.server}")
+    v="$(sed -n 's/.*"server": "\([^"]*\)".*/\1/p' "$4" | head -1)"
+    printf '%s' "${v:-https://old.example.invalid}" ;;
   "--context $ctx get ns kube-system -o jsonpath={.metadata.uid}") answer uid "$(cat "$s/uid")" ;;
   "--context $ctx -n dagu get endpointslices -l kubernetes.io/service-name=dagu "*) answer ready "$(cat "$s/ready")" ;;
-  "--context $ctx -n dagu create token dagu-tunnel --duration "*) cat "$s/token" ;;
+  "--context $ctx create -f - -o jsonpath={.metadata.uid}")
+    m="$(cat)"
+    name="$(printf '%s' "$m" | grep -o '"name":"[^"]*"' | head -1 | cut -d'"' -f4)"
+    printf '%s' "$m" >"$s/manifest-$name"
+    [ ! -e "$s/fail-binding-create" ] || { echo "Error from server (Forbidden): secrets is forbidden" >&2; exit 1; }
+    [ ! -e "$s/secrets/$name" ] || { echo "Error from server (AlreadyExists)" >&2; exit 1; }
+    uid="uid-$name"
+    printf '%s' "$uid" >"$s/secrets/$name"
+    printf '%s' "$uid" ;;
+  "--context $ctx -n dagu create token dagu-tunnel --duration "*)
+    [ ! -e "$s/fail-token" ] || { echo "error: failed to create token" >&2; exit 1; }
+    name="" uid=""
+    if [[ "$a" =~ --bound-object-kind\ Secret\ --bound-object-name\ ([^ ]+)\ --bound-object-uid\ ([^ ]+) ]]; then
+      name="${BASH_REMATCH[1]}" uid="${BASH_REMATCH[2]}"
+    fi
+    if [ -e "$s/token-claims" ]; then
+      claims="$(cat "$s/token-claims")"
+    elif [ -n "$name" ]; then
+      claims='{"exp":1893456000,"sub":"system:serviceaccount:dagu:dagu-tunnel","kubernetes.io":{"namespace":"dagu","serviceaccount":{"name":"dagu-tunnel"},"secret":{"name":"'"$name"'","uid":"'"$uid"'"}}}'
+    else
+      claims='{"exp":1893456000,"sub":"system:serviceaccount:dagu:dagu-tunnel"}'
+    fi
+    printf 'eyJhbGciOiJub25lIn0.%s.` + tcTokenSecret + `%s' "$(printf '%s' "$claims" | b64url)" "${name:+-$name}" ;;
+  "--kubeconfig "*" --request-timeout=10s auth whoami -o jsonpath={.status.userInfo.username}")
+    name="$(bound_name "$2" || true)"
+    want="ok"
+    if [ -n "$name" ] && [ ! -e "$s/secrets/$name" ]; then want=401; fi
+    if [ -e "$s/whoami-${name:-unbound}" ]; then want="$(cat "$s/whoami-${name:-unbound}")"; fi
+    case "$want" in
+      ok) printf 'system:serviceaccount:dagu:dagu-tunnel' ;;
+      401) echo "error: You must be logged in to the server (Unauthorized)" >&2; exit 1 ;;
+      403) echo 'Error from server (Forbidden): selfsubjectreviews.authentication.k8s.io is forbidden: User "x" cannot create resource' >&2; exit 1 ;;
+      network) echo "error: Unable to connect to the server: dial tcp 127.0.0.1:26443: connect: connection refused" >&2; exit 1 ;;
+      timeout) echo "error: Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded while awaiting headers)" >&2; exit 1 ;;
+    esac ;;
+  "--context $ctx -n dagu get secret "*" --ignore-not-found -o jsonpath={.metadata.uid}")
+    name="$(printf '%s' "$a" | cut -d' ' -f7)"
+    if [ -e "$s/secrets/$name" ]; then cat "$s/secrets/$name"; fi ;;
+  "--context $ctx -n dagu delete secret "*)
+    [ ! -e "$s/fail-delete" ] || { echo "error: delete failed" >&2; exit 1; }
+    name="$(printf '%s' "$a" | cut -d' ' -f7)"
+    if [ -e "$s/secrets/$name" ]; then rm -f "$s/secrets/$name"
+    elif [ "${a% --ignore-not-found}" = "$a" ]; then echo "Error from server (NotFound)" >&2; exit 1; fi ;;
   "--kubeconfig "*" -n dagu auth can-i create pods --subresource=portforward") echo yes ;;
   "--kubeconfig "*" -n dagu auth can-i get secrets")
     case "$(cat "$s/can-i-secrets")" in
@@ -172,7 +228,15 @@ esac
 	require.NoError(t, err)
 	realCp, err := exec.LookPath("cp")
 	require.NoError(t, err)
+	realDate, err := exec.LookPath("date")
+	require.NoError(t, err)
 	wrappers := map[string]string{
+		// The run's UTC stamp is date-stamp when that exists, so a test can run the
+		// script twice in one second.
+		"date": `#!/usr/bin/env bash
+if [ "$*" = "-u +%Y%m%dT%H%M%SZ" ] && [ -e "$FAKE_KUBECTL_STATE/date-stamp" ]; then cat "$FAKE_KUBECTL_STATE/date-stamp"; exit 0; fi
+exec ` + realDate + ` "$@"
+`,
 		"git": `#!/usr/bin/env bash
 s="$FAKE_KUBECTL_STATE"
 if [ "${1:-}" = -C ] && [ -d "${2:-}/.git" ] && [ "${3:-} ${4:-} ${5:-}" = "ls-remote --get-url origin" ] && [ ! -e "$s/real-get-url" ]; then
@@ -886,4 +950,271 @@ func TestTunnelCredentialFailedRestoreKeepsTheBackups(t *testing.T) {
 	assert.Contains(t, out, baks[0])
 	restores, _ := filepath.Glob(r.kubeconfig() + ".restore.*")
 	assert.Empty(t, restores)
+}
+
+// tcClaims decodes the claims of the token in the kubeconfig at path.
+func tcClaims(t *testing.T, path string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var cfg struct {
+		Users []struct {
+			User struct {
+				Token string `json:"token"`
+			} `json:"user"`
+		} `json:"users"`
+	}
+	require.NoError(t, json.Unmarshal(b, &cfg))
+	require.Len(t, cfg.Users, 1)
+	parts := strings.Split(cfg.Users[0].User.Token, ".")
+	require.Len(t, parts, 3)
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	require.NoError(t, err)
+	var claims map[string]any
+	require.NoError(t, json.Unmarshal(payload, &claims))
+	return claims
+}
+
+// tcBoundName is the name of the Secret the kubeconfig's token is bound to, or "" when
+// it is bound to none.
+func tcBoundName(t *testing.T, path string) string {
+	t.Helper()
+	k8s, _ := tcClaims(t, path)["kubernetes.io"].(map[string]any)
+	sec, _ := k8s["secret"].(map[string]any)
+	name, _ := sec["name"].(string)
+	return name
+}
+
+// tcSecrets lists the binding Secrets the fake API server holds.
+func (r tcRig) tcSecrets(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(r.dir, "secrets"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// TXE-9528: the token is minted BOUND to an owned object, an empty Secret this run
+// creates, so deleting that Secret revokes exactly this token. On main the script asks
+// for a plain TokenRequest, which only recreating the ServiceAccount can revoke
+// (TXE-9524), and this test fails.
+func TestTunnelCredentialMintsABoundToken(t *testing.T) {
+	r := newTCRig(t)
+	r.set(t, "date-stamp", "20261202T134000Z")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	const name = "dagu-tunnel-binding-20261202t134000z"
+
+	calls := r.calls(t)
+	assert.Contains(t, calls, "--context txe-staging -n dagu create token dagu-tunnel --duration 336h "+
+		"--bound-object-kind Secret --bound-object-name "+name+" --bound-object-uid uid-"+name+"\n")
+	// The binding Secret is created before the token is asked for.
+	assert.Less(t, strings.Index(calls, "create -f -"), strings.Index(calls, "create token"))
+
+	k8s, _ := tcClaims(t, r.kubeconfig())["kubernetes.io"].(map[string]any)
+	assert.Equal(t, map[string]any{"name": name, "uid": "uid-" + name}, k8s["secret"], "the token is not bound to the run's Secret")
+	assert.Equal(t, []string{name}, r.tcSecrets(t))
+
+	// The binding object is an empty Opaque Secret in dagu, labelled as this script's.
+	m, err := os.ReadFile(filepath.Join(r.dir, "manifest-"+name))
+	require.NoError(t, err)
+	var sec map[string]any
+	require.NoError(t, json.Unmarshal(m, &sec))
+	assert.Equal(t, "Secret", sec["kind"])
+	assert.Equal(t, "Opaque", sec["type"])
+	assert.NotContains(t, sec, "data")
+	assert.NotContains(t, sec, "stringData")
+	meta := sec["metadata"].(map[string]any)
+	assert.Equal(t, "dagu", meta["namespace"])
+	assert.Equal(t, "true", meta["labels"].(map[string]any)["txe.dev/dagu-tunnel-binding"])
+
+	assert.Contains(t, out, "binding  Secret dagu/"+name+", UID uid-"+name)
+	assert.NotContains(t, out, tcTokenSecret)
+}
+
+// A token whose claims do not name this run's Secret, by name, UID or namespace, or
+// name none at all, is refused before anything is written, and the run deletes the
+// binding Secret it made.
+func TestTunnelCredentialRefusesATokenNotBoundToItsSecret(t *testing.T) {
+	const name = "dagu-tunnel-binding-20261202t134000z"
+	for label, claims := range map[string]string{
+		"unbound":         `{"exp":1893456000,"sub":"system:serviceaccount:dagu:dagu-tunnel"}`,
+		"other secret":    `{"exp":1893456000,"kubernetes.io":{"namespace":"dagu","secret":{"name":"other","uid":"uid-` + name + `"}}}`,
+		"other uid":       `{"exp":1893456000,"kubernetes.io":{"namespace":"dagu","secret":{"name":"` + name + `","uid":"uid-other"}}}`,
+		"other namespace": `{"exp":1893456000,"kubernetes.io":{"namespace":"kube-system","secret":{"name":"` + name + `","uid":"uid-` + name + `"}}}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			r := newTCRig(t)
+			r.set(t, "date-stamp", "20261202T134000Z")
+			r.set(t, "token-claims", claims)
+			out, err := r.run(t, nil, "--expect-server", tcServer)
+			require.Error(t, err)
+			assert.Contains(t, out, "not bound to Secret dagu/"+name)
+			assert.Contains(t, out, "deleted this run's binding Secret dagu/"+name)
+			assert.Empty(t, r.tcSecrets(t))
+			assert.Empty(t, r.tunnelFiles(t), "only the empty tunnel directory may be left")
+			assert.NotContains(t, out, tcTokenSecret)
+		})
+	}
+}
+
+// Any refusal after the binding Secret exists deletes it; a binding Secret that cannot
+// be created stops the run before a token is asked for.
+func TestTunnelCredentialRefusalDeletesItsBinding(t *testing.T) {
+	r := newTCRig(t)
+	r.set(t, "can-i-secrets", "yes")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "deleted this run's binding Secret")
+	assert.Empty(t, r.tcSecrets(t))
+
+	r = newTCRig(t)
+	r.set(t, "fail-binding-create", "")
+	out, err = r.run(t, nil, "--expect-server", tcServer)
+	require.Error(t, err)
+	assert.Contains(t, out, "could not create the binding Secret")
+	assert.NotContains(t, r.calls(t), "create token")
+	assert.Empty(t, r.tunnelFiles(t))
+}
+
+// The binding Secrets of tcRotate's first and second runs.
+const (
+	tcFirstBinding  = "dagu-tunnel-binding-20261202t134000z"
+	tcSecondBinding = "dagu-tunnel-binding-20261202t134100z"
+)
+
+// tcRotate mints a first credential (stamp 1), then rotates it (stamp 2), with extra
+// arguments and environment on the second run.
+func tcRotate(t *testing.T, r tcRig, env []string, args ...string) (string, error) {
+	t.Helper()
+	r.set(t, "date-stamp", "20261202T134000Z")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	r.set(t, "date-stamp", "20261202T134100Z")
+	return r.run(t, append([]string{"TXE_DAGU_REVOKE_WAIT=0"}, env...), append([]string{"--expect-server", tcServer}, args...)...)
+}
+
+// Rotation: the new token is minted, proved and swapped in, and only then is the
+// previous token revoked by deleting its binding Secret. The proof is that the previous
+// token answered before the delete and gets 401 after it, while the new one answers.
+func TestTunnelCredentialRotationRevokesThePreviousToken(t *testing.T) {
+	r := newTCRig(t)
+	out, err := tcRotate(t, r, nil)
+	require.NoError(t, err, out)
+	first, second := tcFirstBinding, tcSecondBinding
+	assert.Equal(t, []string{second}, r.tcSecrets(t))
+	assert.Equal(t, second, tcBoundName(t, r.kubeconfig()))
+	assert.Contains(t, out, "revoke   deleted Secret dagu/"+first+" (UID uid-"+first+")")
+	assert.Contains(t, out, "proof    previous token: ok before the delete, 401 Unauthorized after; new token: authenticated and can port-forward")
+	assert.NotContains(t, out, "\nrollback ")
+	assert.NotContains(t, out, tcTokenSecret)
+
+	// The order: swap, then delete, then the 401 proof against the backup.
+	calls := r.calls(t)
+	del := strings.Index(calls, "delete secret "+first)
+	require.GreaterOrEqual(t, del, 0, calls)
+	assert.Less(t, strings.LastIndex(calls, "create token"), del)
+	assert.Greater(t, strings.LastIndex(calls, "auth whoami"), del)
+	baks, _ := filepath.Glob(r.kubeconfig() + ".bak-*")
+	require.Len(t, baks, 1)
+	assert.Contains(t, calls, "--kubeconfig "+baks[0]+" --request-timeout=10s auth whoami")
+}
+
+// Only a 401 proves revocation. A previous token the API server still accepts, or
+// answers with 403, a network failure or a timeout, is reported as NOT proven (exit 3),
+// with the new credential in place.
+func TestTunnelCredentialRevocationProofNeeds401(t *testing.T) {
+	for _, answer := range []string{"ok", "403", "network", "timeout"} {
+		t.Run(answer, func(t *testing.T) {
+			r := newTCRig(t)
+			r.set(t, "date-stamp", "20261202T134000Z")
+			out, err := r.run(t, nil, "--expect-server", tcServer)
+			require.NoError(t, err, out)
+			first := "dagu-tunnel-binding-20261202t134000z"
+			// The previous token answers before the delete, then the given way after it.
+			fake := filepath.Join(r.bin, "kubectl")
+			b, err := os.ReadFile(fake)
+			require.NoError(t, err)
+			edited := strings.Replace(string(b), `if [ -e "$s/whoami-${name:-unbound}" ]`,
+				`if [ "$name" = `+first+` ] && [ ! -e "$s/secrets/$name" ]; then want=`+answer+`; fi
+    if [ -e "$s/whoami-${name:-unbound}" ]`, 1)
+			require.NotEqual(t, string(b), edited)
+			require.NoError(t, os.WriteFile(fake, []byte(edited), 0o700))
+			r.set(t, "date-stamp", "20261202T134100Z")
+			out, err = r.run(t, []string{"TXE_DAGU_REVOKE_WAIT=0"}, "--expect-server", tcServer)
+			var ee *exec.ExitError
+			require.ErrorAs(t, err, &ee, out)
+			assert.Equal(t, 3, ee.ExitCode(), out)
+			assert.Contains(t, out, "revocation is NOT proven: the API server answered it with "+
+				map[string]string{"ok": "ok", "403": "forbidden", "network": "network", "timeout": "timeout"}[answer]+", not 401 Unauthorized")
+			assert.Equal(t, "dagu-tunnel-binding-20261202t134100z",
+				tcBoundName(t, r.kubeconfig()))
+		})
+	}
+}
+
+// A previous token that was already refused before the delete is said to be, since its
+// 401 afterwards cannot show that the delete revoked it.
+func TestTunnelCredentialRevocationNeedsALiveBaseline(t *testing.T) {
+	r := newTCRig(t)
+	r.set(t, "whoami-dagu-tunnel-binding-20261202t134000z", "401")
+	out, err := tcRotate(t, r, nil)
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "previous token was already refused before revocation (unauthorized)")
+	assert.Contains(t, out, "proof    previous token: unauthorized before the delete")
+}
+
+// --keep-previous leaves the previous token valid and prints the command that revokes it.
+func TestTunnelCredentialKeepPrevious(t *testing.T) {
+	r := newTCRig(t)
+	out, err := tcRotate(t, r, nil, "--keep-previous")
+	require.NoError(t, err, out)
+	first, second := tcFirstBinding, tcSecondBinding
+	assert.ElementsMatch(t, []string{first, second}, r.tcSecrets(t))
+	assert.NotContains(t, r.calls(t), "delete secret")
+	assert.Contains(t, out, "revoke it with: kubectl --context txe-staging -n dagu delete secret "+first)
+	assert.Regexp(t, `(?m)^rollback mv -f `, out)
+}
+
+// A binding Secret whose UID is not the one in the previous token's claims binds
+// another token: it is not deleted, and the run exits 3 with the new credential in place.
+func TestTunnelCredentialRevocationChecksTheBindingUID(t *testing.T) {
+	r := newTCRig(t)
+	r.set(t, "date-stamp", "20261202T134000Z")
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	first := "dagu-tunnel-binding-20261202t134000z"
+	r.set(t, filepath.Join("secrets", first), "uid-recreated")
+	r.set(t, "date-stamp", "20261202T134100Z")
+	out, err = r.run(t, []string{"TXE_DAGU_REVOKE_WAIT=0"}, "--expect-server", tcServer)
+	var ee *exec.ExitError
+	require.ErrorAs(t, err, &ee, out)
+	assert.Equal(t, 3, ee.ExitCode(), out)
+	assert.Contains(t, out, "has UID uid-recreated, not the previous token's uid-"+first)
+	assert.Contains(t, r.tcSecrets(t), first)
+	assert.NotContains(t, r.calls(t), "delete secret "+first)
+}
+
+// A previous token with no binding object (minted before TXE-9528) cannot be revoked
+// by this script: it is left alone, said so, and the rollback is printed.
+func TestTunnelCredentialLeavesAnUnboundPreviousToken(t *testing.T) {
+	r := newTCRig(t)
+	r.set(t, "date-stamp", "20261202T134000Z")
+	// The script refuses to mint an unbound token now, so the legacy one is written by hand.
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1893456000}`))
+	legacy := `{"clusters":[{"name":"txe-dagu","cluster":{"server": "` + tcServer + `"}}],"users":[{"name":"dagu-tunnel","user":{"token":"eyJhbGciOiJub25lIn0.` + payload + `.LEGACY-NEVER-PRINTED"}}]}`
+	require.NoError(t, os.MkdirAll(filepath.Dir(r.kubeconfig()), 0o700))
+	require.NoError(t, os.WriteFile(r.kubeconfig(), []byte(legacy), 0o600))
+	out, err := r.run(t, nil, "--expect-server", tcServer)
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "previous token has no binding object (minted before TXE-9528)")
+	assert.NotContains(t, r.calls(t), "delete secret")
+	assert.NotContains(t, out, "LEGACY-NEVER-PRINTED")
+	assert.Regexp(t, `(?m)^rollback mv -f `, out)
 }
