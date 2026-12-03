@@ -34,8 +34,6 @@ type FrameLoadWatcher struct {
 	// each cross-origin frame is attached under.
 	pages   map[string]*watchedPage
 	parents map[string]string
-	// marked is when the latest action began, as Mark noted it.
-	marked time.Time
 }
 
 // watchedPage is an open page and what the watcher saw of its loads.
@@ -47,9 +45,9 @@ type watchedPage struct {
 	// began is when a frame of the page last began loading a document, and
 	// ended when the page last stopped loading.
 	began, ended time.Time
-	// firstBegan is when a frame of the page first began loading a
-	// document since the watcher was last marked.
-	firstBegan time.Time
+	// For a window: openerBegan is when its opener last began a load as the
+	// window opened, and openerPosted when its opener first began one after.
+	openerBegan, openerPosted time.Time
 }
 
 // Window is a page that another page opened, as window.open does.
@@ -59,6 +57,11 @@ type Window struct {
 	TargetID, Opener string
 	// Opened is when the watcher saw the window open.
 	Opened time.Time
+	// OpenerBegan is when the opener last began loading a document before
+	// the window opened, and OpenerPosted when it first began loading one
+	// after: a later load, of another frame too, does not move it. Each is
+	// zero until seen.
+	OpenerBegan, OpenerPosted time.Time
 }
 
 // PageLoad is what the watcher saw of the documents a page's frames load.
@@ -69,10 +72,6 @@ type PageLoad struct {
 	// Began is when such a load last began, and Ended when the page last
 	// stopped loading; each is zero until seen.
 	Began, Ended time.Time
-	// FirstBegan is when the first such load since the watcher was last
-	// marked began, zero until seen: a later load does not move it, as it
-	// moves Began.
-	FirstBegan time.Time
 }
 
 // WatchFrameLoads watches the frames of the pages of the browser at cdpURL,
@@ -129,22 +128,13 @@ func (w *FrameLoadWatcher) Windows() []Window {
 	var windows []Window
 	for _, page := range w.pages {
 		if page.opener != "" && w.pageWithTarget(page.opener) != nil {
-			windows = append(windows, Window{TargetID: page.targetID, Opener: page.opener, Opened: page.opened})
+			windows = append(windows, Window{
+				TargetID: page.targetID, Opener: page.opener, Opened: page.opened,
+				OpenerBegan: page.openerBegan, OpenerPosted: page.openerPosted,
+			})
 		}
 	}
 	return windows
-}
-
-// Mark notes that an action begins now, and returns when: from then, each
-// page's FirstBegan is the first load the page begins.
-func (w *FrameLoadWatcher) Mark() time.Time {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.marked = time.Now()
-	for _, page := range w.pages {
-		page.firstBegan = time.Time{}
-	}
-	return w.marked
 }
 
 // PageLoad reports the loads of the open page with targetID; a page that is
@@ -156,7 +146,7 @@ func (w *FrameLoadWatcher) PageLoad(targetID string) PageLoad {
 	if page == nil {
 		return PageLoad{}
 	}
-	return PageLoad{Loading: w.pageLoading(page), Began: page.began, Ended: page.ended, FirstBegan: page.firstBegan}
+	return PageLoad{Loading: w.pageLoading(page), Began: page.began, Ended: page.ended}
 }
 
 // Open reports whether the page with targetID is open, as far as the
@@ -218,7 +208,11 @@ func (w *FrameLoadWatcher) read(ctx context.Context, acknowledged chan<- error) 
 			w.mu.Lock()
 			switch event.TargetInfo.Type {
 			case targetTypePage:
-				w.pages[event.SessionID] = &watchedPage{targetID: event.TargetInfo.TargetID, opener: event.TargetInfo.OpenerID, opened: time.Now()}
+				page := &watchedPage{targetID: event.TargetInfo.TargetID, opener: event.TargetInfo.OpenerID, opened: time.Now()}
+				if opener := w.pageWithTarget(page.opener); page.opener != "" && opener != nil {
+					page.openerBegan = opener.began
+				}
+				w.pages[event.SessionID] = page
 			case targetTypeIframe:
 				w.parents[event.SessionID] = message.SessionID
 			default:
@@ -282,8 +276,10 @@ func (w *FrameLoadWatcher) update(session string, change func()) {
 	now := time.Now()
 	if len(w.loading[session]) > before {
 		page.began = now
-		if page.firstBegan.IsZero() {
-			page.firstBegan = now
+		for _, window := range w.pages {
+			if window.opener == page.targetID && window.openerPosted.IsZero() {
+				window.openerPosted = now
+			}
 		}
 	}
 	if wasLoading && !w.pageLoading(page) {

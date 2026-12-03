@@ -148,9 +148,10 @@ func TestFrameLoadWatcherTellsWindows(t *testing.T) {
 	assert.Equal(t, browserhost.PageLoad{}, watcher.PageLoad("target-1"), "a page that closed")
 }
 
-// A mark notes an action, and each page's first load since then keeps its
-// time while later loads, of other frames too, move only the latest.
-func TestFrameLoadWatcherMarksTheFirstLoad(t *testing.T) {
+// A window tells when its opener last began a load as it opened, and when
+// its opener first began one after; a later load, of another frame too, does
+// not move that.
+func TestFrameLoadWatcherTellsWhenAWindowsOpenerPosted(t *testing.T) {
 	t.Parallel()
 
 	fake := newScriptedBrowser(t, func(command cdpCommand) []cdpEvent {
@@ -163,21 +164,26 @@ func TestFrameLoadWatcherMarksTheFirstLoad(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = watcher.Close() })
 	read := eventReader(t, fake)
+	window := func() browserhost.Window {
+		t.Helper()
+		windows := watcher.Windows()
+		require.Len(t, windows, 1)
+		return windows[0]
+	}
 
 	read(frameEvent("Page.frameStartedLoading", "page-1", "main"), frameEvent("Page.frameStoppedLoading", "page-1", "main"))
-	marked := watcher.Mark()
-	assert.True(t, watcher.PageLoad("target-1").FirstBegan.IsZero(), "a load before the mark is not the first since it")
+	before := watcher.PageLoad("target-1").Began
+	read(windowAttached("page-2", "target-2", "target-1"))
+	assert.Equal(t, before, window().OpenerBegan, "the load the opener last began as the window opened")
+	assert.True(t, window().OpenerPosted.IsZero(), "nothing begun after")
 
 	read(frameEvent("Page.frameStartedLoading", "page-1", "results"))
-	first := watcher.PageLoad("target-1").FirstBegan
-	require.False(t, first.IsZero(), "the first load since the mark")
-	assert.False(t, first.Before(marked))
+	posted := window().OpenerPosted
+	require.False(t, posted.IsZero(), "the first load begun after the window opened")
+	assert.False(t, posted.Before(window().Opened))
 
 	read(frameEvent("Page.frameStartedLoading", "page-1", "ad"))
-	load := watcher.PageLoad("target-1")
-	assert.Equal(t, first, load.FirstBegan, "a later load of another frame does not move the first")
-	assert.False(t, load.Began.Before(first), "it moves the latest")
-
-	watcher.Mark()
-	assert.True(t, watcher.PageLoad("target-1").FirstBegan.IsZero(), "a new mark starts over")
+	assert.Equal(t, posted, window().OpenerPosted, "a later load of another frame does not move it")
+	assert.Equal(t, before, window().OpenerBegan)
+	assert.False(t, watcher.PageLoad("target-1").Began.Before(posted), "it moves the latest")
 }

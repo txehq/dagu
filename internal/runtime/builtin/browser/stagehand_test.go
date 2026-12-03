@@ -888,76 +888,120 @@ func TestHeldWindowPostBoundIsSettleQuiet(t *testing.T) {
 }
 
 // A window the action opened is held when its opener posts within the quiet
-// period after it opened, judged by the first load the opener began since
-// the action, even when another frame begins loading later; it is undecided
-// while the opener may yet post, and otherwise a page in its own right.
+// period after it opened, or posted just before, and stays held while that
+// post loads, even when another frame begins loading later or one loaded
+// earlier in the action; it is undecided while the opener may yet post, and
+// otherwise a page in its own right.
 func TestNewWindowHold(t *testing.T) {
 	t.Parallel()
 
 	acted := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
-	opened := acted.Add(50 * time.Millisecond)
+	at := func(d time.Duration) time.Time { return acted.Add(d) }
 	const quiet = 500 * time.Millisecond
-	window := browserhost.Window{TargetID: "searching", Opener: "menu", Opened: opened}
-	held := func(began time.Time) windowHold { return windowHold{opener: "menu", began: began} }
+	window := func(opened time.Duration, began, posted time.Time) browserhost.Window {
+		return browserhost.Window{TargetID: "searching", Opener: "menu", Opened: at(opened), OpenerBegan: began, OpenerPosted: posted}
+	}
+	held := func(began time.Duration) windowHold { return windowHold{opener: "menu", began: at(began)} }
 	released := windowHold{opener: "menu", released: true}
 	for _, tc := range []struct {
-		name      string
+		name   string
+		window browserhost.Window
+		// load is what the opener's loads show at now.
 		load      browserhost.PageLoad
-		now       time.Time
+		now       time.Duration
 		hold      windowHold
 		undecided bool
 	}{
 		{
-			name: "posts as it opens the window",
-			load: browserhost.PageLoad{Loading: true, Began: opened.Add(5 * time.Millisecond), FirstBegan: opened.Add(5 * time.Millisecond)},
-			now:  opened.Add(time.Second),
-			hold: held(opened.Add(5 * time.Millisecond)),
+			name:   "posts as it opens the window",
+			window: window(50*time.Millisecond, time.Time{}, at(55*time.Millisecond)),
+			load:   browserhost.PageLoad{Loading: true, Began: at(55 * time.Millisecond)},
+			now:    time.Second,
+			hold:   held(55 * time.Millisecond),
 		},
 		{
-			name: "posts before it opens the window",
-			load: browserhost.PageLoad{Loading: true, Began: acted.Add(10 * time.Millisecond), FirstBegan: acted.Add(10 * time.Millisecond)},
-			now:  opened.Add(time.Second),
-			hold: held(acted.Add(10 * time.Millisecond)),
+			name:   "posts just before it opens the window",
+			window: window(50*time.Millisecond, at(40*time.Millisecond), time.Time{}),
+			load:   browserhost.PageLoad{Loading: true, Began: at(40 * time.Millisecond)},
+			now:    time.Second,
+			hold:   held(40 * time.Millisecond),
 		},
 		{
-			name: "posts a moment after",
-			load: browserhost.PageLoad{Loading: true, Began: opened.Add(300 * time.Millisecond), FirstBegan: opened.Add(300 * time.Millisecond)},
-			now:  opened.Add(time.Second),
-			hold: held(opened.Add(300 * time.Millisecond)),
+			name:   "posts a moment after",
+			window: window(50*time.Millisecond, time.Time{}, at(350*time.Millisecond)),
+			load:   browserhost.PageLoad{Loading: true, Began: at(350 * time.Millisecond)},
+			now:    time.Second,
+			hold:   held(350 * time.Millisecond),
 		},
 		{
-			name: "posts a moment after and another frame loads past the quiet period",
-			load: browserhost.PageLoad{Loading: true, Began: opened.Add(900 * time.Millisecond), FirstBegan: opened.Add(300 * time.Millisecond)},
-			now:  opened.Add(time.Second),
-			hold: held(opened.Add(300 * time.Millisecond)),
+			name:   "posts a moment after and another frame loads past the quiet period",
+			window: window(50*time.Millisecond, time.Time{}, at(350*time.Millisecond)),
+			load:   browserhost.PageLoad{Loading: true, Began: at(950 * time.Millisecond)},
+			now:    time.Second,
+			hold:   held(350 * time.Millisecond),
+		},
+		{
+			name:   "posts after a frame loaded and stopped earlier in the action",
+			window: window(time.Second, at(100*time.Millisecond), at(1010*time.Millisecond)),
+			load:   browserhost.PageLoad{Loading: true, Began: at(1010 * time.Millisecond), Ended: at(200 * time.Millisecond)},
+			now:    1100 * time.Millisecond,
+			hold:   held(1010 * time.Millisecond),
 		},
 		{
 			name:      "has not posted within the quiet period yet",
-			now:       opened.Add(200 * time.Millisecond),
+			window:    window(50*time.Millisecond, time.Time{}, time.Time{}),
+			now:       250 * time.Millisecond,
 			undecided: true,
 		},
 		{
 			name:      "loaded only before the action",
-			load:      browserhost.PageLoad{Began: acted.Add(-time.Second), Ended: acted.Add(-900 * time.Millisecond), FirstBegan: acted.Add(-time.Second)},
-			now:       opened.Add(200 * time.Millisecond),
+			window:    window(50*time.Millisecond, at(-time.Second), time.Time{}),
+			load:      browserhost.PageLoad{Began: at(-time.Second), Ended: at(-900 * time.Millisecond)},
+			now:       250 * time.Millisecond,
 			undecided: true,
 		},
 		{
-			name: "posts nothing",
-			now:  opened.Add(quiet),
-			hold: released,
+			name:   "posts nothing",
+			window: window(50*time.Millisecond, time.Time{}, time.Time{}),
+			now:    50*time.Millisecond + quiet,
+			hold:   released,
 		},
 		{
-			name: "posts after the quiet period",
-			load: browserhost.PageLoad{Loading: true, Began: opened.Add(800 * time.Millisecond), FirstBegan: opened.Add(800 * time.Millisecond)},
-			now:  opened.Add(time.Second),
-			hold: released,
+			name:   "posts after the quiet period",
+			window: window(50*time.Millisecond, time.Time{}, at(850*time.Millisecond)),
+			load:   browserhost.PageLoad{Loading: true, Began: at(850 * time.Millisecond)},
+			now:    time.Second,
+			hold:   released,
+		},
+		{
+			name:   "loaded earlier in the action, then posts after the quiet period",
+			window: window(time.Second, at(100*time.Millisecond), at(1600*time.Millisecond)),
+			load:   browserhost.PageLoad{Loading: true, Began: at(1600 * time.Millisecond), Ended: at(200 * time.Millisecond)},
+			now:    1700 * time.Millisecond,
+			hold:   released,
+		},
+		{
+			name:   "opens while a frame that began loading earlier in the action still loads",
+			window: window(time.Second, at(100*time.Millisecond), time.Time{}),
+			load:   browserhost.PageLoad{Loading: true, Began: at(100 * time.Millisecond)},
+			now:    time.Second + quiet,
+			hold:   released,
+		},
+		{
+			name:   "posted, and the answer has loaded",
+			window: window(50*time.Millisecond, time.Time{}, at(55*time.Millisecond)),
+			load:   browserhost.PageLoad{Began: at(55 * time.Millisecond), Ended: at(400 * time.Millisecond)},
+			now:    400*time.Millisecond + quiet,
+			hold:   windowHold{opener: "menu", began: at(55 * time.Millisecond), released: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			hold, undecided := newWindowHold(window, tc.load, acted, quiet, tc.now)
+			hold, undecided := newWindowHold(tc.window, acted, quiet, at(tc.now))
 			assert.Equal(t, tc.undecided, undecided)
+			if !undecided {
+				hold = settleHold(hold, tc.load, quiet, at(tc.now))
+			}
 			assert.Equal(t, tc.hold, hold)
 		})
 	}
