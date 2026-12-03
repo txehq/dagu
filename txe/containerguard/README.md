@@ -340,7 +340,22 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
 - `txe/mutate/fixture-demo.py` (836458c6): `review_evidence` is root's scoped exact-byte source review,
   `msg_8aa61a2eb4f7`, and `owner_ack` is the current custodian's (cc3-s975c73) acknowledgment of the same,
   `msg_47e1330eb699`.
-- `txe/mutate/mutate-sandboxed.py` (05f7bd0f, the TXE-9677 bytes: 82465108 with the cached toolchain never run in
+- `txe/mutate/mutate-sandboxed.py` (d30b935f, the TXE-9708 bytes: 05f7bd0f, below, plus the BUILD-FAILED
+  class. After a mutant run, the runner reads that run's own log, the file it wrote outside every mount and bounded by
+  `--max-output-mib`, as data only: whole lines of at most 4096 bytes are matched against go's fixed build-failure
+  signals, and nothing is executed. A BUILD-FAILED run is a finding (exit 5), never a kill. Its limits:
+  - the markers are a heuristic the subject controls, not a compiler attestation. A fake marker printed by the code
+    under test turns a kill into BUILD-FAILED, which fails closed (a finding): the safe direction;
+  - a line over 4096 bytes is ignored, and filtered or unsupported tool output is not detected;
+  - the read's memory is bounded, but it has no hard I/O deadline;
+  - `--retain-runs flagged` does not retain a BUILD-FAILED run's directory (the mutant's tree copy). That is an
+    explicit D3 policy exception to "all findings retained": the whole log outside every mount, the report and the
+    classification evidence are kept.
+  No container mount, network or flag changes.) `review_evidence` is root's exact-byte approval of d30b935f at
+  ac5601c0, `msg_226d0cdb873d`, and `owner_ack` is the custodian's (cc3) acknowledgment of the same bytes,
+  `msg_0244b379d887`, conditional on that approval. Both are for the exact-byte boundary re-bind only, not a merge, a
+  launcher pin or an activation.
+  The earlier bytes, 05f7bd0f (the TXE-9677 bytes: 82465108 with the cached toolchain never run in
   place: its .ziphash read once, O_NOFOLLOW, as one h1; the toolchain copied into the work directory, every
   directory opened O_DIRECTORY|O_NOFOLLOW relative to its parent and every file O_NOFOLLOW|O_NONBLOCK, the exact
   bytes written hashed; the copy run only when its dirhash h1 equals the .ziphash, its files 0500 where go marks them
@@ -353,12 +368,12 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
   the tree, so a deliberate coordinated replacement is out of scope, and exec bits are not hashed; the bounds and
   change checks are cooperative file-I/O checks, not hard real-time guarantees, with no protection against a
   malicious same-uid process racing the identity checks; no container
-  mount, network or flag changes): `review_evidence` is root's exact-byte review of 05f7bd0f, `msg_a4ac4903e87d`,
+  mount, network or flag changes), were bound by root's exact-byte review of 05f7bd0f, `msg_a4ac4903e87d`,
   after root held b46db977 on three findings (removal of a seed-toolchain it did not create, an unbounded check walk
   and listings, a copy left when the budget check after it stopped the seed), which 05f7bd0f fixes; it approves the
   boundary only, not a merge, a launcher pin or an activation, and qualifies it as cache-corruption detection on a
-  trusted host. `owner_ack` is the custodian's (cc3) acknowledgment of the same bytes, `msg_9f1982d6cbcb`; it is for
-  the exact-byte boundary re-bind only, not an adoption.
+  trusted host, and by the custodian's (cc3) acknowledgment of the same bytes, `msg_9f1982d6cbcb`, for the
+  exact-byte boundary re-bind only, not an adoption.
 Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
 attestation, not behavioural acceptance and not adoption or a global pin.
 

@@ -188,11 +188,14 @@ log, not only its 8 KiB tail:
   `build_failures` (the matched lines, at most 50, with tabs shown as `\t` and every other
   unprintable character escaped), `build_failures_count` and `compile_error` (the first error after
   a `# <package>` line, or null).
-- **Trust direction.** The log is the subject's to write, like its exit status. A test that prints
-  a fake marker turns its own kill into a finding, which fails closed. A real marker is written by
-  the go tool, and the mutant's code never runs when its package does not build. A campaign must not
-  filter go's output (`| grep -v FAIL`, say), or it can hide the marker. A line longer than 4096
-  bytes is never a signal.
+- **Trust direction: a heuristic, not a compiler attestation.** The log is the subject's to write,
+  like its exit status. A test that prints a fake marker turns its own kill into BUILD-FAILED, a
+  finding, which fails closed: the safe direction. A real marker is written by the go tool, and the
+  mutant's code never runs when its package does not build. A line longer than 4096 bytes is
+  ignored, never a signal. Filtered or unsupported tool output is not detected: a campaign must not
+  filter go's output (`| grep -v FAIL`, say), or it can hide the marker.
+- **Bounded memory, no hard I/O deadline.** The log is read as a stream of capped lines, so its
+  memory is bounded, but the read has no I/O deadline of its own (see the cooperative bounds below).
 - **Go only.** A Python module that fails to parse is classified by the exit rules above (unittest
   exits 1, so KILLED; pytest's collection error exits 2, NON-DISCRIMINATING unless declared). The
   Python analogue is TXE-9719.
@@ -242,9 +245,11 @@ K counts only KILLED, so "N/N killed" never includes a mutant that did not compi
 ## Retained evidence (TXE-9581)
 
 - `--retain-runs flagged` (the default) keeps every run directory of a mutant whose class is a
-  finding: its first run and its confirmation. The exception is BUILD-FAILED (TXE-9708): its
-  evidence, the matched lines, the compile error and the tail, is in the report, so its directory
-  (a whole tree copy) is not kept and does not count against `--max-retained-runs`.
+  finding: its first run and its confirmation. The exception is BUILD-FAILED (TXE-9708), an
+  explicit D3 policy exception to "all findings retained": its directory (a whole tree copy) is not
+  kept and does not count against `--max-retained-runs`, while its whole log (outside every mount,
+  in the work directory, which exit 5 keeps), the report and the classification evidence (the
+  matched lines, the compile error and the tail) are kept.
   `--retain-runs all` keeps every mutant run.
 - `report["retained"]` lists `{name, dir, log, outcomes, reason}`; stderr prints
   `retained: <name>: <dir>` for each, then `work directory kept: <path>`.
