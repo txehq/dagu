@@ -636,9 +636,10 @@ func TestStagehandWaitsForThePageAPressOpens(t *testing.T) {
 
 // serveFramedSearch serves a page built of frames, as older sites are,
 // whose menu frame posts a search into the content frame: Search at once,
-// Search later a moment after it is pressed, and Search with notice while
-// a window it opens says to wait, which the results close. The results are
-// answered a moment after the search is posted.
+// Search later a moment after it is pressed, Search with notice while a
+// window it opens says to wait, which the results close, and Search with
+// late notice likewise, whose results close the window two seconds after
+// they load. The results are answered a moment after the search is posted.
 func serveFramedSearch(t *testing.T) string {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -648,16 +649,22 @@ func serveFramedSearch(t *testing.T) string {
 			_, _ = io.WriteString(w, `<frameset cols="200,*"><frame src="/menu"><frame name="main" src="/home"></frameset>`)
 		case "/menu":
 			_, _ = io.WriteString(w, `<form id="search" method="post" action="/results" target="main"></form>
+<form id="late-search" method="post" action="/results?close=late" target="main"></form>
 <button onclick="document.getElementById('search').submit()">Search</button>
 <button onclick="setTimeout(() => document.getElementById('search').submit(), 200)">Search later</button>
-<button onclick="top.notice = window.open('/wait', 'notice', 'width=300,height=100'); document.getElementById('search').submit()">Search with notice</button>`)
+<button onclick="top.notice = window.open('/wait', 'notice', 'width=300,height=100'); document.getElementById('search').submit()">Search with notice</button>
+<button onclick="top.notice = window.open('/wait', 'notice', 'width=300,height=100'); document.getElementById('late-search').submit()">Search with late notice</button>`)
 		case "/home":
 			_, _ = io.WriteString(w, "<p>Home</p>")
 		case "/wait":
 			_, _ = io.WriteString(w, "<p>Searching</p>")
 		case "/results":
 			time.Sleep(1500 * time.Millisecond)
-			_, _ = io.WriteString(w, `<p>Road repair</p><script>if (top.notice) top.notice.close()</script>`)
+			closeNotice := "top.notice.close()"
+			if r.URL.Query().Get("close") == "late" {
+				closeNotice = "setTimeout(() => top.notice.close(), 2000)"
+			}
+			_, _ = io.WriteString(w, `<p>Road repair</p><script>if (top.notice) `+closeNotice+`</script>`)
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -667,8 +674,10 @@ func serveFramedSearch(t *testing.T) string {
 // A press that posts a form into another frame waits for the frame to load
 // the answer, so the next operation reads the results rather than the
 // frame as it was: a press replayed, one an act performs after its model
-// took a while to answer, which posts a moment after the act returns, and
-// one that opens a window, which the browser then shows in front.
+// took a while to answer, which posts a moment after the act returns, one
+// that opens a window, which the browser then shows in front, and one whose
+// window closes only after the press would have let it go, which waits no
+// longer than the window stays (TXE-9637).
 func TestStagehandWaitsForTheFrameAPressLoads(t *testing.T) {
 	t.Parallel()
 
@@ -695,6 +704,8 @@ func TestStagehandWaitsForTheFrameAPressLoads(t *testing.T) {
 	for name, tc := range map[string]struct {
 		generate generateFunc
 		press    func(context.Context, engine) error
+		// quiet, when set, replaces how long the page must go quiet.
+		quiet time.Duration
 	}{
 		"replay": {
 			generate: (&shopModel{}).generate,
@@ -703,6 +714,10 @@ func TestStagehandWaitsForTheFrameAPressLoads(t *testing.T) {
 		"window": {
 			generate: (&shopModel{}).generate,
 			press:    replayPress("xpath=/html[1]/frameset[1]/frame[1]/html[1]/body[1]/button[3]"),
+		},
+		"late window": {
+			generate: (&shopModel{}).generate,
+			press:    replayPress("xpath=/html[1]/frameset[1]/frame[1]/html[1]/body[1]/button[4]"),
 		},
 		"act": {
 			generate: slowModel(treeModel(where(buttonNamed("Search later")), "click")),
@@ -713,6 +728,12 @@ func TestStagehandWaitsForTheFrameAPressLoads(t *testing.T) {
 				}
 				return err
 			},
+			// The post begins 200 ms after the act returns, by the page's
+			// clock, and the wait watches the page for the quiet period
+			// after, by this process's clock. Nothing orders the two, and a
+			// loaded host let the default 500 ms end first (TXE-9637), so
+			// the period here leaves the post seconds to begin.
+			quiet: 5 * time.Second,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -722,6 +743,9 @@ func TestStagehandWaitsForTheFrameAPressLoads(t *testing.T) {
 			// A press returns once the page has settled, long before the wait
 			// for it would give up.
 			eng.(*stagehandEngine).settleWait = time.Minute
+			if tc.quiet > 0 {
+				eng.(*stagehandEngine).settleQuiet = tc.quiet
+			}
 
 			began := time.Now()
 			require.NoError(t, tc.press(t.Context(), eng))
