@@ -58,6 +58,21 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   resolved GOPROXY/GOSUMDB/GOPRIVATE/GONOPROXY/GONOSUMDB/GOINSECURE/GOTOOLCHAIN, the owned caches,
   and `GOWORK=off`, `GOENV=off`, so no caller variable can point Go at a live file. `--no-seed` skips
   this for a tree with no module dependencies.
+- **The seed's go follows the copy's go.mod (TXE-9667).** The runner reads go.mod's `go` and
+  `toolchain` lines as text. When the host's go (the first `go` on PATH, its `GOVERSION` read by
+  `go env`) satisfies the `go` line, or there is no go.mod or no `go` line, the host's go seeds, as
+  before. Otherwise the seed runs the official toolchain module
+  `<shared GOMODCACHE>/golang.org/toolchain@v0.0.1-<name>.<GOHOSTOS>-<GOHOSTARCH>/bin/go` in place,
+  with `GOTOOLCHAIN=local` and the same owned caches. `<name>` is the `toolchain` line when it is at
+  least the `go` line, else `go<go line>` (`go1.N.0` for a bare `1.N`). Go verified that module
+  against the checksum database when it extracted it into the shared cache. The runner never
+  downloads a toolchain: one that is absent, a link, not executable, or whose `VERSION` is not
+  `<name>` is refused with exit 2, the version and path named. Cache it once with
+  `GOTOOLCHAIN=<name> go version`. A go line or `GOVERSION` the runner cannot read is refused,
+  never guessed; a `devel` go counts as newer than every release. The report's `seed_go` records
+  which go seeded (`path`, `version`, `source`). Before TXE-9667 a host go older than go.mod's
+  `go` line, with `GOTOOLCHAIN=local` in the caller's go env file, refused every run at the seed
+  (TXE-9666: Homebrew go 1.27.3, dagu's go.mod at 1.27.4).
 - **Host checks after every run.** The identity (device, inode and, where the filesystem records
   one, birth time) of the shared GOMODCACHE, its `cache/download`, GOCACHE, GOPATH, HOME and the
   live tree; for each of those that held readable entries at the first check, that at least one of

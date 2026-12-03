@@ -17,7 +17,10 @@ runner owns the boundary, so no single test has to:
 - The seed is filled on the host, before any mutant runs, by `go mod download` from the unmutated
   tree with an owned GOMODCACHE and `GOPROXY=file://<shared GOMODCACHE>/cache/download,<caller
   proxy>`. Go only reads a file proxy, and `go mod download` runs no project code. `--no-seed`
-  skips it: then nothing reads the shared module cache and the container has GOPROXY=off.
+  skips it: then nothing reads the shared module cache and the container has GOPROXY=off. The
+  seed's go follows the copy's go.mod (TXE-9667): the host's go when it satisfies the go line,
+  otherwise the official toolchain already cached in the shared module cache, run in place with
+  GOTOOLCHAIN=local; one that is absent or not what its VERSION names is refused, never fetched.
 - After every sandboxed command the runner checks the host: the identity (device, inode and,
   where the filesystem records one, birth time: st_birthtime on macOS, statx on Linux) of the
   shared GOMODCACHE, its cache/download, GOCACHE, GOPATH, HOME and the live tree; for each of those
@@ -1836,6 +1839,8 @@ SEED_GO_FACTS = ("GOPROXY", "GOSUMDB", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "G
 # Variables the seed's network access may need, passed through unchanged.
 SEED_PASS = ("PATH", "HOME", "USER", "LANG", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy",
              "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
+# The host go's own version and platform, which choose the seed's go (seed_go, TXE-9667).
+HOST_GO_FACTS = ("GOVERSION", "GOHOSTOS", "GOHOSTARCH")
 
 
 def seed_env(seed: Path, shared_modcache: Path, facts: dict[str, str]) -> dict[str, str]:
@@ -1857,20 +1862,129 @@ def seed_env(seed: Path, shared_modcache: Path, facts: dict[str, str]) -> dict[s
     return env
 
 
+# ---------------------------------------------------------------- the seed's go (TXE-9667)
+#
+# The seed's go is chosen from the copy's go.mod, never left to whatever go is first on PATH: a host
+# go older than go.mod's go line (and a go env file holding GOTOOLCHAIN=local) refused every run at
+# the seed (TXE-9666). Then the seed runs the official toolchain module that go itself verified
+# against the checksum database when it extracted it into the shared module cache, in place and
+# read-only, with GOTOOLCHAIN=local. It is never downloaded here: a toolchain that is absent, or
+# whose VERSION is not its directory's name, is refused with the version and path named.
+
+# Go version strings as go.mod and GOVERSION write them: 1.N (a language version), 1.NbetaK,
+# 1.NrcK, 1.N.P. Their order is Go's own: 1.N < 1.NbetaK < 1.NrcK < 1.N.0 < 1.N.1.
+GO_VERSION_RE = re.compile(r"1\.(\d+)(?:\.(\d+)|(beta|rc)(\d+))?")
+GO_STAGE = {None: 0, "beta": 1, "rc": 2}
+
+
+def go_version_key(v: str) -> tuple[int, int, int, int] | None:
+    m = GO_VERSION_RE.fullmatch(v)
+    if not m:
+        return None
+    minor, patch, kind, pre = m.groups()
+    if patch is not None:
+        return int(minor), 3, int(patch), 0
+    return int(minor), GO_STAGE[kind], 0, int(pre or 0)
+
+
+def gomod_directives(gomod: Path) -> dict[str, str]:
+    """The go and toolchain directives of a go.mod, read as text (never by running go)."""
+    found: dict[str, str] = {}
+    for line in gomod.read_text(errors="replace").splitlines():
+        if line[:1] in (" ", "\t"):
+            continue  # inside a block: never a go or toolchain directive
+        words = line.split("//", 1)[0].split()
+        if len(words) == 2 and words[0] in ("go", "toolchain") and words[0] not in found:
+            found[words[0]] = words[1]
+    return found
+
+
+def toolchain_name(go_line: str) -> str:
+    """The release that satisfies a go line: 1.N (N >= 21) names no release, so it is go1.N.0."""
+    m = GO_VERSION_RE.fullmatch(go_line)
+    if m and m.group(2) is None and m.group(3) is None and int(m.group(1)) >= 21:
+        return f"go{go_line}.0"
+    return f"go{go_line}"
+
+
+def seed_go(pristine: Path, shared_modcache: Path, facts: dict[str, str], path: str | None) -> dict[str, str]:
+    """Which go seeds: {"path", "version", "source"}. The host's go (first on PATH) when the copy has
+    no go.mod, no go line, or one the host satisfies; otherwise the cached official toolchain."""
+    host = shutil.which("go", path=path)
+    if host is None:
+        raise Refused("no go on PATH to seed the module proxy with")
+    hostv = facts.get("GOVERSION", "").split(" ")[0]
+    chosen = {"path": host, "version": hostv, "source": "host"}
+    gomod = pristine / "go.mod"
+    if not gomod.is_file():
+        return chosen
+    d = gomod_directives(gomod)
+    need = d.get("go")
+    if need is None:
+        return chosen
+    need_key = go_version_key(need)
+    if need_key is None:
+        raise Refused(f"the copy's go.mod has a go line this runner cannot read ({need!r}); refusing to guess "
+                      "which go seeds it")
+    if hostv.startswith("devel"):
+        return chosen  # a development go is newer than every release, as go itself treats it
+    host_key = go_version_key(hostv[2:]) if hostv.startswith("go") else None
+    if host_key is None:
+        raise Refused(f"go env reported GOVERSION {hostv!r}, which this runner cannot read; it cannot tell "
+                      f"whether the host go satisfies go.mod's go {need}")
+    if host_key >= need_key:
+        return chosen
+    name = toolchain_name(need)
+    if "toolchain" in d:
+        tc = d["toolchain"]
+        tc_key = go_version_key(tc[2:]) if tc.startswith("go") else None
+        if tc_key is None:
+            raise Refused(f"the copy's go.mod has a toolchain line this runner cannot read ({tc!r})")
+        if tc_key >= need_key:
+            name = tc
+    goos, goarch = facts.get("GOHOSTOS", ""), facts.get("GOHOSTARCH", "")
+    if not goos or not goarch:
+        raise Refused("go env reported no GOHOSTOS/GOHOSTARCH; the seed cannot name the toolchain it needs")
+    tcdir = shared_modcache / "golang.org" / f"toolchain@v0.0.1-{name}.{goos}-{goarch}"
+    gobin = tcdir / "bin" / "go"
+    why = f"the copy's go.mod needs go >= {need} and the host go is {hostv}, so the seed uses the official " \
+          f"toolchain {name} from the shared module cache"
+    if not tcdir.is_dir() or not gobin.is_file():
+        raise Refused(f"{why}, and {gobin} is not there. This runner never downloads a toolchain: cache it "
+                      f"once with `GOTOOLCHAIN={name} go version` (go downloads and verifies it into the shared "
+                      "module cache), then run again")
+    if real(gobin) != gobin or not os.access(gobin, os.X_OK):
+        raise Refused(f"{why}, and {gobin} is a link or not executable; refusing to run it")
+    try:
+        version = (tcdir / "VERSION").read_text(errors="replace").splitlines()[0].strip()
+    except (OSError, IndexError):
+        version = ""
+    if version != name:
+        raise Refused(f"{why}, and {tcdir / 'VERSION'} says {version or 'nothing'!r}, not {name}; refusing a "
+                      "toolchain that is not what its directory names")
+    return {"path": str(gobin), "version": name, "source": "cached toolchain"}
+
+
 def seed_modules(args, work: WorkDir, pristine: Path, shared_modcache: Path, facts: dict[str, str],
-                 limit: float) -> None:
-    """Fill an owned module cache from the unmutated tree. Reads the shared cache only as a file proxy."""
+                 limit: float) -> dict[str, str]:
+    """Fill an owned module cache from the unmutated tree. Reads the shared cache only as a file proxy.
+    Returns which go seeded (seed_go)."""
     seed = work.path / "seed"
     seed.mkdir()  # go mod download creates nothing for a module with no dependencies
     env = seed_env(seed, shared_modcache, facts)
+    gosel = seed_go(pristine, shared_modcache, facts, env.get("PATH"))
+    if gosel["source"] != "host":
+        env["GOTOOLCHAIN"] = "local"  # the chosen toolchain runs as itself and never switches again
     try:
-        out = subprocess.run(["go", "mod", "download"], cwd=pristine, env=env, capture_output=True, text=True,
-                             timeout=limit)
+        out = subprocess.run([gosel["path"], "mod", "download"], cwd=pristine, env=env, capture_output=True,
+                             text=True, timeout=limit)
     except subprocess.TimeoutExpired as e:
         raise Stopped(f"seeding the module proxy took longer than {limit:.0f}s") from e
     (seed / "download.log").write_text(out.stdout + out.stderr)
     if out.returncode != 0:
-        raise Refused(f"seeding the module proxy failed (log {seed / 'download.log'}):\n{out.stderr[-2000:]}")
+        raise Refused(f"seeding the module proxy failed with {gosel['path']} ({gosel['source']}; log "
+                      f"{seed / 'download.log'}):\n{out.stderr[-2000:]}")
+    return gosel
 
 
 # ---------------------------------------------------------------- the node seed (TXE-8348)
@@ -3115,7 +3229,8 @@ def check_classification(p, args) -> None:
 
 def resolve_shared(args) -> tuple[Path, Path, Path, dict[str, str]]:
     """The shared GOMODCACHE, GOCACHE and GOPATH, and the caller's go settings the seed keeps."""
-    facts = go_env(["GOMODCACHE", "GOCACHE", "GOPATH", *SEED_GO_FACTS], dict(os.environ), args.deadline_at)
+    facts = go_env(["GOMODCACHE", "GOCACHE", "GOPATH", *SEED_GO_FACTS, *HOST_GO_FACTS], dict(os.environ),
+                   args.deadline_at)
     modcache = real(args.shared_modcache or facts["GOMODCACHE"])
     gocache = real(args.shared_gocache or facts["GOCACHE"])
     gopath = real(facts["GOPATH"].split(os.pathsep)[0])
@@ -3442,7 +3557,7 @@ def main(argv: list[str]) -> int:
         runner.ro_mounts = ro_mounts
         runner.room("seeding")
         if not args.no_seed and args.node_seed_build is None:
-            seed_modules(args, work, pristine, modcache, go_facts, runner.remaining("seeding"))
+            report["seed_go"] = seed_modules(args, work, pristine, modcache, go_facts, runner.remaining("seeding"))
             watch.verify(initial, "seeding the module proxy")
         if args.node_seed_build is not None:
             code = build_node_seed(args, runner, pristine, report)
