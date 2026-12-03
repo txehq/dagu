@@ -1051,9 +1051,7 @@ func (h *Handler) createAttemptForTask(ctx context.Context, task *coordinatorv1.
 			err: errors.Join(fmt.Errorf("failed to write initial status: %w", writeErr), closeErr)}
 	}
 
-	h.attemptsMu.Lock()
-	h.openAttempts[task.DagRunId] = attempt
-	h.attemptsMu.Unlock()
+	h.cacheOpenAttempt(ctx, task.DagRunId, attempt)
 
 	logger.Info(ctx, "Created DAGRun attempt for dispatched task",
 		tag.RunID(task.DagRunId),
@@ -1194,9 +1192,7 @@ func (h *Handler) createSubAttemptForTask(ctx context.Context, task *coordinator
 			err: errors.Join(fmt.Errorf("failed to write initial status: %w", writeErr), closeErr)}
 	}
 
-	h.attemptsMu.Lock()
-	h.openAttempts[task.DagRunId] = attempt
-	h.attemptsMu.Unlock()
+	h.cacheOpenAttempt(ctx, task.DagRunId, attempt)
 
 	logger.Info(ctx, "Created sub-DAG attempt for distributed execution",
 		tag.RunID(task.DagRunId),
@@ -2958,9 +2954,7 @@ func (h *Handler) bootstrapMissingSubAttempt(
 		runStatus.WorkerID = reportingWorkerID
 	}
 
-	h.attemptsMu.Lock()
-	h.openAttempts[runStatus.DAGRunID] = attempt
-	h.attemptsMu.Unlock()
+	h.cacheOpenAttempt(ctx, runStatus.DAGRunID, attempt)
 
 	return attempt, true, nil
 }
@@ -3248,9 +3242,7 @@ func (h *Handler) replaceOpenAttempt(
 		return nil, err
 	}
 
-	h.attemptsMu.Lock()
-	defer h.attemptsMu.Unlock()
-	h.openAttempts[cacheKey] = latestAttempt
+	h.cacheOpenAttempt(ctx, cacheKey, latestAttempt)
 	return latestAttempt, nil
 }
 
@@ -3287,10 +3279,56 @@ func (h *Handler) getOrOpenLocked(ctx context.Context, cacheKey string, finder f
 		return nil, err
 	}
 
+	// Another caller may have opened and cached the run's attempt since the
+	// read above: keep that one, so no open attempt is left uncached.
 	h.attemptsMu.Lock()
-	defer h.attemptsMu.Unlock()
-	h.openAttempts[cacheKey] = attempt
+	if cached, ok := h.openAttempts[cacheKey]; ok {
+		h.attemptsMu.Unlock()
+		h.closeDisplacedAttempt(ctx, cacheKey, attempt)
+		return cached, nil
+	}
+	h.cacheOpenAttemptLocked(cacheKey, attempt)
+	h.attemptsMu.Unlock()
 	return attempt, nil
+}
+
+// cacheOpenAttempt caches attempt as the open attempt of the run cacheKey
+// names, and closes the attempt it replaces, if any. Handler.Close closes only
+// cached attempts, so an attempt replaced without a close would keep its
+// status file open until a GC finalizer ran (TXE-9701).
+func (h *Handler) cacheOpenAttempt(ctx context.Context, cacheKey string, attempt dagrun.Attempt) {
+	h.attemptsMu.Lock()
+	displaced := h.cacheOpenAttemptLocked(cacheKey, attempt)
+	h.attemptsMu.Unlock()
+	if displaced != nil {
+		h.closeDisplacedAttempt(ctx, cacheKey, displaced)
+	}
+}
+
+// cacheOpenAttemptLocked is the only writer of openAttempts entries, which
+// TestOpenAttemptsHasOneWriter enforces. It returns the attempt it replaces,
+// if that is a different one, for the caller to close once attemptsMu is
+// released. attemptsMu must be held.
+func (h *Handler) cacheOpenAttemptLocked(cacheKey string, attempt dagrun.Attempt) dagrun.Attempt {
+	displaced, ok := h.openAttempts[cacheKey]
+	h.openAttempts[cacheKey] = attempt
+	if !ok || displaced == attempt {
+		return nil
+	}
+	return displaced
+}
+
+// closeDisplacedAttempt closes an open attempt that is no longer cached. A
+// status write still in flight on it fails with ErrStatusFileNotOpen, which
+// the report path returns to the worker; the attempt has been superseded.
+func (h *Handler) closeDisplacedAttempt(ctx context.Context, cacheKey string, attempt dagrun.Attempt) {
+	if err := attempt.Close(context.WithoutCancel(ctx)); err != nil {
+		logger.Warn(ctx, "Failed to close displaced attempt",
+			tag.RunID(cacheKey),
+			tag.AttemptID(attempt.ID()),
+			tag.Error(err),
+		)
+	}
 }
 
 // StreamLogs receives log streams from workers and writes them to local filesystem.
