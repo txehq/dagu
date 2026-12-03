@@ -8,6 +8,7 @@ package mutate_test
 import (
 	"archive/zip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -271,12 +272,20 @@ func appendTo(t *testing.T, p, text string) {
 //   - copy: as the runner calls it, then the copy's entries and their modes, as JSON;
 //   - run-copy: then overwrites the source's bin/go and runs the copy's bin/go, printing its output;
 //   - concurrent <rel>: the source file rel grows while it is being read;
-//   - appears: a new file appears in the source's top directory after it was listed;
+//   - appears: a new file appears in the source's top directory after the copy listed it, when the
+//     check walk starts;
 //   - maxfiles/maxbytes/maxdepth <n>: with that bound;
-//   - deadline: with a deadline already passed.
+//   - deadline: with a deadline already passed;
+//   - rewalk-deadline: the clock passes the deadline when the check walk starts;
+//   - rewalk-cap <n>: with the entry bound n, which the copy fits, and 1000 new entries in the
+//     source's top directory when the check walk starts; then prints "rewalk-pulled <k>", the
+//     directory entries the check walk pulled from its listings after it started (a walk that
+//     lists or sorts a directory whole pulls all 1020).
 //
-// The bounds and the read seam are patched in the loaded module only: the runner takes no flag or
-// variable that changes them.
+// The check walk's start is seen as the second listing of the source's top directory, known by its
+// device and inode (the copy lists it first; the destination is listed too, and is not it). The bounds, the
+// read seam, the clock and the listing are patched in the loaded module only: the runner takes no
+// flag or variable that changes them.
 const copyProg = `
 import importlib.util, json, os, stat, subprocess, sys, time
 from pathlib import Path
@@ -291,6 +300,51 @@ if mode == "maxdepth": ms.TOOLCHAIN_MAX_DEPTH = int(arg)
 if mode == "deadline": deadline = time.monotonic() - 1
 orig = ms.read_chunk
 fired = []
+class Clock:
+    """The runner's time module, with monotonic able to jump forward."""
+    def __init__(self): self.offset = 0.0
+    def monotonic(self): return time.monotonic() + self.offset
+    def __getattr__(self, name): return getattr(time, name)
+clock = Clock()
+ms.time = clock
+rewalk_pulled = [0]
+class Listing:
+    """A directory listing that counts the entries pulled from it after the check walk started."""
+    def __init__(self, it): self.it = it
+    def __enter__(self): self.it.__enter__(); return self
+    def __exit__(self, *a): return self.it.__exit__(*a)
+    def __iter__(self): return self
+    def __next__(self):
+        e = next(self.it)
+        if fired:
+            rewalk_pulled[0] += 1
+        return e
+def on_rewalk(hook):
+    """Run hook when the source's top directory is listed a second time (the check walk)."""
+    real_os = os
+    top = os.stat(src)
+    listings = [0]
+    class Os:
+        def __getattr__(self, name): return getattr(real_os, name)
+        def scandir(self, fd):
+            if isinstance(fd, int):
+                st = real_os.fstat(fd)
+                if (st.st_dev, st.st_ino) == (top.st_dev, top.st_ino):
+                    listings[0] += 1
+                    if listings[0] == 2 and not fired:
+                        fired.append(1)
+                        hook()
+            return Listing(real_os.scandir(fd))
+    ms.os = Os()
+if mode == "rewalk-deadline":
+    def jump(): clock.offset = 1e6
+    on_rewalk(jump)
+if mode == "rewalk-cap":
+    ms.TOOLCHAIN_MAX_FILES = int(arg)
+    def flood():
+        for i in range(1000):
+            (src / f"flood-{i:04d}").write_text("")
+    on_rewalk(flood)
 if mode == "concurrent":
     target = src / arg
     def changing(fd):
@@ -301,16 +355,15 @@ if mode == "concurrent":
         return orig(fd)
     ms.read_chunk = changing
 if mode == "appears":
-    def appearing(fd):
-        if not fired:
-            fired.append(1)
-            (src / "AAA-late").write_text("late\n")
-        return orig(fd)
-    ms.read_chunk = appearing
+    on_rewalk(lambda: (src / "AAA-late").write_text("late\n"))
 try:
-    h1 = ms.copy_toolchain(src, dest, prefix, deadline)
+    ident = ms.make_owned_dir(dest)
+    h1 = ms.copy_toolchain(src, dest, ident, prefix, deadline)
 except ms.Refused as e:
-    print("refused:", e); sys.exit(0)
+    print("refused:", e)
+    if mode == "rewalk-cap":
+        print("rewalk-pulled", rewalk_pulled[0])
+    sys.exit(0)
 except ms.Stopped as e:
     print("stopped:", e); sys.exit(0)
 print("ok", h1)
@@ -424,6 +477,22 @@ func TestToolchainCopy(t *testing.T) {
 		out, _ := run(t, "deadline", extract(t))
 		assert.Contains(t, out, "stopped:")
 	})
+	// Root's review of b46db977, finding 2: the check walk had no deadline and no entry bound.
+	t.Run("the deadline passes during the check walk", func(t *testing.T) {
+		out, _ := run(t, "rewalk-deadline", extract(t))
+		assert.Contains(t, out, "stopped:", "the check walk spends the same time bound")
+	})
+	t.Run("more entries than the bound appear before the check walk", func(t *testing.T) {
+		// 12 files and 8 directories: the copy fits a bound of 20 exactly.
+		out, _ := run(t, "rewalk-cap", extract(t), "20")
+		assert.Contains(t, out, "refused:")
+		var k int
+		i := strings.Index(out, "rewalk-pulled ")
+		require.GreaterOrEqual(t, i, 0, out)
+		_, err := fmt.Sscanf(out[i:], "rewalk-pulled %d", &k)
+		require.NoError(t, err, out)
+		assert.LessOrEqual(t, k, 21, "the check walk stops as it lists, within the bound, never after listing all 1020")
+	})
 	t.Run("a destination that already exists is refused", func(t *testing.T) {
 		src := extract(t)
 		destRoot := t.TempDir()
@@ -432,5 +501,98 @@ func TestToolchainCopy(t *testing.T) {
 		out, err := exec.Command(python(t), "-I", "-B", "-c", copyProg, script(t, "mutate-sandboxed.py"), "copy", src, dest, prefix).CombinedOutput()
 		require.NoError(t, err, string(out))
 		assert.Contains(t, string(out), "refused:")
+	})
+}
+
+// seedProg loads the runner as a module and drives its seed with stand-ins for the run's work
+// directory and budget (the Runner's room and remaining), over a fake cached toolchain src whose
+// .ziphash is zh:
+//   - pre-existing: <work>/seed-toolchain already exists, holding a file the runner did not write;
+//     seed_toolchain must refuse it and leave it, file and all;
+//   - post-copy-deadline: seed_modules, with seed_go choosing src and seed_env returning an empty
+//     environment, finds the budget spent at "seeding", after a successful copy; the copy must be
+//     removed all the same.
+//
+// It prints the outcome, then whether the pre-existing file was kept or whether the copy is left.
+const seedProg = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("ms", sys.argv[1])
+ms = importlib.util.module_from_spec(spec); sys.modules["ms"] = ms; spec.loader.exec_module(ms)
+mode, src, zh, workdir, prefix, pristine = sys.argv[2], sys.argv[3], sys.argv[4], Path(sys.argv[5]), sys.argv[6], Path(sys.argv[7])
+class Work:
+    path = workdir
+class Budget:
+    deadline = None
+    def room(self, what, sources=(), skip=()):
+        pass
+    def remaining(self, what):
+        if mode == "post-copy-deadline" and what == "seeding":
+            raise ms.Stopped("the budget was spent after the copy")
+        return 60.0
+gosel = {"path": src + "/bin/go", "version": "go1.27.4", "source": "cached toolchain", "dir": src,
+         "prefix": prefix, "ziphash": zh, "why": "the seed needs go1.27.4"}
+dest = workdir / "seed-toolchain"
+if mode == "pre-existing":
+    dest.mkdir()
+    (dest / "keep").write_text("not the runner's\n")
+    try:
+        ms.seed_toolchain(gosel, Work(), Budget())
+        print("ran")
+    except ms.Refused as e:
+        print("refused:", e)
+    print("kept" if (dest / "keep").is_file() else "DELETED")
+if mode == "post-copy-deadline":
+    ms.seed_go = lambda *a, **k: dict(gosel)
+    ms.seed_env = lambda *a, **k: {}
+    try:
+        ms.seed_modules(None, Work(), pristine, Path(src), {}, Budget())
+        print("ran")
+    except ms.Stopped as e:
+        print("stopped:", e)
+    print("copy left" if dest.exists() else "copy removed")
+`
+
+// TestSeedToolchainOwnedCopy covers root's review of b46db977, findings 1 and 3: the toolchain's
+// copy is removed only when this run created it (a seed-toolchain that already exists is refused
+// and left as it is), and it is removed whatever stops the seed after the copy, including the
+// budget check before the download.
+func TestSeedToolchainOwnedCopy(t *testing.T) {
+	const prefix = "golang.org/toolchain@v0.0.1-go1.27.4.testos-testarch"
+	setup := func(t *testing.T) (string, string, string, string) {
+		root := t.TempDir()
+		src := filepath.Join(root, "cache", "toolchain")
+		files := fakeToolchainFiles("#!/bin/sh\nexit 0\n", "go1.27.4")
+		for _, f := range files {
+			p := filepath.Join(src, filepath.FromSlash(f.rel))
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+			require.NoError(t, os.WriteFile(p, []byte(f.body), f.mode))
+		}
+		zh := filepath.Join(root, "cache", "toolchain.ziphash")
+		require.NoError(t, os.WriteFile(zh, []byte(zipHash(t, src, prefix, files)), 0o644))
+		work := filepath.Join(root, "work")
+		pristine := filepath.Join(root, "pristine")
+		require.NoError(t, os.MkdirAll(work, 0o755))
+		require.NoError(t, os.MkdirAll(pristine, 0o755))
+		writableOnCleanup(t, work)
+		return src, zh, work, pristine
+	}
+	run := func(t *testing.T, mode string) string {
+		src, zh, work, pristine := setup(t)
+		out, err := exec.Command(python(t), "-I", "-B", "-c", seedProg, script(t, "mutate-sandboxed.py"), mode,
+			src, zh, work, prefix, pristine).CombinedOutput()
+		require.NoError(t, err, string(out))
+		return string(out)
+	}
+	t.Run("a seed-toolchain that already exists is refused and kept", func(t *testing.T) {
+		out := run(t, "pre-existing")
+		assert.Contains(t, out, "refused:")
+		assert.Contains(t, out, "already exists")
+		assert.Contains(t, out, "\nkept\n", "the runner removes only a copy it created")
+	})
+	t.Run("a budget spent after the copy still removes the copy", func(t *testing.T) {
+		out := run(t, "post-copy-deadline")
+		assert.Contains(t, out, "stopped:")
+		assert.Contains(t, out, "\ncopy removed\n")
 	})
 }

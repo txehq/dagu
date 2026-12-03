@@ -340,17 +340,21 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
 - `txe/mutate/fixture-demo.py` (836458c6): `review_evidence` is root's scoped exact-byte source review,
   `msg_8aa61a2eb4f7`, and `owner_ack` is the current custodian's (cc3-s975c73) acknowledgment of the same,
   `msg_47e1330eb699`.
-- `txe/mutate/mutate-sandboxed.py` (b46db977, the TXE-9677 bytes: 82465108 with the cached toolchain never run in
+- `txe/mutate/mutate-sandboxed.py` (05f7bd0f, the TXE-9677 bytes: 82465108 with the cached toolchain never run in
   place: its .ziphash read once, O_NOFOLLOW, as one h1; the toolchain copied into the work directory, every
   directory opened O_DIRECTORY|O_NOFOLLOW relative to its parent and every file O_NOFOLLOW|O_NONBLOCK, the exact
   bytes written hashed; the copy run only when its dirhash h1 equals the .ziphash, its files 0500 where go marks them
-  executable and 0400 otherwise, its directories 0500, and removed after the seed; refused on a missing or malformed
-  .ziphash, a symlink, special file or newline name, a change during the copy, a passed bound (files, bytes, depth;
-  time stops it) or a hash mismatch, the only exemption go's own go.mod copy beside an identical _go.mod; corruption
+  executable and 0400 otherwise, its directories 0500, and removed after the seed whatever the outcome, only while it
+  is the directory this run created (device and inode at creation); refused on a missing or malformed .ziphash, a
+  symlink, special file or newline name, a change during the copy, a seed-toolchain that already exists (kept), a
+  passed bound (files, bytes, depth, each spent per entry as both walks stream each directory; time stops it) or a
+  hash mismatch, the only exemption go's own go.mod copy beside an identical _go.mod; corruption
   detection under the trusted-host, trusted-cache model, not independent authenticity: the .ziphash is mutable with
   the tree, so a deliberate coordinated replacement is out of scope, and exec bits are not hashed; no container
   mount, network or flag changes): PENDING. The row still carries the evidence for 82465108 below until root's
-  exact-byte review of b46db977 and the custodian's (cc3) acknowledgment of the same bytes replace it.
+  exact-byte review of 05f7bd0f and the custodian's (cc3) acknowledgment of the same bytes replace it. Root held
+  b46db977 on three findings (removal of a seed-toolchain it did not create, unbounded check walk and listings,
+  a copy left when the budget check after it stopped the seed); 05f7bd0f fixes them.
 Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
 attestation, not behavioural acceptance and not adoption or a global pin.
 

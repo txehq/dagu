@@ -1888,7 +1888,8 @@ def seed_env(seed: Path, shared_modcache: Path, facts: dict[str, str]) -> dict[s
 # The cached toolchain is never run in place (TXE-9677). copy_toolchain copies it into an owned
 # directory under the work directory, hashing the exact bytes it writes, and the seed runs that
 # copy only when its h1 equals the module's .ziphash, the hash go recorded when it extracted the
-# module (read once, before the copy). The copy is removed after the seed, whatever the outcome.
+# module (read once, before the copy). The copy is removed after the seed, whatever the outcome,
+# and only while it is still the directory this run created (make_owned_dir's device and inode).
 #
 # Threat model (cc3's ruling and root's conditions, TXE-9677): the sandbox defends against mutants
 # and mis-run tools, and neither gets a mount of the shared cache. The residual risk is an
@@ -2083,34 +2084,59 @@ def file_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def copy_toolchain(src: Path, dest: Path, prefix: str, deadline: float | None) -> str:
-    """Copy the toolchain tree src into dest (created here, never an existing directory), hashing
-    each file's bytes as they are written, and return the copy's dirhash h1 under prefix (module
-    path@version). Every directory is opened relative to its parent with O_NOFOLLOW and every file
-    with O_NOFOLLOW|O_NONBLOCK, so no link is followed and nothing outside src is read. Refused: a
-    symlink, a special file, a name with a newline, a file that changes while it is read, an entry
-    that appears, goes or changes before the copy ends (src is walked again afterwards), and more
-    files, bytes or levels than the bounds. Stopped: the deadline passes. The copy's files are
-    0o500 (toolchain_exec) or 0o400 and its directories 0o500."""
+def make_owned_dir(dest: Path) -> tuple[int, int]:
+    """Create dest, mode 0o700, and return its (device, inode): the identity that proves this run
+    created it. A dest that already exists is refused and left exactly as it is."""
+    try:
+        os.mkdir(dest, 0o700)
+    except FileExistsError:
+        raise Refused(f"{dest} already exists; the toolchain is copied only into a new directory this run "
+                      "creates, and an existing one is left as it is") from None
+    st = os.lstat(dest)
+    return st.st_dev, st.st_ino
+
+
+def copy_toolchain(src: Path, dest: Path, ident: tuple[int, int], prefix: str, deadline: float | None) -> str:
+    """Copy the toolchain tree src into dest, the empty directory make_owned_dir created with
+    identity ident, hashing each file's bytes as they are written, and return the copy's dirhash h1
+    under prefix (module path@version). Every directory is opened relative to its parent with
+    O_NOFOLLOW and every file with O_NOFOLLOW|O_NONBLOCK, so no link is followed and nothing outside
+    src is read. Directories are listed as a stream (os.scandir on a descriptor, never sorted or
+    listed whole), with the deadline and the entry bound checked per entry, in the copy and in the
+    check walk that follows it. Refused: a symlink, a special file, a name with a newline, a file that
+    changes while it is read, an entry that appears, goes or changes before the copy ends (src is
+    walked again afterwards), and more entries, bytes or levels than the bounds, in either walk.
+    Stopped: the deadline passes, in either walk. The copy's files are 0o500 (toolchain_exec) or
+    0o400 and its directories 0o500."""
     dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     rflags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     digests: dict[str, str] = {}
     seen: dict[str, tuple] = {}
-    total = [0, 0]  # files and directories, bytes
+    total = [0]  # bytes copied
 
     def tick() -> None:
         if deadline is not None and time.monotonic() >= deadline:
             raise Stopped(f"copying the seed's toolchain from {src} passed its time bound (the command budget, "
                           f"at most {TOOLCHAIN_COPY_SECONDS:.0f}s)")
 
-    def count() -> None:
-        total[0] += 1
-        if total[0] > TOOLCHAIN_MAX_FILES:
-            raise Refused(f"{src} holds more than {TOOLCHAIN_MAX_FILES} files and directories; refusing to copy it")
+    def entries(fd: int, depth: int, counted: dict, what: str):
+        """The names in the directory open at fd, as the listing streams them: each one spends the
+        deadline and the entry bound (counted holds the walk's entries so far) before it is used."""
+        if depth > TOOLCHAIN_MAX_DEPTH:
+            raise Refused(f"{src} nests deeper than {TOOLCHAIN_MAX_DEPTH} levels{what}; refusing to copy it")
+        with os.scandir(fd) as it:
+            for e in it:
+                tick()
+                if len(counted) >= TOOLCHAIN_MAX_FILES:
+                    raise Refused(f"{src} holds more than {TOOLCHAIN_MAX_FILES} files and directories{what}; "
+                                  "refusing to copy it")
+                yield e.name
+
+    def kind(st: os.stat_result) -> tuple:
+        return (stat.S_IFMT(st.st_mode),) + (file_sig(st) if stat.S_ISREG(st.st_mode) else ())
 
     def entry(sfd: int, name: str, rel: str) -> os.stat_result:
-        tick()
         if "\n" in name:
             raise Refused(f"{src}/{reprlib.repr(rel)} has a newline in its name, which a module never holds")
         st = os.stat(name, dir_fd=sfd, follow_symlinks=False)
@@ -2133,8 +2159,8 @@ def copy_toolchain(src: Path, dest: Path, prefix: str, deadline: float | None) -
                 n = 0
                 while chunk := read_chunk(fd):
                     n += len(chunk)
-                    total[1] += len(chunk)
-                    if total[1] > TOOLCHAIN_MAX_BYTES:
+                    total[0] += len(chunk)
+                    if total[0] > TOOLCHAIN_MAX_BYTES:
                         raise Refused(f"{src} holds more than {TOOLCHAIN_MAX_BYTES} bytes; refusing to copy it")
                     h.update(chunk)
                     view = memoryview(chunk)
@@ -2152,15 +2178,10 @@ def copy_toolchain(src: Path, dest: Path, prefix: str, deadline: float | None) -
         digests[rel] = h.hexdigest()
 
     def walk(sfd: int, dfd: int, rel_dir: str, depth: int) -> None:
-        if depth > TOOLCHAIN_MAX_DEPTH:
-            raise Refused(f"{src} nests deeper than {TOOLCHAIN_MAX_DEPTH} levels; refusing to copy it")
-        with os.scandir(sfd) as it:
-            names = sorted(e.name for e in it)
-        for name in names:
+        for name in entries(sfd, depth, seen, ""):
             rel = rel_dir + name
             st = entry(sfd, name, rel)
-            count()
-            seen[rel] = (stat.S_IFMT(st.st_mode),) + (file_sig(st) if stat.S_ISREG(st.st_mode) else ())
+            seen[rel] = kind(st)
             if stat.S_ISREG(st.st_mode):
                 copy_file(sfd, dfd, name, rel, st)
                 continue
@@ -2179,17 +2200,15 @@ def copy_toolchain(src: Path, dest: Path, prefix: str, deadline: float | None) -
                 os.close(child)
 
     def rewalk(sfd: int, rel_dir: str, found: dict[str, tuple], depth: int) -> None:
-        if depth > TOOLCHAIN_MAX_DEPTH:
-            raise Refused(f"{src} changed while the toolchain was being copied (it nests deeper now)")
-        with os.scandir(sfd) as it:
-            names = sorted(e.name for e in it)
-        for name in names:
+        """The check walk: every entry of src again, under the same deadline and entry bound."""
+        for name in entries(sfd, depth, found, " (while checking that it held still)"):
             rel = rel_dir + name
-            if len(found) > len(seen):
-                break
             st = os.stat(name, dir_fd=sfd, follow_symlinks=False)
-            found[rel] = (stat.S_IFMT(st.st_mode),) + (file_sig(st) if stat.S_ISREG(st.st_mode) else ())
-            if stat.S_ISDIR(st.st_mode) and seen.get(rel) == found[rel]:
+            found[rel] = kind(st)
+            if found[rel] != seen.get(rel):
+                raise Refused(f"{src} changed while the toolchain was being copied (first: {reprlib.repr(rel)}); "
+                              "refusing a toolchain that is not still")
+            if stat.S_ISDIR(st.st_mode):
                 child = os.open(name, dflags, dir_fd=sfd)
                 try:
                     rewalk(child, rel + "/", found, depth + 1)
@@ -2201,19 +2220,20 @@ def copy_toolchain(src: Path, dest: Path, prefix: str, deadline: float | None) -
     except OSError as e:
         raise Refused(f"{src} cannot be opened as a plain directory ({e.strerror}); refusing to copy it") from None
     try:
-        try:
-            dest.mkdir(mode=0o700)
-        except FileExistsError:
-            raise Refused(f"{dest} already exists; the toolchain is copied only into a new directory") from None
         dtop = os.open(dest, dflags)
         try:
+            if file_sig(os.fstat(dtop))[:2] != ident:
+                raise Refused(f"{dest} is not the directory this run created for the toolchain's copy")
+            with os.scandir(dtop) as it:
+                if any(True for _ in it):
+                    raise Refused(f"{dest} is not empty; the toolchain is copied only into an empty directory")
             walk(top, dtop, "", 1)
             found: dict[str, tuple] = {}
             rewalk(top, "", found, 1)
-            if found != seen:
-                changed = sorted(set(found.items()) ^ set(seen.items()))
-                raise Refused(f"{src} changed while the toolchain was being copied (first: "
-                              f"{reprlib.repr(changed[0][0])}); refusing a toolchain that is not still")
+            if len(found) != len(seen):
+                gone = next(rel for rel in seen if rel not in found)
+                raise Refused(f"{src} changed while the toolchain was being copied (first: {reprlib.repr(gone)}); "
+                              "refusing a toolchain that is not still")
             os.fchmod(dtop, 0o500)
         finally:
             os.close(dtop)
@@ -2232,37 +2252,41 @@ def copy_toolchain(src: Path, dest: Path, prefix: str, deadline: float | None) -
     return "h1:" + base64.b64encode(summary.digest()).decode()
 
 
-def seed_toolchain(gosel: dict[str, str], work: WorkDir, runner: "Runner") -> dict[str, str]:
+def seed_toolchain(gosel: dict[str, str], work: WorkDir, runner: "Runner") -> tuple[dict[str, str], tuple[Path, tuple[int, int]]]:
     """Copy the cached toolchain seed_go chose into the work directory and return the selection
     with path set to the copy's bin/go, once the copy's h1 equals the .ziphash (read once, before
-    the copy). Refused, with the version and paths named, otherwise; the copy is then removed."""
+    the copy), together with the copy's (path, identity) for remove_toolchain_copy. The caller owns
+    that removal from here on. Refused, with the version and paths named, otherwise; a copy this
+    run created is then removed, and a seed-toolchain that already existed is refused and kept."""
     why = gosel["why"]
     want = read_ziphash(Path(gosel["ziphash"]), why)
     runner.room("copying the seed's toolchain", (Path(gosel["dir"]),))
     dest = work.path / "seed-toolchain"
     deadline = time.monotonic() + min(runner.remaining("copying the seed's toolchain"), TOOLCHAIN_COPY_SECONDS)
+    ident = make_owned_dir(dest)  # refused, and nothing removed, when dest already exists
     try:
-        got = copy_toolchain(Path(gosel["dir"]), dest, gosel["prefix"], deadline)
+        got = copy_toolchain(Path(gosel["dir"]), dest, ident, gosel["prefix"], deadline)
         if got != want:
             raise Refused(f"{why}, and its files hash to {got}, not the {want} that {gosel['ziphash']} recorded "
                           f"when go extracted {gosel['version']}; refusing a toolchain that changed after "
                           f"extraction (cached at {gosel['dir']})")
     except BaseException:
-        remove_toolchain_copy(dest)
+        remove_toolchain_copy(dest, ident)
         raise
-    return {"path": str(dest / "bin" / "go"), "version": gosel["version"], "source": "cached toolchain",
-            "copied_from": gosel["dir"], "h1": got}
+    return ({"path": str(dest / "bin" / "go"), "version": gosel["version"], "source": "cached toolchain",
+             "copied_from": gosel["dir"], "h1": got}, (dest, ident))
 
 
-def remove_toolchain_copy(dest: Path) -> None:
-    """Remove the toolchain's owned copy, and nothing else: dest is the work directory's own
-    seed-toolchain, removed only while it is a plain directory (never through a link)."""
+def remove_toolchain_copy(dest: Path, ident: tuple[int, int]) -> None:
+    """Remove the toolchain's owned copy, and nothing else: dest is removed only while it is still
+    the plain directory this run created (make_owned_dir's identity), never through a link. One
+    that is gone is left gone; one that is no longer that directory is refused and left."""
     try:
         st = os.lstat(dest)
     except FileNotFoundError:
         return
-    if not stat.S_ISDIR(st.st_mode):
-        raise Refused(f"{dest} is no longer a directory; leaving it")
+    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != ident:
+        raise Refused(f"{dest} is no longer the directory this run created for the toolchain's copy; leaving it")
     remove_owned_tree(dest)
 
 
@@ -2278,16 +2302,19 @@ def seed_modules(args, work: WorkDir, pristine: Path, shared_modcache: Path, fac
     env = seed_env(seed, shared_modcache, facts)
     runner.remaining("choosing the seed's go")  # Stopped when the budget is already spent
     gosel = seed_go(pristine, shared_modcache, env, runner.deadline)
-    if gosel["source"] == "cached toolchain":
-        gosel = seed_toolchain(gosel, work, runner)  # the owned, hash-checked copy (TXE-9677)
-    limit = runner.remaining("seeding")
+    owned = None  # the toolchain's copy, once seed_toolchain hands it over (TXE-9677)
     try:
-        out = subprocess.run([gosel["path"], "mod", "download"], cwd=pristine, env=env, capture_output=True,
-                             text=True, timeout=limit)
-    except subprocess.TimeoutExpired as e:
-        raise Stopped(f"seeding the module proxy took longer than {limit:.0f}s") from e
+        if gosel["source"] == "cached toolchain":
+            gosel, owned = seed_toolchain(gosel, work, runner)  # the owned, hash-checked copy
+        limit = runner.remaining("seeding")  # inside: a budget spent here still removes the copy
+        try:
+            out = subprocess.run([gosel["path"], "mod", "download"], cwd=pristine, env=env, capture_output=True,
+                                 text=True, timeout=limit)
+        except subprocess.TimeoutExpired as e:
+            raise Stopped(f"seeding the module proxy took longer than {limit:.0f}s") from e
     finally:
-        remove_toolchain_copy(work.path / "seed-toolchain")
+        if owned is not None:
+            remove_toolchain_copy(*owned)
     (seed / "download.log").write_text(out.stdout + out.stderr)
     if out.returncode != 0:
         raise Refused(f"seeding the module proxy failed with {gosel['path']} ({gosel['source']}; log "

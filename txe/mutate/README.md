@@ -88,12 +88,15 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   the `_go.mod`'s. Refused with exit 2, the version and paths named, never run: a missing or malformed
   `.ziphash`; a symlink, a special file or a name with a newline in the tree; a file that changes, or
   an entry that appears, goes or changes, during the copy (the tree is walked again afterwards); more
-  than 50000 files and directories, 2 GiB or 64 levels; and a copy whose `h1` is not the `.ziphash`
-  (a changed, deleted or extra file). The copy's time is bounded by the command budget and at most
-  300 s (exit 6). The copy's files are mode 0500 when go itself marks them executable (everything
+  than 50000 files and directories, 2 GiB or 64 levels; a `seed-toolchain` that already exists (it is
+  left as it is); and a copy whose `h1` is not the `.ziphash` (a changed, deleted or extra file). Both
+  walks, the copy and the check after it, read each directory as a stream and spend the deadline and
+  the entry bound per entry, never listing or sorting a directory whole. The time bound is the
+  command budget and at most 300 s (exit 6). The copy's files are mode 0500 when go itself marks them executable (everything
   under `bin` and `pkg/tool`, and `lib` files named `go_?*_?*_exec`) and 0400 otherwise, whatever
   their modes in the cache, and its directories are 0500. The copy is removed after the seed, whatever
-  the outcome. It costs about 1.3 s for go1.27.4 darwin-arm64 (12072 files, 222.9 MB), plus about
+  the outcome (a refusal, a stop, or the budget check before the download), and only while it is still
+  the directory this run created (its device and inode at creation). It costs about 1.3 s for go1.27.4 darwin-arm64 (12072 files, 222.9 MB), plus about
   0.55 s to remove, and is paid only when the host go is older than the go line.
   **Threat model.** The sandbox defends against mutants and mis-run tools, and neither gets a mount of
   the shared cache. The residual risk is an accidental or partial change to the cache, and the
