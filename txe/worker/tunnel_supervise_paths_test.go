@@ -410,6 +410,12 @@ func waitForOutput(t *testing.T, s *supervised, want string) {
 		select {
 		case <-wake:
 		case err := <-s.done:
+			// A write and the exit can both be ready, and select picks either: look once more,
+			// and leave the exit in s.done for the caller's s.exit.
+			if strings.Contains(s.stderr.String(), want) {
+				s.done <- err
+				return
+			}
 			t.Fatalf("supervisor exited (%v) before %q; output:\n%s", err, want, s.stderr)
 		case <-limit:
 			t.Fatalf("no %q within %s; output:\n%s", want, hangLimit, s.stderr)
@@ -420,8 +426,13 @@ func waitForOutput(t *testing.T, s *supervised, want string) {
 // releaseHeld lets a "held" fake go on by opening its FIFO for writing. The open blocks until the
 // fake has opened the FIFO for reading: a failing round shows only that the fake is not serving,
 // not that it has reached its open yet (a slow start looks the same to the probes), so the release
-// waits for the reader rather than assuming one. It fails if the supervisor exits first or nothing
-// opens within hangLimit; a cleanup then opens the read end so that the blocked open returns.
+// waits for the reader rather than assuming one. It fails if nothing opens within hangLimit; a
+// cleanup then opens the read end so that the blocked open returns.
+//
+// It does not watch the supervisor's exit: a released fake is refused and exits at once, and so
+// may the supervisor, before this function has read the release, and a select with both ready
+// picks either (TXE-9752 review). The exit stays in s.done for the caller's s.exit; a fake that
+// dies before it reaches its open fails here at hangLimit, with the output.
 func releaseHeld(t *testing.T, s *supervised, hold string) {
 	t.Helper()
 	released := make(chan error, 1)
@@ -440,8 +451,6 @@ func releaseHeld(t *testing.T, s *supervised, hold string) {
 	select {
 	case err := <-released:
 		require.NoError(t, err)
-	case err := <-s.done:
-		t.Fatalf("supervisor exited (%v) before the held fake was released; output:\n%s", err, s.stderr)
 	case <-time.After(hangLimit):
 		t.Fatalf("the held fake never opened %s within %s; output:\n%s", hold, hangLimit, s.stderr)
 	}
