@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -521,86 +522,128 @@ func chatStep(name string, depends ...string) ir.Step {
 	return newStep(name, withDepends(depends...), withExecutorType(ir.ExecutorTypeChat))
 }
 
-// waitForNodeStatus polls until the named node reaches the given status or
-// the timeout expires.
-func waitForNodeStatus(plan *runtime.Plan, name string, status ir.NodeStatus, timeout time.Duration) {
-	deadline := time.After(timeout)
+// pollUntil calls cond every 5 ms until it reports true or returns an error,
+// and returns that error. It sets no wall-clock deadline, and that is safe
+// because go test -timeout still catches a condition that never comes: it
+// fails the test binary, after 10 minutes by default (CI's test shards set no
+// other value), and prints the stack of every goroutine. A deadline would
+// instead assert a latency the code does not promise: in TXE-9670 a loaded CI
+// runner took 4.9 s for an attempt that takes 10 ms on an idle one.
+// TestSelectHasNoWindow and TestNoEventuallyWindow refuse such a deadline.
+//
+// A poll can still miss a state that lasts only briefly, and then it waits
+// for good. Hold such a state open until the test acts, with gatedCommand or
+// newGate. cond must return an error once the state can no longer come, so
+// that the test fails at once instead of hanging.
+func pollUntil(cond func() (bool, error)) error {
 	for {
-		if node := plan.GetNodeByName(name); node != nil && node.State().Status == status {
-			return
+		ok, err := cond()
+		if ok || err != nil {
+			return err
 		}
-		select {
-		case <-deadline:
-			return
-		case <-time.After(5 * time.Millisecond):
-		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-// waitForNodeDoneCount polls until the named node's DoneCount reaches at
-// least the given value or the timeout expires.
-func waitForNodeDoneCount(plan *runtime.Plan, name string, minCount int, timeout time.Duration) {
-	_ = waitForNodeDoneCountAtLeast(plan, name, minCount, timeout)
+// waitUntil polls cond with pollUntil until it holds, and returns nil. Once
+// plan has finished, it reads cond one last time and returns an error naming
+// what if cond still fails, since the state can no longer come. Runner.Run
+// defers plan.Finish, so the plan counts as running while lifecycle handlers
+// run.
+//
+// It does not touch t. Callers usually run it in a goroutine, which must not
+// call t.FailNow, so they send the error on a buffered channel and check it in
+// the test goroutine with require.NoError.
+func waitUntil(plan *runtime.Plan, what string, cond func() bool) error {
+	return pollUntil(func() (bool, error) {
+		if cond() {
+			return true, nil
+		}
+		if plan.IsFinished() {
+			if cond() {
+				return true, nil
+			}
+			return false, fmt.Errorf("the run finished before %s", what)
+		}
+		return false, nil
+	})
 }
 
-func waitForNodeDoneCountAtLeast(plan *runtime.Plan, name string, minCount int, timeout time.Duration) bool {
-	deadline := time.After(timeout)
-	for {
-		if node := plan.GetNodeByName(name); node != nil && node.State().DoneCount >= minCount {
-			return true
-		}
-		select {
-		case <-deadline:
-			return false
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+// waitForNodeStatus waits with waitUntil until the named node has status.
+func waitForNodeStatus(plan *runtime.Plan, name string, status ir.NodeStatus) error {
+	return waitUntil(plan, fmt.Sprintf("step %s reached status %v", name, status), func() bool {
+		node := plan.GetNodeByName(name)
+		return node != nil && node.State().Status == status
+	})
 }
 
-func waitForNodeRepeatScheduled(plan *runtime.Plan, name string, timeout time.Duration) bool {
-	deadline := time.After(timeout)
-	for {
-		if node := plan.GetNodeByName(name); node != nil && node.State().DoneCount >= 1 && node.State().Repeated {
-			return true
-		}
-		select {
-		case <-deadline:
-			return false
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+// waitForNodeDoneCount waits with waitUntil until the named node's DoneCount
+// is at least minCount.
+func waitForNodeDoneCount(plan *runtime.Plan, name string, minCount int) error {
+	return waitUntil(plan, fmt.Sprintf("step %s finished %d times", name, minCount), func() bool {
+		node := plan.GetNodeByName(name)
+		return node != nil && node.State().DoneCount >= minCount
+	})
 }
 
-// waitForFile reports whether path exists before the timeout expires.
-func waitForFile(path string, timeout time.Duration) bool {
-	deadline := time.After(timeout)
-	for {
-		if _, err := os.Stat(path); err == nil {
-			return true
-		}
-		select {
-		case <-deadline:
-			return false
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+// waitForNodeRepeatScheduled waits with waitUntil until the named node has
+// finished once and the runner has started to repeat it. Repeated is never
+// cleared, so the state holds once reached.
+func waitForNodeRepeatScheduled(plan *runtime.Plan, name string) error {
+	return waitUntil(plan, fmt.Sprintf("step %s was repeated", name), func() bool {
+		node := plan.GetNodeByName(name)
+		return node != nil && node.State().DoneCount >= 1 && node.State().Repeated
+	})
 }
 
-// waitForHandlerNodeStatus polls until the runner's handler node for the given
-// handler type reaches the specified status or the timeout expires.
-func waitForHandlerNodeStatus(r *runtime.Runner, handler ir.HandlerType, status ir.NodeStatus, timeout time.Duration) {
-	deadline := time.After(timeout)
-	for {
-		if node := r.HandlerNode(handler); node != nil && node.State().Status == status {
-			return
-		}
-		select {
-		case <-deadline:
-			return
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
+// waitForFile waits with waitUntil until path exists.
+func waitForFile(plan *runtime.Plan, path string) error {
+	return waitUntil(plan, path+" existed", func() bool {
+		_, err := os.Stat(path)
+		return err == nil
+	})
 }
+
+// actWhen runs wait in a goroutine and then, if wait returned nil, act. The
+// returned channel yields wait's error once act has returned. Check it in the
+// test goroutine with require.NoError after the run, so a state that never
+// came fails the test.
+func actWhen(wait func() error, act func()) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		err := wait()
+		if err == nil {
+			act()
+		}
+		result <- err
+	}()
+	return result
+}
+
+// gate holds a step's command open: the command writes started, then waits
+// until release exists. A test waits for started, so that a short state
+// such as Running cannot pass before it looks, and acts while the step is
+// held.
+type gate struct {
+	started, release string
+}
+
+// newGate returns a gate in a new temporary directory. Its cleanup writes
+// release, so that a command the test never stopped or released does not
+// outlive the test.
+func newGate(t *testing.T) gate {
+	t.Helper()
+	dir := t.TempDir()
+	g := gate{started: filepath.Join(dir, "started"), release: filepath.Join(dir, "release")}
+	t.Cleanup(func() { _ = g.open() })
+	return g
+}
+
+// command is the step command that writes started and waits for release.
+func (g gate) command() string { return gatedCommand(g.started, g.release) }
+
+// open writes release, which lets the command finish.
+func (g gate) open() error { return os.WriteFile(g.release, nil, 0o600) }
 
 // drainProgress consumes progress updates until ch is closed, acknowledging
 // each one so the runner is never left waiting on a durability ack. The

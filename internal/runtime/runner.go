@@ -1405,7 +1405,13 @@ func (r *Runner) Stop(
 	}
 }
 
-// Cancel sends -1 signal to all nodes.
+// Cancel records a cancel on the plan and the runner, so that no step starts
+// after it, and marks every Running or Waiting node Aborted. It sends no
+// signal: a command that is already running runs to its own end. Signal and
+// Stop are what stop running commands. Run calls it when a DAG precondition
+// is not met or cannot be checked, before any step has started, and when a
+// step's precondition check fails with an error, when other steps may still
+// be running.
 func (r *Runner) Cancel(p *Plan) {
 	p.requestCancel()
 	r.setCanceled()

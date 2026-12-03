@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"testing"
@@ -51,13 +52,11 @@ func TestManager(t *testing.T) {
 			status,
 		)
 
-		require.Eventually(t, func() bool {
+		// The fake socket reports Running until stopSocket, so the state holds.
+		require.NoError(t, pollUntil(func() (bool, error) {
 			curr, err := th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
-			if err != nil || curr == nil {
-				return false
-			}
-			return curr.Status == ir.Running
-		}, platformTestDuration(10*time.Second, 30*time.Second), 100*time.Millisecond)
+			return err == nil && curr != nil && curr.Status == ir.Running, nil
+		}))
 
 		stopSocket()
 
@@ -366,15 +365,24 @@ steps:
 		require.NoError(t, err)
 
 		var status ir.DAGRunStatus
-		require.Eventually(t, func() bool {
+		// The launched run can end only once; a run that ended any other way
+		// fails at once instead of waiting.
+		require.NoError(t, pollUntil(func() (bool, error) {
 			latest, err := th.DAGRunMgr.GetLatestStatus(th.Context, dag.DAG)
 			if err != nil {
-				return false
+				return false, nil
 			}
 			status = latest
-			t.Logf("latest status=%s errors=%v", latest.Status.String(), latest.Errors())
-			return latest.Status == ir.Succeeded
-		}, platformTestDuration(30*time.Second, 4*time.Minute), time.Second)
+			switch latest.Status {
+			case ir.Succeeded:
+				return true, nil
+			case ir.Failed, ir.Aborted, ir.Rejected, ir.PartiallySucceeded:
+				return false, fmt.Errorf("the run ended %s: %v", latest.Status, latest.Errors())
+			case ir.NotStarted, ir.Running, ir.Queued, ir.Waiting:
+				return false, nil
+			}
+			return false, fmt.Errorf("unknown run status %d", latest.Status)
+		}))
 
 		// Get the sub dag-run status.
 		dagRunID := status.DAGRunID

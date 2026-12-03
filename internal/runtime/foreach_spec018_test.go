@@ -446,28 +446,27 @@ func TestForeachRuntimeRecordsRunningItem(t *testing.T) {
 	ph := r.newPlan(t, parent)
 	recordPath := filepath.Join(ph.cfg.LogDir, "foreach", "each", "0", "status.json")
 
-	// The body stays blocked until the running record is seen or the wait
-	// gives up; the record observed is checked once the run is over.
-	observed := make(chan ir.ForeachItemStatus, 1)
-	go func() {
-		defer func() { _ = os.WriteFile(release, nil, 0600) }()
-		deadline := time.Now().Add(platformTestDuration(10*time.Second, 20*time.Second))
-		for time.Now().Before(deadline) {
-			var record ir.ForeachItemStatus
-			if data, err := os.ReadFile(recordPath); err == nil && json.Unmarshal(data, &record) == nil &&
-				len(record.Steps) == 1 && record.Steps[0].Status == ir.NodeRunning {
-				observed <- record
-				return
+	// The body stays blocked until the running record is seen, so the run
+	// cannot finish first and the wait needs no deadline; a record that never
+	// shows the running step is a hang that go test -timeout reports. The
+	// record observed is checked once the run is over.
+	var record ir.ForeachItemStatus
+	observed := actWhen(func() error {
+		return waitUntil(ph.Plan, "the item record showed the running body step", func() bool {
+			var current ir.ForeachItemStatus
+			data, err := os.ReadFile(recordPath)
+			if err != nil || json.Unmarshal(data, &current) != nil ||
+				len(current.Steps) != 1 || current.Steps[0].Status != ir.NodeRunning {
+				return false
 			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		close(observed)
-	}()
+			record = current
+			return true
+		})
+	}, func() { _ = os.WriteFile(release, nil, 0600) })
 
 	ph.assertRun(t, ir.Succeeded)
 
-	record, ok := <-observed
-	require.True(t, ok, "the item record never showed the running body step")
+	require.NoError(t, <-observed)
 	assert.Equal(t, ir.NodeRunning, record.Status)
 	assert.Empty(t, record.FinishedAt)
 
@@ -581,10 +580,11 @@ func (s *foreachProbeState) start() {
 	s.activeChanged = make(chan struct{})
 }
 
+// waitForActive blocks until at least minimum executions have been active at
+// once, or ctx ends. It sets no wall-clock deadline: the most active count
+// only rises, and a runner that never reaches minimum is a hang that go test
+// -timeout reports with every goroutine's stack (TXE-9684).
 func (s *foreachProbeState) waitForActive(ctx context.Context, minimum int) error {
-	timer := time.NewTimer(platformTestDuration(2*time.Second, 5*time.Second))
-	defer timer.Stop()
-
 	for {
 		s.mu.Lock()
 		maxActive := s.max
@@ -597,8 +597,6 @@ func (s *foreachProbeState) waitForActive(ctx context.Context, minimum int) erro
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-timer.C:
-			return fmt.Errorf("timed out waiting for %d active foreach executions", minimum)
 		case <-activeChanged:
 		}
 	}
@@ -676,19 +674,6 @@ func (e *foreachProbeExecutor) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-ticker.C:
-			}
-		}
-	}
-
-	if delay := stringConfigValue(e.cfg["delay_ms"]); delay != "" {
-		millis, err := strconv.Atoi(delay)
-		if err == nil && millis > 0 {
-			timer := time.NewTimer(time.Duration(millis) * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
 			}
 		}
 	}

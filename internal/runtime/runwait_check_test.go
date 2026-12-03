@@ -237,19 +237,14 @@ var selectWindowAllowed = map[string]struct {
 	count  int
 	reason string
 }{
-	"runner_internal_test.go TestReportWaitsForAck":     {1, "asserts that report has NOT returned before the ack. A starved runner can only make this pass weakly, never fail it, and absence cannot be shown without time"},
-	"runner_helper_test.go waitForNodeStatus":           {1, "deadline poll with about 20 callers; each needs its own analysis (TXE-9684)"},
-	"runner_helper_test.go waitForNodeDoneCountAtLeast": {1, "deadline poll; TXE-9684"},
-	"runner_helper_test.go waitForNodeRepeatScheduled":  {1, "deadline poll; TXE-9684"},
-	"runner_helper_test.go waitForFile":                 {1, "deadline poll; TXE-9684"},
-	"runner_helper_test.go waitForHandlerNodeStatus":    {1, "deadline poll; TXE-9684"},
-	"runner_test.go TestRunner":                         {1, "inline deadline poll for the first retry; TXE-9684"},
+	"runner_internal_test.go TestReportWaitsForAck": {1, "asserts that report has NOT returned before the ack. A starved runner can only make this pass weakly, never fail it, and absence cannot be shown without time"},
 }
 
 // TestSelectHasNoWindow refuses a select in this package's tests that waits
 // on a wall-clock window: a case that receives from time.After or time.Tick,
-// or from a variable assigned one (TXE-9674). TestRunWaitHasNoWindow covers
-// the Runner.Run case; this check covers every other wait.
+// or from a variable assigned one (TXE-9674), or from the C of a timer made
+// with time.NewTimer (TXE-9684). TestRunWaitHasNoWindow covers the
+// Runner.Run case; this check covers every other wait.
 //
 // A window after a synchronization point asserts a latency the code does not
 // promise, and a starved CI runner breaks it (TXE-9670). Wait without one:
@@ -259,39 +254,170 @@ var selectWindowAllowed = map[string]struct {
 //
 // The check reads source, so it has limits. It reads only this directory's
 // *_test.go files, not its subpackages. A variable counts only when it is
-// assigned in the same top-level function. It does not see time.NewTimer,
-// time.NewTicker, a channel passed to another function, or require.Eventually.
+// assigned in the same top-level function. It does not see time.NewTicker,
+// which these tests use as a poll interval beside another exit; a loop bound
+// by time.Now().Add; a time.Sleep that stands in for waiting on an event; or a
+// channel passed to another function. TestNoEventuallyWindow covers
+// require.Eventually.
 func TestSelectHasNoWindow(t *testing.T) {
-	files, err := filepath.Glob("*_test.go")
-	require.NoError(t, err)
-	require.NotEmpty(t, files)
-
-	fset := token.NewFileSet()
 	perFunc := map[string][]string{}
-	for _, name := range files {
-		src, err := os.ReadFile(name)
-		require.NoError(t, err)
-		file, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
-		require.NoError(t, err)
+	for fset, file := range packageTestFiles(t) {
 		for _, w := range selectWindows(fset, file) {
 			perFunc[w.key] = append(perFunc[w.key], w.site)
 		}
 	}
+	assert.Empty(t, unallowedWindows(perFunc, selectWindowAllowed),
+		"a wall-clock window in a select; wait without one (TXE-9674), or allowlist it with a reason")
+}
 
+// eventuallyWindowAllowed names the Eventually calls TestNoEventuallyWindow
+// lets stay, with the same rules as selectWindowAllowed.
+var eventuallyWindowAllowed = map[string]struct {
+	count  int
+	reason string
+}{}
+
+// TestNoEventuallyWindow refuses require.Eventually, EventuallyWithT and
+// their f forms in this package's tests, from require, assert or an
+// Assertions value (TXE-9684). Each one fails the test when its condition is
+// not met within a wall-clock window, which is the latency TestSelectHasNoWindow
+// refuses in a select. A short window also misses a state that lasts less
+// than it, and a starved runner stretches every step.
+//
+// Wait with waitUntil instead: it polls with no deadline, fails once the plan
+// finishes without the condition, and leaves a hang to go test -timeout. Hold
+// a short state open with gatedCommand so that the poll cannot miss it.
+// Never is not refused: it asserts that something does NOT happen, so a
+// starved runner can only make it pass weakly, never fail it.
+//
+// The check reads source and matches by method name, so it has limits. It
+// reads only this directory's *_test.go files, and it does not see a helper
+// of another package that calls Eventually for the test.
+func TestNoEventuallyWindow(t *testing.T) {
+	perFunc := map[string][]string{}
+	for fset, file := range packageTestFiles(t) {
+		for _, w := range eventuallyWindows(fset, file) {
+			perFunc[w.key] = append(perFunc[w.key], w.site)
+		}
+	}
+	assert.Empty(t, unallowedWindows(perFunc, eventuallyWindowAllowed),
+		"an Eventually window; wait with waitUntil (TXE-9684), or allowlist it with a reason")
+}
+
+// packageTestFiles parses this directory's *_test.go files, each with its
+// own file set.
+func packageTestFiles(t *testing.T) map[*token.FileSet]*ast.File {
+	t.Helper()
+	files, err := filepath.Glob("*_test.go")
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+
+	parsed := map[*token.FileSet]*ast.File{}
+	for _, name := range files {
+		src, err := os.ReadFile(name)
+		require.NoError(t, err)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		parsed[fset] = file
+	}
+	return parsed
+}
+
+// unallowedWindows returns the sites in perFunc that allowed does not cover,
+// and a line for each allowlist entry that no longer matches, sorted. An
+// entry covers a function only when its count matches exactly.
+func unallowedWindows(perFunc map[string][]string, allowed map[string]struct {
+	count  int
+	reason string
+}) []string {
 	var found []string
 	for key, sites := range perFunc {
-		if allowed, ok := selectWindowAllowed[key]; ok && allowed.count == len(sites) {
+		if entry, ok := allowed[key]; ok && entry.count == len(sites) {
 			continue
 		}
 		found = append(found, sites...)
 	}
-	for key, allowed := range selectWindowAllowed {
+	for key, entry := range allowed {
 		if _, ok := perFunc[key]; !ok {
-			found = append(found, "stale allowlist entry "+key+" ("+allowed.reason+")")
+			found = append(found, "stale allowlist entry "+key+" ("+entry.reason+")")
 		}
 	}
 	sort.Strings(found)
-	assert.Empty(t, found, "a time.After or time.Tick window in a select; wait without one (TXE-9674), or allowlist it with a reason")
+	return found
+}
+
+// eventuallyMethods are the testify calls TestNoEventuallyWindow refuses.
+var eventuallyMethods = map[string]bool{
+	"Eventually": true, "Eventuallyf": true,
+	"EventuallyWithT": true, "EventuallyWithTf": true,
+}
+
+// eventuallyWindows returns each call in file of a method in
+// eventuallyMethods.
+func eventuallyWindows(fset *token.FileSet, file *ast.File) []selectWindow {
+	var found []selectWindow
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if fun, ok := call.Fun.(*ast.SelectorExpr); ok && eventuallyMethods[fun.Sel.Name] {
+				pos := fset.Position(call.Pos())
+				name := filepath.ToSlash(pos.Filename)
+				found = append(found, selectWindow{
+					key:  name + " " + fn.Name.Name,
+					site: name + ":" + strconv.Itoa(pos.Line) + " " + fn.Name.Name,
+				})
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// TestEventuallyWindowsFindsTheShapes keeps TestNoEventuallyWindow honest.
+func TestEventuallyWindowsFindsTheShapes(t *testing.T) {
+	const src = `package p
+
+func viaRequire(t *testing.T) {
+	require.Eventually(t, cond, time.Second, time.Millisecond)
+}
+
+func viaAssert(t *testing.T) {
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {}, time.Second, time.Millisecond)
+}
+
+func viaAssertions(t *testing.T) {
+	a := assert.New(t)
+	a.Eventuallyf(cond, time.Second, time.Millisecond, "msg")
+}
+
+func never(t *testing.T) {
+	require.Never(t, cond, time.Second, time.Millisecond)
+}
+
+func polls(t *testing.T) {
+	require.NoError(t, waitUntil(plan, "ready", cond))
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "fixture_test.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	var got []string
+	for _, w := range eventuallyWindows(fset, file) {
+		got = append(got, w.key+" @ "+w.site)
+	}
+	assert.Equal(t, []string{
+		"fixture_test.go viaRequire @ fixture_test.go:4 viaRequire",
+		"fixture_test.go viaAssert @ fixture_test.go:8 viaAssert",
+		"fixture_test.go viaAssertions @ fixture_test.go:13 viaAssertions",
+	}, got)
 }
 
 // TestSelectWindowsFindsTheShapes keeps the check honest: it must find each
@@ -353,6 +479,34 @@ func sends(t *testing.T) {
 	case <-ready:
 	}
 }
+
+func newTimer(t *testing.T) {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-changed:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func newTimerInline(t *testing.T) {
+	select {
+	case <-ready:
+	case <-time.NewTimer(time.Second).C:
+	}
+}
+
+func tickerPoll(t *testing.T) {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	select {
+	case <-ctx.Done():
+	case <-ticker.C:
+	}
+}
 `
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "fixture_test.go", src, parser.SkipObjectResolution)
@@ -366,6 +520,8 @@ func sends(t *testing.T) {
 		"fixture_test.go tick @ fixture_test.go:12 tick",
 		"fixture_test.go deadlineVar @ fixture_test.go:22 deadlineVar",
 		"fixture_test.go inClosure @ fixture_test.go:32 inClosure",
+		"fixture_test.go newTimer @ fixture_test.go:62 newTimer",
+		"fixture_test.go newTimerInline @ fixture_test.go:71 newTimerInline",
 	}, got)
 }
 
@@ -385,6 +541,7 @@ func selectWindows(fset *token.FileSet, file *ast.File) []selectWindow {
 			continue
 		}
 		timerVars := timeWindowVars(fn.Body)
+		newTimers := newTimerVars(fn.Body)
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectStmt)
 			if !ok {
@@ -400,7 +557,7 @@ func selectWindows(fset *token.FileSet, file *ast.File) []selectWindow {
 					continue
 				}
 				id, isIdent := recv.(*ast.Ident)
-				if isTimeWindow(recv) || (isIdent && timerVars[id.Name]) {
+				if isTimeWindow(recv) || (isIdent && timerVars[id.Name]) || isTimerChannel(recv, newTimers) {
 					pos := fset.Position(sel.Pos())
 					name := filepath.ToSlash(pos.Filename)
 					found = append(found, selectWindow{
@@ -444,4 +601,61 @@ func timeWindowVars(body *ast.BlockStmt) map[string]bool {
 		return true
 	})
 	return vars
+}
+
+// isNewTimer reports whether expr is a call of time.NewTimer.
+func isNewTimer(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	fun, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := fun.X.(*ast.Ident)
+	return ok && pkg.Name == "time" && fun.Sel.Name == "NewTimer"
+}
+
+// newTimerVars returns the names body assigns a time.NewTimer call to, with
+// := , = or var.
+func newTimerVars(body *ast.BlockStmt) map[string]bool {
+	vars := map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			if len(s.Lhs) != len(s.Rhs) {
+				return true
+			}
+			for i, rhs := range s.Rhs {
+				if id, ok := s.Lhs[i].(*ast.Ident); ok && isNewTimer(rhs) {
+					vars[id.Name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			if len(s.Names) != len(s.Values) {
+				return true
+			}
+			for i, v := range s.Values {
+				if isNewTimer(v) {
+					vars[s.Names[i].Name] = true
+				}
+			}
+		}
+		return true
+	})
+	return vars
+}
+
+// isTimerChannel reports whether expr is the C of a timer: a time.NewTimer
+// call, or a variable in timers.
+func isTimerChannel(expr ast.Expr, timers map[string]bool) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "C" {
+		return false
+	}
+	if id, ok := sel.X.(*ast.Ident); ok {
+		return timers[id.Name]
+	}
+	return isNewTimer(sel.X)
 }
