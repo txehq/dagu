@@ -187,14 +187,13 @@ var allowed = map[string]struct {
 	"txe/mutate/seed_toolchain_test.go TestSeedBudgetCountsToolchainDiscovery": {1, drainedBy + "TXE-9765"},
 
 	// txe/worker, as TXE-9753 found them
-	"txe/worker/edgeproof/edgeproof_test.go TestAStalledEdgeCannotHoldACheckPastItsDeadline":                    {1, drainedBy + "TXE-9755"},
-	"txe/worker/logpipe_test.go TestLogpipeExitsWhenTheWorkerCannotStart":                                       {1, drainedBy + "TXE-9753"},
-	"txe/worker/logpipe_test.go TestLogpipeForwardsSignalsWithABoundedWait":                                     {1, drainedBy + "TXE-9753"},
-	"txe/worker/logpipe_test.go TestLogpipeStopsWhenAGrandchildKeepsWritingAfterTheWorkerExits":                 {1, drainedBy + "TXE-9753"},
-	"txe/worker/logpipe_test.go TestLogpipeStopsWhenTheWorkerExitsThoughAGrandchildHoldsThePipe":                {1, drainedBy + "TXE-9753"},
-	"txe/worker/systemd_lifecycle_linux_test.go TestSystemdLifecycle":                                           {1, drainedBy + "TXE-9753"},
-	"txe/worker/tunnel_supervise_paths_test.go TestTunnelSupervisePathAPassesKubectlsExitWhenItsUpstreamCloses": {1, "pre-existing upper bound; PR #358 (TXE-9723) deletes it and must delete this entry"},
-	"txe/worker/tunnel_supervise_paths_test.go TestTunnelSuperviseRepeatedEarlyExitsBeforeTheUpstreamRecovers":  {1, drainedBy + "TXE-9752"},
+	"txe/worker/edgeproof/edgeproof_test.go TestAStalledEdgeCannotHoldACheckPastItsDeadline":                   {1, drainedBy + "TXE-9755"},
+	"txe/worker/logpipe_test.go TestLogpipeExitsWhenTheWorkerCannotStart":                                      {1, drainedBy + "TXE-9753"},
+	"txe/worker/logpipe_test.go TestLogpipeForwardsSignalsWithABoundedWait":                                    {1, drainedBy + "TXE-9753"},
+	"txe/worker/logpipe_test.go TestLogpipeStopsWhenAGrandchildKeepsWritingAfterTheWorkerExits":                {1, drainedBy + "TXE-9753"},
+	"txe/worker/logpipe_test.go TestLogpipeStopsWhenTheWorkerExitsThoughAGrandchildHoldsThePipe":               {1, drainedBy + "TXE-9753"},
+	"txe/worker/systemd_lifecycle_linux_test.go TestSystemdLifecycle":                                          {1, drainedBy + "TXE-9753"},
+	"txe/worker/tunnel_supervise_paths_test.go TestTunnelSuperviseRepeatedEarlyExitsBeforeTheUpstreamRecovers": {1, drainedBy + "TXE-9752"},
 }
 
 // Reason prefixes for allowed.
