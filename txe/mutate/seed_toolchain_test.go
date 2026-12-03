@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,10 @@ record({"go": sys.argv[0], "args": sys.argv[1:], "env": {k: os.environ.get(k) fo
     ("GOTOOLCHAIN", "GOMODCACHE", "GOPROXY", "HOME", "GOWORK", "GOENV")}})
 tc = os.environ.get("GOTOOLCHAIN", "")
 num = lambda v: tuple(int(x) for x in v.split("."))
+if tc.startswith("go") and num(tc[2:]) > num(VERSION):
+    # An explicit newer toolchain: the real go switches to it, downloading it, before any command.
+    sys.stderr.write(f"go: downloading {tc}\n")
+    record({"fetch": tc})
 if sys.argv[1:3] == ["env", "-json"]:
     out = json.loads(` + fmt.Sprintf("%q", envJSON) + `)
     if tc:
@@ -107,6 +112,44 @@ func TestGoVersionOrder(t *testing.T) {
 		"None None None\n", string(out))
 }
 
+// slowGoProg is a host go 1.27.4 whose version read (`env -json` naming GOVERSION) takes
+// discoverS seconds and whose `mod download` never finishes by itself.
+func slowGoProg(gomodcache, gocache, gopath string, discoverS int) string {
+	return `#!/usr/bin/env python3
+import json, sys, time
+if sys.argv[1:3] == ["env", "-json"]:
+    if "GOVERSION" in sys.argv:
+        time.sleep(` + fmt.Sprint(discoverS) + `)
+    print(json.dumps({"GOMODCACHE": ` + fmt.Sprintf("%q", gomodcache) + `, "GOCACHE": ` + fmt.Sprintf("%q", gocache) + `,
+                      "GOPATH": ` + fmt.Sprintf("%q", gopath) + `, "GOVERSION": "go1.27.4", "GOHOSTOS": "testos", "GOHOSTARCH": "testarch"}))
+elif sys.argv[1:3] == ["mod", "download"]:
+    time.sleep(600)
+`
+}
+
+// Root's re-review of 255bc126, finding 2: seed_go's version read spends the budget, so the seed's
+// go mod download must get what is left after it, not a limit computed before it. With --deadline
+// 15 the command budget ends at 10 s (the reserve is 5 s) and the hard end is at 15 s. The version
+// read takes 8 s; a limit computed before it (about 9.5 s) let the download run to about 18 s,
+// past the hard end. Recomputed, the download is stopped at the command budget, exit 6.
+func TestSeedBudgetCountsToolchainDiscovery(t *testing.T) {
+	f := newFixture(t, passingCheck)
+	require.NoError(t, os.WriteFile(filepath.Join(f.tree, "go.mod"), []byte("module example.com/fixture\n\ngo 1.27.4\n"), 0o644))
+	bin := filepath.Join(f.root, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "go"), []byte(slowGoProg(f.modcache, f.gocache, filepath.Join(f.root, "fake-gopath"), 8)), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd := exec.Command(python(t), "-I", "-B", script(t, "mutate-sandboxed.py"), "--mutants",
+		f.mutants(t, []map[string]any{cleanupMutant}), "--tree", f.tree, "--workdir-root", f.workRoot,
+		"--docker", f.docker, "--image", "fixture-image", "--deadline", "15", "--", "sh", "check.sh")
+	start := time.Now()
+	out, _ := cmd.CombinedOutput()
+	took := time.Since(start)
+	assert.Equal(t, 6, cmd.ProcessState.ExitCode(), string(out))
+	assert.Contains(t, string(out), "seeding")
+	assert.Less(t, took, 14*time.Second, "the seed stopped inside the hard end (15 s), not a full pre-discovery limit after it")
+}
+
 type goCall struct {
 	Go    string            `json:"go"`
 	Args  []string          `json:"args"`
@@ -169,6 +212,8 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 			gomod: "go 1.27.4\n", wantCode: 2, wantOut: []string{"the host go is go1.27.3", "toolchain@v0.0.1-go1.27.4."}},
 		{name: "caller explicit GOTOOLCHAIN: host older and toolchain cached", host: "1.27.3", caller: "go1.27.4",
 			gomod: "go 1.27.4\n", cached: "go1.27.4", version: "go1.27.4", wantCode: 0, wantGo: "go1.27.4"},
+		{name: "caller explicit uncached GOTOOLCHAIN: host satisfies go.mod", host: "1.27.4", caller: "go1.27.5",
+			gomod: "go 1.27.4\n", wantCode: 0, wantGo: "host"},
 		// Finding 2: the host branch kept the caller's GOTOOLCHAIN, so auto switched to (and
 		// fetched) a newer toolchain line.
 		{name: "caller auto: host satisfies go line and toolchain line is newer", host: "1.27.4", caller: "auto",
@@ -225,9 +270,11 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 				if len(c.Args) >= 2 && c.Args[0] == "mod" && c.Args[1] == "download" {
 					downloads = append(downloads, c)
 				}
-				if len(c.Args) >= 2 && c.Args[0] == "env" && c.Go == filepath.Join(bin, "go") &&
-					strings.Contains(strings.Join(c.Args, " "), "GOVERSION") {
-					assert.Equal(t, "local", c.Env["GOTOOLCHAIN"], "the host go's version is read without a switch")
+				if c.Fetch == "" {
+					// Root's re-review of 255bc126: resolve_shared's `go env` (the shared caches and
+					// proxy facts) ran under the caller's GOTOOLCHAIN, so an explicit one switched and
+					// fetched before seed_go. Every call of any go, on the actual main path, is local.
+					assert.Equal(t, "local", c.Env["GOTOOLCHAIN"], "%s %v runs without a toolchain switch", c.Go, c.Args)
 				}
 			}
 			if tc.wantCode != 0 {

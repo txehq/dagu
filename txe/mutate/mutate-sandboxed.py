@@ -2003,13 +2003,16 @@ def seed_go(pristine: Path, shared_modcache: Path, env: dict[str, str], deadline
 
 
 def seed_modules(args, work: WorkDir, pristine: Path, shared_modcache: Path, facts: dict[str, str],
-                 limit: float) -> dict[str, str]:
+                 runner: "Runner") -> dict[str, str]:
     """Fill an owned module cache from the unmutated tree. Reads the shared cache only as a file proxy.
-    Returns which go seeded (seed_go)."""
+    Returns which go seeded (seed_go). Both the discovery and the download spend the runner's command
+    budget: the download's limit is what is left after the discovery, never one computed before it."""
     seed = work.path / "seed"
     seed.mkdir()  # go mod download creates nothing for a module with no dependencies
     env = seed_env(seed, shared_modcache, facts)
-    gosel = seed_go(pristine, shared_modcache, env, args.deadline_at)
+    runner.remaining("choosing the seed's go")  # Stopped when the budget is already spent
+    gosel = seed_go(pristine, shared_modcache, env, runner.deadline)
+    limit = runner.remaining("seeding")
     try:
         out = subprocess.run([gosel["path"], "mod", "download"], cwd=pristine, env=env, capture_output=True,
                              text=True, timeout=limit)
@@ -3264,7 +3267,10 @@ def check_classification(p, args) -> None:
 
 def resolve_shared(args) -> tuple[Path, Path, Path, dict[str, str]]:
     """The shared GOMODCACHE, GOCACHE and GOPATH, and the caller's go settings the seed keeps."""
-    facts = go_env(["GOMODCACHE", "GOCACHE", "GOPATH", *SEED_GO_FACTS], dict(os.environ), args.deadline_at)
+    # GOTOOLCHAIN=local (TXE-9667): a caller's explicit GOTOOLCHAIN would make even this read switch to,
+    # and download, another toolchain before any seed decision. The proxy and cache facts are unchanged.
+    facts = go_env(["GOMODCACHE", "GOCACHE", "GOPATH", *SEED_GO_FACTS], {**os.environ, "GOTOOLCHAIN": "local"},
+                   args.deadline_at)
     modcache = real(args.shared_modcache or facts["GOMODCACHE"])
     gocache = real(args.shared_gocache or facts["GOCACHE"])
     gopath = real(facts["GOPATH"].split(os.pathsep)[0])
@@ -3591,7 +3597,7 @@ def main(argv: list[str]) -> int:
         runner.ro_mounts = ro_mounts
         runner.room("seeding")
         if not args.no_seed and args.node_seed_build is None:
-            report["seed_go"] = seed_modules(args, work, pristine, modcache, go_facts, runner.remaining("seeding"))
+            report["seed_go"] = seed_modules(args, work, pristine, modcache, go_facts, runner)
             watch.verify(initial, "seeding the module proxy")
         if args.node_seed_build is not None:
             code = build_node_seed(args, runner, pristine, report)

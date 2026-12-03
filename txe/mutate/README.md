@@ -74,8 +74,11 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   whose `VERSION` is not `<name>` is refused with exit 2, the version and path named; cache it once
   with `GOTOOLCHAIN=<name> go version`. Every seed, the host's go included, runs with
   `GOTOOLCHAIN=local`: no caller setting and no go.mod `toolchain` line can make it switch to or
-  fetch another toolchain, so the runner never downloads one. A `devel` go counts as newer than every
-  release. The report's `seed_go` records which go seeded (`path`, `version`, `source`).
+  fetch another toolchain, so the runner never downloads one. The earlier `go env` read of the
+  shared caches and proxy settings also runs with `GOTOOLCHAIN=local`, so a caller's explicit
+  `GOTOOLCHAIN` cannot switch or fetch before any of this. The version read and the download share
+  the run's command budget: the download gets what the read left. A `devel` go counts as newer
+  than every release. The report's `seed_go` records which go seeded (`path`, `version`, `source`).
   **Trust:** the shared module cache is trusted, as the host's own go is. Go verified the toolchain
   module against the checksum database when it extracted it there, but the runner does not re-verify
   it: the `VERSION` check is an identity sanity check against a mislabelled directory, not proof of
