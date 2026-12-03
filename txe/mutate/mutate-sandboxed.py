@@ -41,6 +41,10 @@ runner owns the boundary, so no single test has to:
   each test (a self-report, read safely and kept) separates a harness error from a property kill.
   Every run of a mutant whose class is a finding is retained, and the work directory with it,
   bounded by --max-retained-runs and --max-work-mib, which stop the run (6) and never trim it.
+- A mutant that does not compile is BUILD-FAILED (TXE-9708), a finding and never a kill, whatever
+  its exit: its run's whole log holds go's "FAIL <tab> <pkg> [build failed]" or "[setup failed]" line,
+  that line or a FailedBuild field in go test -json's events, or a "# <pkg>" line directly followed
+  by a "<file>.go:<line>:" error. Its run directory is not retained by default.
 - The work directory is removed only when its identity and its ownership token still match what
   this run recorded when it created it. It is never chosen from an environment variable later.
 
@@ -71,7 +75,7 @@ occurrence is replaced by `new`.
 
 Exit codes: 0 done, no finding (survivors are listed, not failures); 2 refused or bad input;
 3 shared state changed (LOUD); 4 the unmutated tree failed; 5 findings (an unrepeated kill, a
-sandbox error, a timeout, a non-discriminating kill, a harness error or an incomplete run; for
+sandbox error, a timeout, a non-discriminating kill, a build failure, a harness error or an incomplete run; for
 --diagnostic, a run that did not complete); 6 stopped by --deadline, a signal or a retention bound; 7 a --diagnostic run completed and was recorded (never 0). On a timeout, the deadline or a
 signal, every container this run started and has not confirmed gone (a client that returned proves nothing) is force-removed, by the
 id docker recorded (--cidfile, outside every mount), and only when docker reports that container's
@@ -159,9 +163,30 @@ OUTCOMES_ID_MAX = 512
 OUTCOMES_DEPTH_MAX = 16
 OUTCOMES_VALUES = ("passed", "failed", "error", "skipped")
 EVIDENCE_IDS_CAP = 50  # ids of each kind kept in a result, beside their full count
+# TXE-9708: a mutant run whose log shows a build failure is BUILD-FAILED, a finding and never a
+# kill, whatever its exit (go test exits 1 for a build failure, as for a failing test). The signals,
+# each a whole line of the run's log (read to its end, never only the tail):
+# - go's own markers (cmd/go/internal/test/test.go): "FAIL\t<import path> [build failed]" and
+#   "FAIL\t<import path> [setup failed]";
+# - go test -json: an event whose Output is that marker, or whose FailedBuild names a package;
+# - a compile error before any test runs: a "# <package>" line (go test's "# <pkg> [<pkg>.test]"
+#   included) directly followed by a "<file>.go:<line>[:<col>]: " line, as go build and go vet print.
+# The log is the subject's to write, like its exit status. A fake marker turns a kill into a
+# finding, which fails closed; a real one is written by the go tool, whose output a campaign must
+# not filter. A line longer than BUILD_LINE_MAX is never a signal.
+BUILD_FAILED = "BUILD-FAILED"
+GO_BUILD_MARKER = re.compile(rb"^FAIL\t\S+ \[(?:build|setup) failed\]$")
+GO_BUILD_MARKER_TEXT = re.compile(r"^FAIL\t\S+ \[(?:build|setup) failed\]$")
+GO_PKG_HEADER = re.compile(rb"^# \S+(?: \[\S+\])?$")
+GO_POSITION = re.compile(rb"^\S+\.go:\d+(?::\d+)?: ")
+GO_TEST_FAILURE = re.compile(rb"^\s*--- FAIL: ")
+BUILD_LINE_MAX = 4096
+BUILD_REASON_MAX = 300
 # Classes that are findings beside ERROR, TIMEOUT and UNREPEATED-KILL.
-FLAGGED_CLASSES = ("NON-DISCRIMINATING", "HARNESS-ERROR", "INCOMPLETE")
-FINDING_CLASSES = (*FLAGGED_CLASSES, "UNREPEATED-KILL", "ERROR", "TIMEOUT")
+FLAGGED_CLASSES = ("NON-DISCRIMINATING", "HARNESS-ERROR", "INCOMPLETE", BUILD_FAILED)
+# The classes whose runs --retain-runs flagged keeps: every finding but BUILD-FAILED, whose evidence
+# (the matched lines, the first compile error and the tail) is in the report (TXE-9708, D3).
+RETAINED_CLASSES = ("NON-DISCRIMINATING", "HARNESS-ERROR", "INCOMPLETE", "UNREPEATED-KILL", "ERROR", "TIMEOUT")
 RETAIN_POLICIES = ("flagged", "all")
 DEFAULT_MAX_RETAINED_RUNS = 8
 
@@ -1048,6 +1073,99 @@ def output_tail(log_path: Path, size: int = 8192) -> str:
         return f"<unreadable: {e}>"
 
 
+def log_lines(f, cap: int):
+    """Each line of the binary file f without its newline, read in chunks, so memory is bounded by
+    cap and not by the line: a line longer than cap comes out as None."""
+    buf, over = b"", False
+    for chunk in iter(lambda: f.read(1 << 16), b""):
+        start = 0
+        while True:
+            nl = chunk.find(b"\n", start)
+            piece = chunk[start:] if nl < 0 else chunk[start:nl]
+            if not over:
+                buf += piece
+                if len(buf) > cap:
+                    buf, over = b"", True
+            if nl < 0:
+                break
+            yield None if over else buf
+            buf, over, start = b"", False, nl + 1
+    if over or buf:
+        yield None if over else buf
+
+
+def printable_line(raw: bytes) -> str:
+    """An untrusted log line for the report and the terminal: a tab as \\t, any other character
+    that is not printable escaped, so no control sequence reaches a terminal."""
+    def esc(c: str) -> str:
+        if c.isprintable():
+            return c
+        if c == "\t":
+            return "\\t"
+        return f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}"
+    return "".join(esc(c) for c in raw.decode("utf-8", "replace"))
+
+
+def json_build_signal(line: bytes) -> bool:
+    """Whether a go test -json event reports a build failure: Output is go's marker, or FailedBuild
+    names a package. Anything that is not such an object is not a signal."""
+    if b'"Output"' not in line and b'"FailedBuild"' not in line:
+        return False
+    try:
+        ev = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(ev, dict):
+        return False
+    failed = ev.get("FailedBuild")
+    if isinstance(failed, str) and failed:
+        return True
+    text = ev.get("Output")
+    if ev.get("Action") != "output" or not isinstance(text, str):
+        return False
+    return bool(GO_BUILD_MARKER_TEXT.match(text[:-1] if text.endswith("\n") else text))
+
+
+def build_failure(log_path: Path) -> dict | None:
+    """TXE-9708: the build-failure signals in a run's whole log (see BUILD_FAILED), or None. The
+    log was written outside every mount and is bounded by --max-output-mib."""
+    signals, count, compile_error, marker, failing, header = [], 0, None, None, 0, False
+    with open(log_path, "rb") as f:
+        for line in log_lines(f, BUILD_LINE_MAX):
+            if line is None:
+                header = False
+                continue
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            hit = False
+            if GO_BUILD_MARKER.match(line):
+                hit = True
+                marker = marker or printable_line(line)
+            elif header and GO_POSITION.match(line):
+                hit = True
+                compile_error = compile_error or printable_line(line)
+            elif line.startswith(b"{") and json_build_signal(line):
+                hit = True
+                marker = marker or printable_line(line)
+            if GO_TEST_FAILURE.match(line):
+                failing += 1
+            header = bool(GO_PKG_HEADER.match(line))
+            if hit:
+                count += 1
+                if len(signals) < EVIDENCE_IDS_CAP:
+                    signals.append(printable_line(line))
+    if not count:
+        return None
+    first = marker or compile_error or ""  # a hit always sets one of them
+    if len(first) > BUILD_REASON_MAX:
+        first = first[:BUILD_REASON_MAX] + "..."
+    reason = f"build failed: {first}"
+    if failing:
+        reason += f"; {failing} failing test lines also seen, not counted as a kill"
+    return {"class_reason": reason, "build_failures": signals, "build_failures_count": count,
+            "compile_error": compile_error}
+
+
 class _Overrun(Exception):
     pass
 
@@ -1787,6 +1905,17 @@ class Runner:
             res.__dict__["class_reason"] = (
                 f"exit {code} is a termination by a signal (or a shell's report of one), never a kill"
                 if code is not None and code > 127 else f"exit {code} is not a declared kill exit")
+        if mutant is not None and outcome in ("KILLED", "NON-DISCRIMINATING", "SURVIVED"):
+            # TXE-9708: a mutant that does not compile shows nothing about the tests, whatever its exit.
+            try:
+                found = build_failure(log_path)
+            except OSError as e:
+                res.outcome = "ERROR"
+                res.__dict__["class_reason"] = f"the log could not be read for build failures: {e}"
+            else:
+                if found:
+                    res.outcome = BUILD_FAILED
+                    res.__dict__.update(found)
         return res
 
     def docker_env(self) -> dict[str, str]:
@@ -3648,7 +3777,7 @@ def run_all(args, mutants: list[Mutant], runner: Runner, pristine: Path, report:
             harness_hit += 1
         report["results"].append(r.__dict__)
         # Retention is decided before discard(): discard() removes only what is not retained.
-        flagged = r.outcome in FINDING_CLASSES
+        flagged = r.outcome in RETAINED_CLASSES
         for x in runs:
             if flagged or args.retain_runs == "all":
                 runner.retain(x, f"{r.outcome}: {r.__dict__.get('class_reason', '')}".rstrip(": ")
@@ -3675,8 +3804,10 @@ def run_all(args, mutants: list[Mutant], runner: Runner, pristine: Path, report:
         runner.discard(final)
     killed = sum(1 for r in report["results"] if r["outcome"] == "KILLED")
     nondisc = sum(1 for r in report["results"] if r["outcome"] == "NON-DISCRIMINATING")
+    build = sum(1 for r in report["results"] if r["outcome"] == BUILD_FAILED)
     exits = ", ".join(str(c) for c in sorted(runner.kill_exits))
-    out(f"mutants: {killed}/{len(mutants)} killed; non-discriminating: {nondisc}; harness errors: {harness_hit}; "
+    out(f"mutants: {killed}/{len(mutants)} killed; build-failed: {build}; non-discriminating: {nondisc}; "
+        f"harness errors: {harness_hit}; "
         f"findings: {len(findings)}; kill exits: {{{exits}}}; outcomes: {args.outcomes_adapter if args.outcomes else 'off'}")
     for f in findings:
         err(f"FINDING: {f}")

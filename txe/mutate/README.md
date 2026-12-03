@@ -153,6 +153,7 @@ A mutant run's exit status, read from the docker client, is classified like this
 | 2 to 124, not declared | NON-DISCRIMINATING (`exit N is not a declared kill exit`) | yes |
 | 128 to 255 (a signal, or a shell's report of one: 129 SIGHUP, 137 SIGKILL or OOM, 143 SIGTERM) | NON-DISCRIMINATING | yes |
 | 125 to 127 (docker's own), a client killed, a bound, a timeout | ERROR or TIMEOUT, as before | yes |
+| 0, a kill exit or an undeclared one, with a build failure in the log (TXE-9708, below) | BUILD-FAILED | yes |
 
 - 0, 125 to 127 and 128 to 255 are reserved: `--kill-exit` is refused (exit 2), before any
   docker call, unless it is 1 to 124.
@@ -164,6 +165,37 @@ A mutant run's exit status, read from the docker client, is classified like this
 - **The limit of exit-only classification.** Without `--outcomes`, a harness error that exits 1
   (a fixture or a reaper failing, as in lane C's B26) is still KILLED: only structured outcomes can
   tell it from a property kill.
+
+**A mutant that does not compile is BUILD-FAILED (TXE-9708).** `go test` exits 1 for a build
+failure, as for a failing test, so before TXE-9708 a compile error counted as a kill. TXE-9698's
+"30/30 killed" held one mutant that failed with "declared and not used". Now a mutant run whose log
+shows a build failure is BUILD-FAILED, whatever its exit status (0, a kill exit or an undeclared
+one). It is a finding (exit 5) and never a kill. The signals are whole lines of the run's whole
+log, not only its 8 KiB tail:
+
+- go's own markers, `FAIL<tab><import path> [build failed]` and `FAIL<tab><import path> [setup failed]`;
+- under `go test -json`: an `output` event whose Output is that marker, or an event whose
+  `FailedBuild` names a package;
+- a compile error before any test runs: a `# <package>` line (go test's `# <pkg> [<pkg>.test]`
+  included) followed directly by a `<file>.go:<line>[:<col>]: ` line, as go build and go vet print.
+
+- A run with a build failure and a failing test is BUILD-FAILED. A mutant lives in one package: a
+  package that imports it does not build either, and one that does not import it never sees it.
+  The failing test lines are counted in `class_reason` as context, never as a kill.
+- A BUILD-FAILED first run is not re-run. A kill whose confirmation is BUILD-FAILED takes that
+  class, as for every class.
+- Each result carries `class_reason` (`build failed: <first marker, or the compile error>`),
+  `build_failures` (the matched lines, at most 50, with tabs shown as `\t` and every other
+  unprintable character escaped), `build_failures_count` and `compile_error` (the first error after
+  a `# <package>` line, or null).
+- **Trust direction.** The log is the subject's to write, like its exit status. A test that prints
+  a fake marker turns its own kill into a finding, which fails closed. A real marker is written by
+  the go tool, and the mutant's code never runs when its package does not build. A campaign must not
+  filter go's output (`| grep -v FAIL`, say), or it can hide the marker. A line longer than 4096
+  bytes is never a signal.
+- **Go only.** A Python module that fails to parse is classified by the exit rules above (unittest
+  exits 1, so KILLED; pytest's collection error exits 2, NON-DISCRIMINATING unless declared). The
+  Python analogue is TXE-9719.
 
 **Structured outcomes (`--outcomes`).** The container gets `MUTATE_OUTCOMES=/work/outcomes.json`,
 and the test command's reporter writes there:
@@ -204,12 +236,16 @@ and the test command's reporter writes there:
   expected selection, every test passed (exit 4 for the first otherwise).
 
 The summary line is
-`mutants: K/N killed; non-discriminating: M; harness errors: H; findings: F; kill exits: {1}; outcomes: off`.
+`mutants: K/N killed; build-failed: B; non-discriminating: M; harness errors: H; findings: F; kill exits: {1}; outcomes: off`.
+K counts only KILLED, so "N/N killed" never includes a mutant that did not compile.
 
 ## Retained evidence (TXE-9581)
 
 - `--retain-runs flagged` (the default) keeps every run directory of a mutant whose class is a
-  finding: its first run and its confirmation. `--retain-runs all` keeps every mutant run.
+  finding: its first run and its confirmation. The exception is BUILD-FAILED (TXE-9708): its
+  evidence, the matched lines, the compile error and the tail, is in the report, so its directory
+  (a whole tree copy) is not kept and does not count against `--max-retained-runs`.
+  `--retain-runs all` keeps every mutant run.
 - `report["retained"]` lists `{name, dir, log, outcomes, reason}`; stderr prints
   `retained: <name>: <dir>` for each, then `work directory kept: <path>`.
 - `--max-retained-runs N` (default 8) caps retained mutant-run directories exactly: a mutant starts
