@@ -708,7 +708,7 @@ ExecRepeat: // repeat execution
 		// The sample is of the execution alone, without the retry wait.
 		cont.afterExecution(ctx, node, execErr)
 		if isRetriable {
-			isRetriable = r.waitForRetry(ctx, node, execErr)
+			isRetriable = r.waitForRetry(ctx, plan, node, execErr)
 		}
 		if isRetriable {
 			if stagingPath != "" {
@@ -909,6 +909,35 @@ func (r *Runner) setLastError(err error) {
 	defer r.mu.Unlock()
 
 	r.lastError = err
+}
+
+// dagTimeoutRunError is the run's error when the DAG timeout has passed but
+// the step's attempt ended with an error of its own: the attempt exited by
+// itself after the deadline, before it could be killed, or it failed before
+// the deadline and the deadline ended the wait for its retry. It reports the
+// timeout, as a run whose attempt the timeout killed does, and keeps the
+// step's error in the chain.
+type dagTimeoutRunError struct {
+	timeout time.Duration
+	step    string
+	err     error
+}
+
+func (e *dagTimeoutRunError) Error() string {
+	return fmt.Sprintf("DAG timeout %v exceeded: step %s: %v", e.timeout, e.step, e.err)
+}
+
+func (e *dagTimeoutRunError) Unwrap() []error {
+	return []error{context.DeadlineExceeded, e.err}
+}
+
+// dagTimeoutError returns stepErr as a DAG timeout error for node, unless it
+// already reports the deadline.
+func (r *Runner) dagTimeoutError(node *Node, stepErr error) error {
+	if errors.Is(stepErr, context.DeadlineExceeded) {
+		return stepErr
+	}
+	return &dagTimeoutRunError{timeout: r.timeout, step: node.Name(), err: stepErr}
 }
 
 // recordBlockedStep records, unless an error is already recorded, that node
@@ -1877,8 +1906,9 @@ func (r *Runner) shouldRetryNode(ctx context.Context, node *Node, execErr error)
 
 // waitForRetry waits for the backoff of an inline retry, then sets the node
 // to running so that it is retried. It reports false, with the node aborted,
-// when the run stops during the wait.
-func (r *Runner) waitForRetry(ctx context.Context, node *Node, execErr error) bool {
+// when the run stops during the wait. When the DAG timeout ended the wait,
+// the timeout is the run's error.
+func (r *Runner) waitForRetry(ctx context.Context, plan *Plan, node *Node, execErr error) bool {
 	interval := ir.CalculateBackoffInterval(
 		node.Step().RetryPolicy.Interval,
 		node.Step().RetryPolicy.Backoff,
@@ -1887,6 +1917,9 @@ func (r *Runner) waitForRetry(ctx context.Context, node *Node, execErr error) bo
 	)
 	if !waitForExecution(ctx, interval) || r.isCanceled() {
 		node.SetStatus(ir.NodeAborted)
+		if !r.isCanceled() && r.isTimeout(plan.StartAt()) {
+			execErr = r.dagTimeoutError(node, execErr)
+		}
 		r.setLastError(execErr)
 		return false
 	}
@@ -2042,7 +2075,7 @@ func (r *Runner) handleNodeExecutionError(ctx context.Context, plan *Plan, node 
 			tag.Error(execErr),
 		)
 		node.SetStatus(ir.NodeAborted)
-		r.setLastError(execErr)
+		r.setLastError(r.dagTimeoutError(node, execErr))
 
 	case r.isCanceled():
 		node.SetStatus(ir.NodeAborted)
