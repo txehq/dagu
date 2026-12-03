@@ -36,20 +36,26 @@
 //
 // A directive with no reason, or one that allows nothing, is itself a finding.
 //
-// The lint reads syntax only, with no type checking, so it follows the names
-// above and nothing else: a server reached through an interface, a map, or a
-// helper in another package is not seen.
+// The lint resolves names with go/types but refuses every import, so it
+// builds and loads nothing, and it knows no type from another package. A
+// name is keyed by the declaration it refers to, so a nested block's own srv
+// is another server than the srv it shadows (TXE-9644). It follows the
+// sources above and nothing else: a server reached through an interface, a
+// map, or a helper in another package is not seen. An identifier go/types
+// cannot resolve is keyed by its name alone.
 //
-// Known limits. It keeps one state per name for the whole body, so two
-// cases slip:
+// It follows each branch of an if, switch or select on its own, and after
+// them a server is closed if any branch that goes on leaves it closed, and a
+// variable holds every address any such branch leaves in it: url := srv.URL;
+// if change { url = "x" } still holds srv's address (TXE-9644). For a
+// variable, a server counts as closed only on a path on which the variable
+// still holds its address, so if change { srv.Close(); url = "x" } leaves
+// url safe to dial.
 //
-//   - Provenance is not kept per branch. An address variable reassigned in
-//     only one branch (url := srv.URL; if change { url = "x" }) loses its
-//     server on every path, so a later dial(url) after srv.Close() is not
-//     reported.
-//   - Names are not scoped. A nested block that declares its own srv and
-//     closes it marks the outer srv closed too, so a later use of the
-//     still-open outer server is reported.
+// Known limits. A loop body is walked once, in source order, with no
+// fixpoint: a server closed late in one iteration and used early in the
+// next is not reported. A closed server's port is tracked through
+// assignment, not through a value stored in a struct, slice or map.
 //
 // Usage:
 //
