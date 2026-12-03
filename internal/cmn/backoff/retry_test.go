@@ -87,17 +87,18 @@ func TestRetry(t *testing.T) {
 			cancel()
 		}()
 
+		// The wait is an hour, so only the cancel can end it: if Retry did not
+		// stop waiting on ctx.Done, the test would hang into go test -timeout,
+		// which prints every goroutine's stack. No elapsed-time bound is
+		// asserted (TXE-9750): a loaded runner is slow without any defect.
 		policy := &signalingRetryPolicy{
-			interval:       time.Second,
+			interval:       time.Hour,
 			enteredBackoff: enteredBackoff,
 		}
-		start := time.Now()
 		err := Retry(ctx, op, policy, nil)
-		elapsed := time.Since(start)
 
 		assert.Equal(t, context.Canceled, err)
 		assert.Equal(t, 1, attempts)
-		assert.Less(t, elapsed, 200*time.Millisecond)
 	})
 
 	t.Run("RetriesExhausted", func(t *testing.T) {
@@ -148,17 +149,46 @@ func TestRetry(t *testing.T) {
 
 		basePolicy := NewExponentialBackoffPolicy(10 * time.Millisecond)
 		basePolicy.MaxInterval = 100 * time.Millisecond
-		policy := WithJitter(basePolicy, FullJitter)
+		policy := &recordingRetryPolicy{inner: WithJitter(basePolicy, FullJitter)}
 
-		start := time.Now()
 		err := Retry(context.Background(), op, policy, nil)
-		elapsed := time.Since(start)
 
 		assert.NoError(t, err)
 		assert.Equal(t, int32(3), atomic.LoadInt32(&attempts))
-		// With jitter, timing is unpredictable but should be relatively quick
-		assert.Less(t, elapsed, 200*time.Millisecond)
+		// The outcome, not the time taken (TXE-9750): Retry asked the policy
+		// for one wait before each retry, with the retry counts in order, and
+		// each wait is inside the full-jitter bound [0, base], where base is
+		// the exponential policy's own interval for that count.
+		if assert.Len(t, policy.calls, 2) {
+			for i, call := range policy.calls {
+				assert.Equal(t, i, call.retryCount, "the retry count Retry passed")
+				base, baseErr := basePolicy.ComputeNextInterval(call.retryCount, 0, nil)
+				assert.NoError(t, baseErr)
+				assert.GreaterOrEqual(t, call.interval, time.Duration(0), "retry %d", i)
+				assert.LessOrEqual(t, call.interval, base, "retry %d: full jitter stays at or under the base interval", i)
+			}
+		}
 	})
+}
+
+// recordingRetryPolicy wraps a policy and records each interval it returns,
+// with the retry count it was asked for.
+type recordingRetryPolicy struct {
+	inner RetryPolicy
+	calls []recordedInterval
+}
+
+type recordedInterval struct {
+	retryCount int
+	interval   time.Duration
+}
+
+func (p *recordingRetryPolicy) ComputeNextInterval(retryCount int, elapsed time.Duration, err error) (time.Duration, error) {
+	interval, computeErr := p.inner.ComputeNextInterval(retryCount, elapsed, err)
+	if computeErr == nil {
+		p.calls = append(p.calls, recordedInterval{retryCount: retryCount, interval: interval})
+	}
+	return interval, computeErr
 }
 
 type signalingRetryPolicy struct {
