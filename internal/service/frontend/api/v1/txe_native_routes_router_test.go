@@ -192,6 +192,20 @@ func TestTxeNativeRoutesDecideAnOwnersDAGInEnforce(t *testing.T) {
 	nested := "/api/v1/dag-runs/hub-root/" + hubRoot + "/sub-dag-runs/" + leaf + "/steps/s"
 	require.Equal(t, http.StatusForbidden, status(http.MethodPost, nested+"/agent-interactions/i1/respond", h.admin, map[string]any{"answer": "x"}),
 		"a sub-run within an owner's run is that owner's")
+
+	// A sub-run path that loops is refused, never taken for no owner's
+	// (TXE-9650). Two sub-runs stored under one id make one sub-run whose
+	// latest attempt names itself as its parent, so the walk to the root
+	// never ends; it stops at its bound and answers 503. Ids made from
+	// time.Now().UnixNano() collided this way on loaded Windows runners.
+	loopRoot := storeAliasRun(t, h.server, &ir.DAG{Name: "hub-root", YamlData: []byte("steps:\n  - name: s\n    run: echo s\n")})
+	loopRef := ir.NewDAGRunRef("hub-root", loopRoot)
+	shared := newTestRunID(t, "sub")
+	storeSubRunWithID(t, h.server, loopRef, loopRef, &ir.DAG{Name: "nightly-alias", SourceFile: sourceFile}, shared)
+	storeSubRunWithID(t, h.server, loopRef, ir.NewDAGRunRef("nightly-alias", shared), &ir.DAG{Name: "plain-child"}, shared)
+	looped := "/api/v1/dag-runs/hub-root/" + loopRoot + "/sub-dag-runs/" + shared + "/steps/s"
+	require.Equal(t, http.StatusServiceUnavailable, status(http.MethodPost, looped+"/agent-interactions/i1/respond", h.admin, map[string]any{"answer": "x"}),
+		"a sub-run path that loops is refused")
 }
 
 // storeSubRun stores a finished run of an ownerless DAG named name as a
@@ -205,9 +219,25 @@ func storeSubRun(t *testing.T, server test.Server, root ir.DAGRunRef, name strin
 // and returns its run id.
 func storeSubRunOf(t *testing.T, server test.Server, root, parent ir.DAGRunRef, dag *ir.DAG) string {
 	t.Helper()
+	return storeSubRunWithID(t, server, root, parent, dag, newTestRunID(t, "sub"))
+}
+
+// newTestRunID returns a run id unique within the process: prefix, then the
+// production generator's id. An id made from time.Now().UnixNano() is not
+// unique on Windows, where two calls can read the same instant (TXE-9650).
+func newTestRunID(t *testing.T, prefix string) string {
+	t.Helper()
+	id, err := ir.NewDAGRunID()
+	require.NoError(t, err)
+	return prefix + "-" + id
+}
+
+// storeSubRunWithID stores a finished run of dag under root, called by
+// parent, with the run id runID, and returns runID.
+func storeSubRunWithID(t *testing.T, server test.Server, root, parent ir.DAGRunRef, dag *ir.DAG, runID string) string {
+	t.Helper()
 	ctx := context.Background()
 	dag.YamlData = []byte("steps:\n  - name: s\n    run: echo s\n")
-	runID := fmt.Sprintf("sub-%d", time.Now().UnixNano())
 	attempt, err := server.DAGRunRepository.CreateAttempt(ctx, dag, time.Now(), runID, persis.DAGRunCreateAttemptOptions{RootDAGRun: root})
 	require.NoError(t, err)
 	st := ir.InitialStatus(dag)
@@ -225,7 +255,7 @@ func storeSubRunOf(t *testing.T, server test.Server, root, parent ir.DAGRunRef, 
 func storeAliasRun(t *testing.T, server test.Server, dag *ir.DAG) string {
 	t.Helper()
 	ctx := context.Background()
-	runID := fmt.Sprintf("alias-%d", time.Now().UnixNano())
+	runID := newTestRunID(t, "alias")
 	attempt, err := server.DAGRunRepository.CreateAttempt(ctx, dag, time.Now(), runID, persis.DAGRunCreateAttemptOptions{})
 	require.NoError(t, err)
 	st := ir.InitialStatus(dag)
