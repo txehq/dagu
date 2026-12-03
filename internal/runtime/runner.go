@@ -487,7 +487,7 @@ func (r *Runner) runGraphLoop(ctx context.Context, plan *Plan, nodes []*Node, pr
 					return
 				}
 				if n.Step().HumanTask != nil {
-					r.runHumanTask(ctx, plan, n, progressCh)
+					r.runHumanTask(ctx, n, progressCh)
 					r.clampStartToDependencies(plan, n)
 					return
 				}
@@ -663,7 +663,7 @@ func (r *Runner) runNodeExecution(ctx context.Context, plan *Plan, node *Node, p
 	met, err := r.meetsPreconditions(ctx, node, preconditionProgress)
 	if err != nil {
 		r.markBuildPrecondition(ctx, buildSession, node, ir.BuildReasonPreconditionError, "", progressCh)
-		r.handlePreconditionError(plan, err)
+		r.handlePreconditionError(err)
 		return
 	}
 	if !met {
@@ -944,11 +944,11 @@ func (r *Runner) prepareNode(ctx context.Context, node *Node) error {
 	return node.Prepare(ctx, r.logDir, r.dagRunID)
 }
 
-func (r *Runner) runHumanTask(ctx context.Context, plan *Plan, node *Node, progressCh chan ProgressUpdate) {
+func (r *Runner) runHumanTask(ctx context.Context, node *Node, progressCh chan ProgressUpdate) {
 	ctx = r.setupNodeExecutionEnv(ctx, node)
 	met, err := r.meetsPreconditions(ctx, node, progressCh)
 	if err != nil {
-		r.handlePreconditionError(plan, err)
+		r.handlePreconditionError(err)
 		return
 	}
 	if !met {
@@ -1408,10 +1408,8 @@ func (r *Runner) Stop(
 // Cancel records a cancel on the plan and the runner, so that no step starts
 // after it, and marks every Running or Waiting node Aborted. It sends no
 // signal: a command that is already running runs to its own end. Signal and
-// Stop are what stop running commands. Run calls it when a DAG precondition
-// is not met or cannot be checked, before any step has started, and when a
-// step's precondition check fails with an error, when other steps may still
-// be running.
+// Stop are what stop running commands. Run calls it only when a DAG
+// precondition is not met or cannot be checked, before any step has started.
 func (r *Runner) Cancel(p *Plan) {
 	p.requestCancel()
 	r.setCanceled()
@@ -1959,19 +1957,20 @@ func externalStepRetryEnabled(ctx context.Context) bool {
 	return false
 }
 
-// handlePreconditionError records a step precondition error and cancels the
-// run. An interrupted check leaves the run to the abort or timeout that
-// interrupted it, so the run ends as that event defines: an abort records no
-// error, and a timeout records the interruption as the failure.
-func (r *Runner) handlePreconditionError(plan *Plan, err error) {
-	if !errors.Is(err, errConditionInterrupted) {
-		r.setLastError(err)
-		r.Cancel(plan)
+// handlePreconditionError records a step precondition error as a failure of
+// that step, as Spec 023 defines it: "A step-level precondition evaluation
+// error is a step failure for DAG-run status calculation." It does not cancel
+// the run, so the run goes on as it does after a step whose command failed:
+// steps already running run to their end and keep their own status, other
+// branches still start, and the step's dependents follow the rules for a
+// failed dependency. An interrupted check leaves the run to the abort or
+// timeout that interrupted it, so the run ends as that event defines: an abort
+// records no error, and a timeout records the interruption as the failure.
+func (r *Runner) handlePreconditionError(err error) {
+	if errors.Is(err, errConditionInterrupted) && r.isCanceled() {
 		return
 	}
-	if !r.isCanceled() {
-		r.setLastError(err)
-	}
+	r.setLastError(err)
 }
 
 // checkPreconditions evaluates the preconditions for a node and updates its status accordingly.
