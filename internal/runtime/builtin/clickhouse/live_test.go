@@ -6,6 +6,7 @@ package clickhouse
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -88,7 +89,7 @@ func (s liveServer) mustRun(t *testing.T, extra map[string]any, sql string) stri
 // scratchDatabase creates a database for the test and drops it afterwards.
 func (s liveServer) scratchDatabase(t *testing.T) string {
 	t.Helper()
-	db := fmt.Sprintf("dagu_test_%d", time.Now().UnixNano())
+	db := fmt.Sprintf("dagu_test_%s", rand.Text())
 	s.mustRun(t, nil, "CREATE DATABASE "+db)
 	t.Cleanup(func() {
 		_, _, _ = s.run(t, nil, "DROP DATABASE IF EXISTS "+db+" SYNC")

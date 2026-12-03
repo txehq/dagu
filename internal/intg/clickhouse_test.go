@@ -4,10 +4,10 @@
 package intg_test
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/test"
@@ -29,7 +29,7 @@ func TestClickHouseExecutor_Live(t *testing.T) {
 		user = "default"
 	}
 	password := os.Getenv("CLICKHOUSE_TEST_PASSWORD")
-	db := fmt.Sprintf("dagu_intg_%d", time.Now().UnixNano())
+	db := fmt.Sprintf("dagu_intg_%s", rand.Text())
 
 	th := test.Setup(t)
 	dag := th.DAG(t, fmt.Sprintf(`

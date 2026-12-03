@@ -5,6 +5,7 @@ package runtime_test
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -535,7 +536,7 @@ func registerForeachProbeExecutor(t *testing.T) (string, *foreachProbeState) {
 	t.Helper()
 
 	state := &foreachProbeState{activeChanged: make(chan struct{})}
-	executorType := "foreach_probe_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	executorType := "foreach_probe_" + rand.Text()
 	executor.RegisterExecutor(executorType, func(ctx context.Context, step ir.Step) (executor.Executor, error) {
 		workingDir := ""
 		if _, ok := step.ExecutorConfig.Config["record_working_dir"]; ok {

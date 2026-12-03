@@ -5,6 +5,7 @@ package intg_test
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
@@ -516,7 +517,7 @@ func TestDockerExecutor_ExecInExistingContainer(t *testing.T) {
 	th := test.Setup(t)
 	dockerClient := requireDockerClient(t)
 
-	containerName := fmt.Sprintf("dagu-existing-%d", time.Now().UnixNano())
+	containerName := fmt.Sprintf("dagu-existing-%s", rand.Text())
 	containerID := createLongRunningContainer(t, th, dockerClient, containerName)
 	defer removeContainer(t, th, dockerClient, containerID)
 
@@ -1106,7 +1107,7 @@ func TestContainerExecMode(t *testing.T) {
 	dockerClient := requireDockerClient(t)
 
 	// Create a long-running container for exec tests
-	containerName := fmt.Sprintf("dagu-exec-mode-%d", time.Now().UnixNano())
+	containerName := fmt.Sprintf("dagu-exec-mode-%s", rand.Text())
 	containerID := createLongRunningContainer(t, th, dockerClient, containerName)
 	defer removeContainer(t, th, dockerClient, containerID)
 
@@ -1285,7 +1286,7 @@ func TestContainerExecNotFound(t *testing.T) {
 	th := test.Setup(t)
 
 	// Use a container name that definitely doesn't exist
-	nonExistentContainer := fmt.Sprintf("dagu-nonexistent-%d", time.Now().UnixNano())
+	nonExistentContainer := fmt.Sprintf("dagu-nonexistent-%s", rand.Text())
 
 	dagConfig := fmt.Sprintf(`
 container: %s
@@ -1307,7 +1308,7 @@ func TestContainerExecNotRunning(t *testing.T) {
 	dockerClient := requireDockerClient(t)
 
 	// Create a container but don't start it
-	containerName := fmt.Sprintf("dagu-exec-stopped-%d", time.Now().UnixNano())
+	containerName := fmt.Sprintf("dagu-exec-stopped-%s", rand.Text())
 
 	platform, err := currentDockerPlatform(th.Context, dockerClient)
 	require.NoError(t, err)
@@ -1423,7 +1424,7 @@ func TestContainerExecVariableExpansion(t *testing.T) {
 	dockerClient := requireDockerClient(t)
 
 	// Create a long-running container for exec tests
-	containerName := fmt.Sprintf("dagu-exec-var-%d", time.Now().UnixNano())
+	containerName := fmt.Sprintf("dagu-exec-var-%s", rand.Text())
 	containerID := createLongRunningContainer(t, th, dockerClient, containerName)
 	defer removeContainer(t, th, dockerClient, containerID)
 

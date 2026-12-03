@@ -7,12 +7,12 @@ package resourcelimit
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/ir"
 )
@@ -111,11 +111,14 @@ func currentCgroupDir() (string, error) {
 	return "", fmt.Errorf("cgroup v2 entry not found")
 }
 
+// cgroupName names a new cgroup. startNativeGuard reuses a directory that
+// already exists, so the name must not repeat, and two clock readings in one
+// process can be equal (TXE-9665). Nothing parses the name.
 func cgroupName(opts Options) string {
 	return "dagu-" + sanitizeCgroupName(opts.DAGName) + "-" +
 		sanitizeCgroupName(opts.DAGRunID) + "-" +
 		strconv.Itoa(os.Getpid()) + "-" +
-		strconv.FormatInt(time.Now().UnixNano(), 36)
+		strings.ToLower(rand.Text())
 }
 
 func sanitizeCgroupName(value string) string {

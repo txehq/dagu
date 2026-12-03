@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -200,5 +199,7 @@ func newChangeToken() (string, error) {
 	if _, err := rand.Read(random[:]); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d-%s", time.Now().UnixNano(), hex.EncodeToString(random[:])), nil
+	// Readers stat the marker and never read the token, so it needs only to
+	// differ from the last one.
+	return hex.EncodeToString(random[:]), nil
 }

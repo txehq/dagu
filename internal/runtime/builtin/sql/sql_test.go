@@ -6,6 +6,7 @@ package sql_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"os"
@@ -2535,7 +2536,7 @@ func TestSQLiteExecutor_SharedMemory(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
-	tableName := fmt.Sprintf("shared_test_%d", time.Now().UnixNano())
+	tableName := fmt.Sprintf("shared_test_%s", rand.Text())
 
 	// First step creates the table with shared memory
 	step1 := ir.Step{

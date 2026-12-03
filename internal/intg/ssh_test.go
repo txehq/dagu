@@ -688,7 +688,7 @@ func startSSHServer(t *testing.T, th test.Helper, dockerClient *client.Client) *
 	require.NoError(t, err, "failed to read public key")
 
 	// Create container config
-	containerName := fmt.Sprintf("dagu-ssh-test-%d", time.Now().UnixNano())
+	containerName := fmt.Sprintf("dagu-ssh-test-%s", rand.Text())
 
 	// Setup script to configure SSH server
 	// Uses shell variables to reduce repetition

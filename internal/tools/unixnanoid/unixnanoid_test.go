@@ -9,8 +9,14 @@
 // TXE-9650 two test sub-runs got the same id that way: the second was stored
 // as an attempt of the first, a sub-run path looped, and an owner check
 // answered 503 on 3 of 500 loaded Windows runs. Ids come from a generator
-// that is unique within the process instead, such as ir.NewDAGRunID or
-// uuid.NewV7.
+// that is unique within the process instead, such as ir.NewDAGRunID,
+// uuid.NewV7 or crypto/rand.Text.
+//
+// A time.Now().UnixNano() counts as an id when its value is formatted into
+// text: an argument, however nested, of a fmt Sprint or Append call or of a
+// strconv Format, Append or Itoa call, or an operand of a string
+// concatenation. A timestamp kept as a number, a seed or a modulus is not an
+// id and passes.
 package unixnanoid
 
 import (
@@ -29,48 +35,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// allowed names each existing site, by file and enclosing function, with
-// why it is left for now. TXE-9665 replaces them and empties this list. A
-// site not listed fails the check, and so does a listed one that is gone.
-var allowed = map[string]string{
-	// Product code. Each change is a behaviour change with its own red.
-	"internal/browserhost/open.go:trySlot":                                   "product: the slot record path; pid plus UnixNano, so two slots of one process can collide",
-	"internal/cmn/dirlock/dirlock.go:releasedLockPath":                       "product: the lock directory's releasing path",
-	"internal/cmn/dirlock/dirlock.go:newUniqueID":                            "product: the lock owner id",
-	"internal/cmn/dirlock/dirlock.go:newFenceToken":                          "product: the lock fence token",
-	"internal/cmn/mailer/mailer.go:newMessageID":                             "product: the Message-ID",
-	"internal/tools/aqua/shim.go:createCommandShim":                          "product: a temporary shim path; pid plus UnixNano",
-	"internal/persis/file/dag/changemarker.go:newChangeToken":                "product: already unique by its 8 random bytes; the time part can go",
-	"internal/persis/file/serviceregistry/cleaner.go:generateQuarantinePath": "product: already unique by its atomic sequence; the time part can go",
-	// Tests: a name made once per test.
-	"internal/intg/clickhouse_test.go:TestClickHouseExecutor_Live":                                                     "test: a database name",
-	"internal/intg/ct_test.go:TestDockerExecutor_ExecInExistingContainer":                                              "test: a container name",
-	"internal/intg/ct_test.go:TestContainerExecMode":                                                                   "test: a container name",
-	"internal/intg/ct_test.go:TestContainerExecNotFound":                                                               "test: a container name",
-	"internal/intg/ct_test.go:TestContainerExecNotRunning":                                                             "test: a container name",
-	"internal/intg/ct_test.go:TestContainerExecVariableExpansion":                                                      "test: a container name",
-	"internal/intg/ssh_test.go:startSSHServer":                                                                         "test: a container name",
-	"internal/runtime/builtin/clickhouse/live_test.go:scratchDatabase":                                                 "test: a database name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientRun_StopsContainer_WhenContextCanceled":                  "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientRun_LeavesStoppedContainer_WhenKeepContainerAndCanceled": "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientExec_StopsStepProcessAndDescendants_WhenContextCanceled": "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientExec_StopsNonRootStepWithoutContainerShell":              "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientExec_StopsNonRootStepWithCopiedHelper":                   "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestStartNewContainer_RemovesReadOnlyContainerWhenHelperCopyFails": "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientExec_StopsNonRootStepInExternalContainer":                "test: a container name",
-	"internal/runtime/builtin/docker/cancel_test.go:TestClientExec_ReturnsCleanupErrorForShelllessExternalContainer":   "test: a container name",
-	"internal/runtime/builtin/sql/sql_test.go:TestSQLiteExecutor_SharedMemory":                                         "test: a table name",
-}
+// allowed names a site, by file and enclosing function, that is left with a
+// reason. TXE-9665 replaced every site and emptied it; it stays empty. A site
+// not listed fails the check, and so does a listed one that is gone.
+var allowed = map[string]string{}
 
-// site is one time.Now().UnixNano() inside a fmt.Sprintf call.
+// site is one time.Now().UnixNano() formatted into text.
 type site struct {
 	key string // file:function
 	pos string // file:line, for the message
 }
 
-// findSites returns every time.Now().UnixNano() that is an argument of a
-// fmt.Sprintf call, or inside one, in file. rel is the file's path from the
-// module root, with forward slashes.
+// textCalls are the calls that turn a number argument into text.
+var textCalls = map[string]map[string]bool{
+	"fmt": {
+		"Sprint": true, "Sprintf": true, "Sprintln": true,
+		"Append": true, "Appendf": true, "Appendln": true,
+	},
+	"strconv": {
+		"FormatInt": true, "FormatUint": true, "Itoa": true,
+		"AppendInt": true, "AppendUint": true,
+	},
+}
+
+// findSites returns every time.Now().UnixNano() in file that is formatted
+// into text: inside an argument of a textCalls call, or inside an operand of
+// a string concatenation. rel is the file's path from the module root, with
+// forward slashes.
 func findSites(fset *token.FileSet, file *ast.File, rel string) []site {
 	var sites []site
 	for _, decl := range file.Decls {
@@ -78,24 +69,67 @@ func findSites(fset *token.FileSet, file *ast.File, rel string) []site {
 		if !ok || fn.Body == nil {
 			continue
 		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok || !isSelector(call.Fun, "fmt", "Sprintf") {
+		seen := map[token.Pos]bool{}
+		collect := func(e ast.Node) {
+			ast.Inspect(e, func(m ast.Node) bool {
+				if isUnixNanoOfNow(m) && !seen[m.Pos()] {
+					seen[m.Pos()] = true
+					p := fset.Position(m.Pos())
+					sites = append(sites, site{key: rel + ":" + fn.Name.Name, pos: fmt.Sprintf("%s:%d", rel, p.Line)})
+				}
 				return true
-			}
-			for _, arg := range call.Args {
-				ast.Inspect(arg, func(m ast.Node) bool {
-					if isUnixNanoOfNow(m) {
-						p := fset.Position(m.Pos())
-						sites = append(sites, site{key: rel + ":" + fn.Name.Name, pos: fmt.Sprintf("%s:%d", rel, p.Line)})
+			})
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.CallExpr:
+				if isTextCall(n.Fun) {
+					for _, arg := range n.Args {
+						collect(arg)
 					}
-					return true
-				})
+				}
+			case *ast.BinaryExpr:
+				if isStringConcat(n) {
+					collect(n)
+				}
 			}
 			return true
 		})
 	}
 	return sites
+}
+
+// isTextCall reports whether e names one of textCalls.
+func isTextCall(e ast.Expr) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && textCalls[id.Name][sel.Sel.Name]
+}
+
+// isStringConcat reports whether b is a + chain with a string literal in it.
+// Without types this is how a concatenation is told from a sum; a number has
+// to pass through a call to join one, and that call need not be in
+// textCalls.
+func isStringConcat(b *ast.BinaryExpr) bool {
+	if b.Op != token.ADD {
+		return false
+	}
+	for _, side := range []ast.Expr{b.X, b.Y} {
+		switch s := ast.Unparen(side).(type) {
+		case *ast.BasicLit:
+			if s.Kind == token.STRING {
+				return true
+			}
+		case *ast.BinaryExpr:
+			if isStringConcat(s) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isSelector reports whether e is pkg.name.
@@ -184,7 +218,7 @@ func check(sites []site, allowed map[string]string) []string {
 	for _, s := range sites {
 		seen[s.key] = true
 		if _, ok := allowed[s.key]; !ok {
-			out = append(out, fmt.Sprintf("%s: an id built from time.Now().UnixNano() is not unique on Windows; use ir.NewDAGRunID or uuid.NewV7 (in %s)", s.pos, s.key))
+			out = append(out, fmt.Sprintf("%s: an id built from time.Now().UnixNano() is not unique on Windows; use ir.NewDAGRunID, uuid.NewV7 or crypto/rand.Text (in %s)", s.pos, s.key))
 		}
 	}
 	for key := range allowed {
@@ -202,7 +236,8 @@ func TestNoNewUnixNanoIDs(t *testing.T) {
 }
 
 // The check finds time.Now().UnixNano() in a fmt.Sprintf argument, however
-// nested, and nowhere else; an allowed site passes; a stale entry fails.
+// nested, and not as a bare value or from another clock; an allowed site
+// passes; a stale entry fails.
 func TestUnixNanoIDCheck(t *testing.T) {
 	t.Parallel()
 	const src = `package p
@@ -232,4 +267,50 @@ func otherClock(c clock) string { return fmt.Sprintf("%d", c.Now().UnixNano()) }
 	assert.True(t, strings.HasPrefix(got[0], "p.go:3: "), got[0])
 	assert.True(t, strings.HasPrefix(got[1], "p.go:5: "), got[1])
 	assert.True(t, strings.HasPrefix(got[2], "p.go:gone: allowed, but no such site"), got[2])
+}
+
+// TXE-9665 widened the check from fmt.Sprintf to every way the value is
+// turned into text. Each want* function is a site the Sprintf-only check
+// missed or would miss; each keep* function is a timestamp, a seed or a
+// number, as the repository uses them, and must pass.
+func TestUnixNanoIDCheckFindsEveryTextForm(t *testing.T) {
+	t.Parallel()
+	const src = `package p
+
+func wantSprint() string { return fmt.Sprint(time.Now().UnixNano()) }
+func wantSprintln() string { return fmt.Sprintln(time.Now().UnixNano()) }
+func wantAppendf() []byte { return fmt.Appendf(nil, "%d", time.Now().UnixNano()) }
+func wantAppend() []byte { return fmt.Append(nil, time.Now().UnixNano()) }
+func wantFormatInt() string { return strconv.FormatInt(time.Now().UnixNano(), 36) }
+func wantItoa() string { return strconv.Itoa(int(time.Now().UnixNano())) }
+func wantAppendInt() []byte { return strconv.AppendInt(nil, time.Now().UnixNano(), 10) }
+func wantConcat(pid int) string {
+	return "dagu-" + strconv.Itoa(pid) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+func wantConcatOtherCall() string { return "probe_" + encode(time.Now().UnixNano()) }
+func wantConcatTailLiteral() string { return encode(time.Now().UnixNano()) + ".tmp" }
+
+func keepAtomicStore(v *atomic.Int64) { v.Store(time.Now().UnixNano()) }
+func keepSeed() *rand.Rand { return rand.New(rand.NewSource(time.Now().UnixNano())) }
+func keepStatAt() int64 { statAt := time.Now().UnixNano(); return statAt }
+func keepModulus(max int64) int64 { return time.Now().UnixNano() % max }
+func keepSum(d int64) int64 { return time.Now().UnixNano() + d }
+func keepOtherCall() string { return encode(time.Now().UnixNano()) }
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	found := map[string]int{}
+	for _, s := range findSites(fset, file, "p.go") {
+		found[strings.TrimPrefix(s.key, "p.go:")]++
+	}
+	for _, decl := range file.Decls {
+		name := decl.(*ast.FuncDecl).Name.Name
+		switch {
+		case strings.HasPrefix(name, "want"):
+			assert.Equal(t, 1, found[name], "%s: want exactly one site", name)
+		case strings.HasPrefix(name, "keep"):
+			assert.Zero(t, found[name], "%s: a number, not an id", name)
+		}
+	}
 }

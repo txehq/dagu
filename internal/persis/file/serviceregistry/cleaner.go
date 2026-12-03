@@ -5,6 +5,7 @@ package serviceregistry
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -179,9 +180,11 @@ func (q *quarantine) shouldQuarantine(ctx context.Context, path string, observed
 	return true
 }
 
-// generateQuarantinePath creates a unique quarantine path for a file
+// generateQuarantinePath creates a unique quarantine path for a file. The
+// sequence keeps it unique within the process; the random part keeps it apart
+// from a leftover of an earlier process that had the same pid.
 func (q *quarantine) generateQuarantinePath(path string) string {
-	return fmt.Sprintf("%s%s.%d.%d.%d", path, quarantineMarker, os.Getpid(), time.Now().UnixNano(), quarantineSeq.Add(1))
+	return fmt.Sprintf("%s%s.%d.%s.%d", path, quarantineMarker, os.Getpid(), rand.Text(), quarantineSeq.Add(1))
 }
 
 // isQuarantinedFile checks if a filename indicates it's quarantined
