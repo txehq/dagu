@@ -2975,6 +2975,11 @@ type seedDAGRunStatusOptions struct {
 	subRuns        map[string][]ir.SubDAGRun
 }
 
+// seedLatestDAGRunStatus stores a run of dag as its latest, stamped two
+// minutes in the past. A list of runs with neither fromDate nor toDate shows
+// only today's, so a test that lists seeded runs passes fromDate: seeded
+// just after midnight, they are yesterday's (TXE-9660).
+// TestSeededRunsAreListedWithAWindow checks the literal list paths.
 func seedLatestDAGRunStatus(
 	t *testing.T,
 	server test.Server,
@@ -3362,6 +3367,10 @@ steps:
 
 func TestListDAGRunsFilterByPartialName(t *testing.T) {
 	server := test.SetupServer(t)
+	// Seeded runs are stamped in the past; a list without fromDate shows
+	// only today's, so it misses them when the test runs just after
+	// midnight (TXE-9660).
+	since := time.Now().Add(-time.Hour).Unix()
 
 	spec := `steps:
   - name: main
@@ -3384,7 +3393,7 @@ func TestListDAGRunsFilterByPartialName(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool {
-		resp := server.Client().Get("/api/v1/dag-runs?name=test").
+		resp := server.Client().Get(fmt.Sprintf("/api/v1/dag-runs?name=test&fromDate=%d", since)).
 			ExpectStatus(http.StatusOK).Send(t)
 
 		var body api.ListDAGRuns200JSONResponse
@@ -3401,6 +3410,8 @@ func TestListDAGRunsFilterByPartialName(t *testing.T) {
 
 func TestListDAGRunsByNameRemainsExact(t *testing.T) {
 	server := test.SetupServer(t)
+	// See TestListDAGRunsFilterByPartialName: list from before the seeds.
+	since := time.Now().Add(-time.Hour).Unix()
 
 	spec := `steps:
   - name: main
@@ -3422,7 +3433,7 @@ func TestListDAGRunsByNameRemainsExact(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool {
-		resp := server.Client().Get("/api/v1/dag-runs/test-params-flag").
+		resp := server.Client().Get(fmt.Sprintf("/api/v1/dag-runs/test-params-flag?fromDate=%d", since)).
 			ExpectStatus(http.StatusOK).Send(t)
 
 		var body api.ListDAGRunsByName200JSONResponse
