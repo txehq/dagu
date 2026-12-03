@@ -417,6 +417,36 @@ func waitForOutput(t *testing.T, s *supervised, want string) {
 	}
 }
 
+// releaseHeld lets a "held" fake go on by opening its FIFO for writing. The open blocks until the
+// fake has opened the FIFO for reading: a failing round shows only that the fake is not serving,
+// not that it has reached its open yet (a slow start looks the same to the probes), so the release
+// waits for the reader rather than assuming one. It fails if the supervisor exits first or nothing
+// opens within hangLimit; a cleanup then opens the read end so that the blocked open returns.
+func releaseHeld(t *testing.T, s *supervised, hold string) {
+	t.Helper()
+	released := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(hold, os.O_WRONLY, 0)
+		if err == nil {
+			err = f.Close()
+		}
+		released <- err
+	}()
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(hold, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+	select {
+	case err := <-released:
+		require.NoError(t, err)
+	case err := <-s.done:
+		t.Fatalf("supervisor exited (%v) before the held fake was released; output:\n%s", err, s.stderr)
+	case <-time.After(hangLimit):
+		t.Fatalf("the held fake never opened %s within %s; output:\n%s", hold, hangLimit, s.stderr)
+	}
+}
+
 // The shape exitTakenBeforeAnyRound exists to catch (TXE-9752): a refused kubectl whose exit is
 // seen only after a round. The fake is held until the supervisor, at its default 0.3 s grace, has
 // logged a failing round, and only then refused; the order is forced by the test, not by timing.
@@ -429,9 +459,7 @@ func TestTunnelSuperviseRefusedLaunchOutcomeSeesAnExitTakenAtARound(t *testing.T
 
 	s := r.launchWith(t, 1, "held", nil)
 	waitForOutput(t, s, "new streams through the forward are failing")
-	release, err := os.OpenFile(hold, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-	require.NoError(t, err, "the held fake is no longer waiting")
-	require.NoError(t, release.Close())
+	releaseHeld(t, s, hold)
 
 	assert.Equal(t, 1, s.exit(t, hangLimit), "the supervisor exits with kubectl's code")
 	out := s.stderr.String()
