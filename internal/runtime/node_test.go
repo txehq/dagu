@@ -256,19 +256,16 @@ func TestNode(t *testing.T) {
 		default:
 		}
 		node.Stop(node.Context, cmdutil.ForceTermination(), false)
+		// Node.Stop calls the executor's Stop synchronously, and Stop sends on
+		// stopped before it returns, so the intent is already there.
 		select {
 		case intent := <-exec.stopped:
 			require.Equal(t, cmdutil.TerminationModeForce, intent.Mode)
-		case <-time.After(time.Second):
+		default:
 			t.Fatal("forced stop did not reach the cleaning executor")
 		}
 		close(exec.runContinue)
-		select {
-		case err := <-errCh:
-			require.Error(t, err)
-		case <-time.After(time.Second):
-			t.Fatal("executor did not finish cleanup")
-		}
+		require.Error(t, <-errCh)
 		require.False(t, plan.HasActiveNodes())
 	})
 	t.Run("SignalBeforeExecutorRunPreventsStart", func(t *testing.T) {
@@ -316,21 +313,12 @@ func TestNode(t *testing.T) {
 
 		go node.Signal(node.Context, syscall.Signal(0), true) // allow override signal
 
-		select {
-		case <-exec.killStarted:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for Kill to start")
-		}
+		<-exec.killStarted
 		require.Equal(t, ir.NodeAborted.String(), node.State().Status.String())
 
 		close(exec.killContinue)
 
-		var err error
-		select {
-		case err = <-errCh:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for Execute to return")
-		}
+		err := <-errCh
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "signal: interrupt")
 	})
@@ -359,12 +347,15 @@ func TestNode(t *testing.T) {
 		require.Contains(t, err.Error(), "signal: terminated")
 
 		exec := <-seen
+		// The executor's Stop sends on stopped before it calls Kill, and Run
+		// returns only on Kill's signal, so the intent was sent before Execute
+		// returned.
 		select {
 		case intent := <-exec.stopped:
 			require.Equal(t, cmdutil.TerminationModeGraceful, intent.Mode)
 			require.Equal(t, os.Signal(syscall.SIGTERM), intent.Signal)
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for stop intent")
+		default:
+			t.Fatal("Execute returned without a stop intent")
 		}
 	})
 	t.Run("ForceSignalIgnoresSignalOnStopOverride", func(t *testing.T) {
@@ -392,12 +383,15 @@ func TestNode(t *testing.T) {
 		require.Equal(t, ir.NodeAborted.String(), node.State().Status.String())
 
 		exec := <-seen
+		// The executor's Stop sends on stopped before it calls Kill, and Run
+		// returns only on Kill's signal, so the intent was sent before Execute
+		// returned.
 		select {
 		case intent := <-exec.stopped:
 			require.Equal(t, cmdutil.TerminationModeForce, intent.Mode)
 			require.Equal(t, os.Kill, intent.Signal)
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for stop intent")
+		default:
+			t.Fatal("Execute returned without a stop intent")
 		}
 	})
 	t.Run("CancelUpdatesOnlyRunningOrWaiting", func(t *testing.T) {

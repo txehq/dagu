@@ -230,11 +230,10 @@ func TestManager(t *testing.T) {
 
 		require.NoError(t, th.DAGRunMgr.Stop(ctx, dag.DAG, dagRunID))
 
-		select {
-		case <-stopRequested:
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "socket stop request was not received")
-		}
+		// Stop -> stopSingleDAGRun -> sock Client.Request is synchronous, and the
+		// handler sends before it responds, so the request is already recorded
+		// when Stop returns.
+		require.Len(t, stopRequested, 1, "socket stop request was not received")
 		aborting, err := attempt.IsAborting(ctx)
 		require.NoError(t, err)
 		require.True(t, aborting)
@@ -260,11 +259,10 @@ func TestManager(t *testing.T) {
 
 		require.NoError(t, th.DAGRunMgr.Stop(ctx, dag.DAG, dagRunID))
 
-		select {
-		case <-stopRequested:
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "legacy socket stop request was not received")
-		}
+		// Stop -> stopSingleDAGRun -> sock Client.Request is synchronous, and the
+		// handler sends before it responds, so the request is already recorded
+		// when Stop returns.
+		require.Len(t, stopRequested, 1, "legacy socket stop request was not received")
 		aborting, err := attempt.IsAborting(ctx)
 		require.NoError(t, err)
 		require.True(t, aborting)
@@ -298,16 +296,11 @@ func TestManager(t *testing.T) {
 
 		require.NoError(t, th.DAGRunMgr.Stop(ctx, dag.DAG, dagRunID))
 
-		select {
-		case <-canonicalRequested:
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "canonical socket stop request was not received")
-		}
-		select {
-		case <-legacyRequested:
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "legacy socket stop request was not received")
-		}
+		// Stop -> stopSingleDAGRun -> sock Client.Request is synchronous, and the
+		// handler sends before it responds, so the request is already recorded
+		// when Stop returns.
+		require.Len(t, canonicalRequested, 1, "canonical socket stop request was not received")
+		require.Len(t, legacyRequested, 1, "legacy socket stop request was not received")
 	})
 	t.Run("UpdateStatus", func(t *testing.T) {
 		dag := th.DAG(t, `steps:

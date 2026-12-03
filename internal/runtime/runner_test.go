@@ -2929,19 +2929,13 @@ func TestRunner_SignalHandling(t *testing.T) {
 			r.runner.Signal(r.Context, plan.Plan, syscall.SIGTERM, done, false)
 		}()
 
-		start := time.Now()
 		result := plan.assertRun(t, ir.Aborted)
 
-		// Wait for signal completion
-		select {
-		case <-done:
-			// Signal handling completed
-		case <-time.After(1 * time.Second):
-			t.Fatal("Signal handling did not complete in time")
-		}
-
-		elapsed := time.Since(start)
-		assert.Less(t, elapsed, 2*time.Second, "Should cancel quickly")
+		// Signal promises no latency, so there is no window here (TXE-9674).
+		// The Aborted run, an aborted step 1 and a step 2 that never started
+		// show the cancel; an elapsed-time bound would not, since step 1 sleeps
+		// only 0.5 s.
+		<-done
 
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 		result.assertNodeStatus(t, "2", ir.NodeNotStarted)

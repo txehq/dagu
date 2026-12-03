@@ -110,13 +110,11 @@ func TestStepExecutorReportsModelUsageWhileRunning(t *testing.T) {
 	}()
 
 	<-called
-	select {
-	case usage := <-reported:
-		require.NotNil(t, usage)
-		assert.Equal(t, int64(1), usage.Models[0].Calls)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the step's model usage was not reported while it ran")
-	}
+	// The executor blocks until release, so the step is still running when a
+	// report arrives; one that never comes hangs into go test -timeout.
+	usage := <-reported
+	require.NotNil(t, usage)
+	assert.Equal(t, int64(1), usage.Models[0].Calls)
 	close(release)
 	require.NoError(t, <-done)
 

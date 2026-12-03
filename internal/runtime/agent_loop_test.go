@@ -543,14 +543,12 @@ tasks:
 	alpha.SetStep(step)
 
 	canceled := make(chan error, 1)
+	// No window on started: if alpha never starts, nothing cancels the run,
+	// so it cannot end Aborted, and go test -timeout reports the hang.
 	go func() {
-		select {
-		case execution := <-started:
-			ch.runner.Cancel(ch.plan)
-			canceled <- execution.Kill(nil)
-		case <-time.After(10 * time.Second):
-			canceled <- fmt.Errorf("first action did not start")
-		}
+		execution := <-started
+		ch.runner.Cancel(ch.plan)
+		canceled <- execution.Kill(nil)
 	}()
 
 	assert.Equal(t, ir.Aborted, ch.run(t))
