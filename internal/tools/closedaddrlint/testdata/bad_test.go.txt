@@ -209,6 +209,29 @@ func TestShadowClosedInsideBlock(t *testing.T) {
 	dial(srv.URL)
 }
 
+// The path that closes the server keeps the address.
+func TestClosedOnOnePathThatKeepsTheAddress(t *testing.T, change bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	if change {
+		srv.Close()
+	} else {
+		url = "http://safe.invalid"
+	}
+	dial(url) // want:closed-address-use
+}
+
+// A variable that held a closed server's address still holds it after the
+// name srv is given a new server.
+func TestDerivedFromReplacedServer(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	srv = httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	dial(url) // want:closed-address-use
+}
+
 func flaky() bool { return true }
 
 type config struct{ URL string }

@@ -199,6 +199,19 @@ func TestDerivedReassignedInBothBranches(t *testing.T, change bool) {
 	dial(url)
 }
 
+// The path that closes the server also replaces the address, so no path
+// dials a closed server's address (review thread 4777757773).
+func TestClosedAndReplacedOnOnePath(t *testing.T, change bool) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	url := srv.URL
+	if change {
+		srv.Close()
+		url = "http://safe.invalid"
+	}
+	dial(url)
+}
+
 type thing struct{ URL string }
 
 func ready() bool { return true }

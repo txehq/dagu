@@ -297,16 +297,44 @@ func display(k string) string {
 type flow struct {
 	// closed is where a server was closed by a call that is not deferred.
 	closed map[string]int
-	// derived maps a variable to every server whose address it may hold.
-	derived map[string]map[string]bool
+	// derived maps a variable to every server whose address it may hold,
+	// and each server to the line where it was closed on a path on which
+	// the variable still holds its address, or 0 when it is open on every
+	// such path. A server closed on a path that also replaces the address
+	// is not closed for the variable, whatever other paths keep.
+	derived map[string]sources
 }
 
+// sources maps a server to the line where it was closed, or 0.
+type sources map[string]int
+
 func newFlow() flow {
-	return flow{closed: map[string]int{}, derived: map[string]map[string]bool{}}
+	return flow{closed: map[string]int{}, derived: map[string]sources{}}
+}
+
+// closeServer records that k closes at line, for the server and for every
+// variable that holds its address on this path.
+func (f flow) closeServer(k string, line int) {
+	if _, done := f.closed[k]; !done {
+		f.closed[k] = line
+	}
+	for _, srcs := range f.derived {
+		if old, ok := srcs[k]; ok && old == 0 {
+			srcs[k] = line
+		}
+	}
+}
+
+// joinLine combines two closed lines: the earliest that is not 0.
+func joinLine(a, b int) int {
+	if a == 0 || (b != 0 && b < a) {
+		return b
+	}
+	return a
 }
 
 func (f flow) clone() flow {
-	out := flow{closed: maps.Clone(f.closed), derived: make(map[string]map[string]bool, len(f.derived))}
+	out := flow{closed: maps.Clone(f.closed), derived: make(map[string]sources, len(f.derived))}
 	for k, srcs := range f.derived {
 		out.derived[k] = maps.Clone(srcs)
 	}
@@ -460,21 +488,20 @@ func (st *bodyState) walk(n ast.Node) {
 			return false
 		case *ast.CallExpr:
 			if k := st.closeTarget(x); k != "" && st.servers[k] {
-				if _, done := st.cur.closed[k]; !done {
-					st.cur.closed[k] = st.line(x.Pos())
-				}
+				st.cur.closeServer(k, st.line(x.Pos()))
 				return false
 			}
 		case *ast.SelectorExpr:
 			if addressMembers[x.Sel.Name] {
 				if k := st.chain(x.X); k != "" && st.servers[k] {
-					st.use(k, x.Pos())
+					st.use(k, st.cur.closed[k], x.Pos())
 					return false
 				}
 			}
 		case *ast.Ident:
-			for _, k := range sortedKeys(st.cur.derived[st.ident(x)]) {
-				st.use(k, x.Pos())
+			srcs := st.cur.derived[st.ident(x)]
+			for _, k := range sortedKeys(srcs) {
+				st.use(k, srcs[k], x.Pos())
 			}
 		}
 		return true
@@ -506,22 +533,30 @@ func (st *bodyState) assign(l ast.Expr, rhs ast.Expr) {
 // closedSource returns a server whose address the value of e may be and
 // which this function closes, or "".
 func (st *bodyState) closedSource(e ast.Expr) string {
-	for _, k := range sortedKeys(st.addressSource(e)) {
-		if _, closed := st.cur.closed[k]; closed || st.deferred[k] {
+	srcs := st.addressSource(e)
+	for _, k := range sortedKeys(srcs) {
+		if srcs[k] != 0 || st.deferred[k] {
 			return k
 		}
 	}
 	return ""
 }
 
-// addressSource returns every server whose address the value of e may be.
-// Only an expression that evaluates to the address counts: the address
-// itself (srv.URL, ln.Addr().(*net.TCPAddr).Port), a variable derived from
-// it, text joined to it, or a formatter or parser of it. A value merely
-// computed by a call that was given the address, such as the result of a
-// run against it, is not the address.
-func (st *bodyState) addressSource(e ast.Expr) map[string]bool {
-	out := map[string]bool{}
+// addressSource returns every server whose address the value of e may be,
+// each with the line where it was closed on a path that gives e its
+// address, or 0. Only an expression that evaluates to the address counts:
+// the address itself (srv.URL, ln.Addr().(*net.TCPAddr).Port), a variable
+// derived from it, text joined to it, or a formatter or parser of it. A
+// value merely computed by a call that was given the address, such as the
+// result of a run against it, is not the address.
+func (st *bodyState) addressSource(e ast.Expr) sources {
+	out := sources{}
+	put := func(k string, line int) {
+		if old, ok := out[k]; ok {
+			line = joinLine(old, line)
+		}
+		out[k] = line
+	}
 	var add func(e ast.Expr)
 	add = func(e ast.Expr) {
 		switch x := e.(type) {
@@ -529,7 +564,9 @@ func (st *bodyState) addressSource(e ast.Expr) map[string]bool {
 		case *ast.ParenExpr:
 			add(x.X)
 		case *ast.Ident:
-			maps.Copy(out, st.cur.derived[st.ident(x)])
+			for k, line := range st.cur.derived[st.ident(x)] {
+				put(k, line)
+			}
 		case *ast.BinaryExpr:
 			add(x.X)
 			add(x.Y)
@@ -541,11 +578,11 @@ func (st *bodyState) addressSource(e ast.Expr) map[string]bool {
 				return
 			}
 			if k := st.addressChain(x); k != "" {
-				out[k] = true
+				put(k, st.cur.closed[k])
 			}
 		default:
 			if k := st.addressChain(e); k != "" {
-				out[k] = true
+				put(k, st.cur.closed[k])
 			}
 		}
 	}
@@ -553,7 +590,7 @@ func (st *bodyState) addressSource(e ast.Expr) map[string]bool {
 	return out
 }
 
-func sortedKeys(set map[string]bool) []string {
+func sortedKeys[V any](set map[string]V) []string {
 	out := make([]string, 0, len(set))
 	for k := range set {
 		out = append(out, k)
@@ -679,9 +716,14 @@ func merge(pre flow, exits []*flow) flow {
 		}
 		for k, srcs := range e.derived {
 			if out.derived[k] == nil {
-				out.derived[k] = map[string]bool{}
+				out.derived[k] = sources{}
 			}
-			maps.Copy(out.derived[k], srcs)
+			for s, line := range srcs {
+				if old, ok := out.derived[k][s]; ok {
+					line = joinLine(old, line)
+				}
+				out.derived[k][s] = line
+			}
 		}
 	}
 	if !reached {
@@ -715,10 +757,11 @@ func terminates(list []ast.Stmt) bool {
 	return false
 }
 
-func (st *bodyState) use(server string, pos token.Pos) {
+// use reports a use of server's address at pos when closed, the line where
+// the server was closed on a path that reaches the use, is not 0.
+func (st *bodyState) use(server string, closed int, pos token.Pos) {
 	line := st.line(pos)
-	closed, ok := st.cur.closed[server]
-	if !ok || st.reported["use:"+server] {
+	if closed == 0 || st.reported["use:"+server] {
 		return
 	}
 	st.reported["use:"+server] = true

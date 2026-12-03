@@ -47,7 +47,10 @@
 // It follows each branch of an if, switch or select on its own, and after
 // them a server is closed if any branch that goes on leaves it closed, and a
 // variable holds every address any such branch leaves in it: url := srv.URL;
-// if change { url = "x" } still holds srv's address (TXE-9644).
+// if change { url = "x" } still holds srv's address (TXE-9644). For a
+// variable, a server counts as closed only on a path on which the variable
+// still holds its address, so if change { srv.Close(); url = "x" } leaves
+// url safe to dial.
 //
 // Known limits. A loop body is walked once, in source order, with no
 // fixpoint: a server closed late in one iteration and used early in the
