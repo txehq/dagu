@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -3294,10 +3296,102 @@ func TestRunner_TimeoutDuringRetry(t *testing.T) {
 
 	// The timeout cut the retries short. Each attempt sleeps 100 ms, so all
 	// 11 take at least 1.1 s and cannot finish inside the 500 ms timeout on
-	// any host; no elapsed-time bound is needed (TXE-9686).
+	// any host; no elapsed-time bound is needed (TXE-9686). The timeout is
+	// the run's error whichever way it ends the run: by killing an attempt,
+	// after an attempt exits by itself, or during a retry wait (TXE-9722).
 	require.ErrorIs(t, result.Error, context.DeadlineExceeded)
 	result.assertNodeStatus(t, "1", ir.NodeAborted)
 	assert.Less(t, result.nodeByName(t, "1").State().RetryCount, 10)
+}
+
+// attemptExecutor is a step executor whose attempt is run.
+type attemptExecutor struct {
+	run func(context.Context) error
+}
+
+func (attemptExecutor) SetStdout(io.Writer)             {}
+func (attemptExecutor) SetStderr(io.Writer)             {}
+func (attemptExecutor) Kill(os.Signal) error            { return nil }
+func (e attemptExecutor) Run(ctx context.Context) error { return e.run(ctx) }
+
+// registerAttemptExecutor registers an executor type whose every attempt is
+// run, and returns the type and a count of the attempts started.
+func registerAttemptExecutor(t *testing.T, run func(context.Context) error) (string, *atomic.Int32) {
+	t.Helper()
+
+	executorType := "test-attempt-" + uuid.Must(uuid.NewV7()).String()
+	attempts := &atomic.Int32{}
+	runtimeexec.RegisterExecutor(
+		executorType,
+		func(context.Context, ir.Step) (runtimeexec.Executor, error) {
+			return attemptExecutor{run: func(ctx context.Context) error {
+				attempts.Add(1)
+				return run(ctx)
+			}}, nil
+		},
+		nil,
+		registry.ExecutorCapabilities{},
+	)
+	t.Cleanup(func() {
+		runtimeexec.UnregisterExecutor(executorType)
+	})
+
+	return executorType, attempts
+}
+
+// A run whose DAG timeout has passed reports the timeout as its error, with
+// the step's own error kept in the chain, also when the step's attempt ended
+// with an error of its own rather than being killed by the timeout
+// (TXE-9722). The step's node keeps its own error.
+//
+// Each case is decided by the deadline itself, not by how fast the host is.
+// The one assumption, which every DAG-timeout test here shares, is that the
+// first attempt starts within the timeout; the attempt count checks it.
+func TestRunner_DAGTimeoutAfterAttemptError(t *testing.T) {
+	const timeout = time.Second
+	stepErr := errors.New("exit status 1")
+
+	assertTimeoutRun := func(t *testing.T, result runResult) {
+		t.Helper()
+		require.ErrorIs(t, result.Error, context.DeadlineExceeded)
+		require.ErrorIs(t, result.Error, stepErr)
+		require.EqualError(t, result.Error, "DAG timeout 1s exceeded: step 1: exit status 1")
+		result.assertNodeStatus(t, "1", ir.NodeAborted)
+		nodeErr := result.nodeByName(t, "1").State().Error
+		require.EqualError(t, nodeErr, "exit status 1")
+		require.NotErrorIs(t, nodeErr, context.DeadlineExceeded)
+	}
+
+	// The attempt outlives the deadline and then exits by itself with its
+	// own error, as a process does when it exits before the timeout kills it.
+	t.Run("AttemptExitsAfterDeadline", func(t *testing.T) {
+		executorType, attempts := registerAttemptExecutor(t, func(ctx context.Context) error {
+			<-ctx.Done()
+			return stepErr
+		})
+		r := setupRunner(t, withTimeout(timeout))
+		plan := r.newPlan(t, newStep("1", withExecutorType(executorType), withRetryPolicy(10, 0)))
+
+		result := plan.assertRun(t, ir.Failed)
+		require.EqualValues(t, 1, attempts.Load())
+		assertTimeoutRun(t, result)
+		require.Zero(t, result.nodeByName(t, "1").State().RetryCount)
+	})
+
+	// The attempt fails at once, and its retry waits far longer than the
+	// timeout, so the deadline ends the wait and the retry never starts.
+	t.Run("DeadlineEndsRetryWait", func(t *testing.T) {
+		executorType, attempts := registerAttemptExecutor(t, func(context.Context) error {
+			return stepErr
+		})
+		r := setupRunner(t, withTimeout(timeout))
+		plan := r.newPlan(t, newStep("1", withExecutorType(executorType), withRetryPolicy(10, time.Hour)))
+
+		result := plan.assertRun(t, ir.Failed)
+		require.EqualValues(t, 1, attempts.Load())
+		assertTimeoutRun(t, result)
+		require.Equal(t, 1, result.nodeByName(t, "1").State().RetryCount)
+	})
 }
 
 func TestRunner_CancelDuringHandlerExecution(t *testing.T) {
