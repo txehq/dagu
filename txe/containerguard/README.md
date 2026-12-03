@@ -353,10 +353,12 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
   the tree, so a deliberate coordinated replacement is out of scope, and exec bits are not hashed; the bounds and
   change checks are cooperative file-I/O checks, not hard real-time guarantees, with no protection against a
   malicious same-uid process racing the identity checks; no container
-  mount, network or flag changes): PENDING. The row still carries the evidence for 82465108 below until root's
-  exact-byte review of 05f7bd0f and the custodian's (cc3) acknowledgment of the same bytes replace it. Root held
-  b46db977 on three findings (removal of a seed-toolchain it did not create, unbounded check walk and listings,
-  a copy left when the budget check after it stopped the seed); 05f7bd0f fixes them.
+  mount, network or flag changes): `review_evidence` is root's exact-byte review of 05f7bd0f, `msg_a4ac4903e87d`,
+  after root held b46db977 on three findings (removal of a seed-toolchain it did not create, an unbounded check walk
+  and listings, a copy left when the budget check after it stopped the seed), which 05f7bd0f fixes; it approves the
+  boundary only, not a merge, a launcher pin or an activation, and qualifies it as cache-corruption detection on a
+  trusted host. `owner_ack` is the custodian's (cc3) acknowledgment of the same bytes, `msg_9f1982d6cbcb`; it is for
+  the exact-byte boundary re-bind only, not an adoption.
 Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
 attestation, not behavioural acceptance and not adoption or a global pin.
 
