@@ -569,14 +569,6 @@ func waitUntil(plan *runtime.Plan, what string, cond func() bool) error {
 	})
 }
 
-// waitForNodeStatus waits with waitUntil until the named node has status.
-func waitForNodeStatus(plan *runtime.Plan, name string, status ir.NodeStatus) error {
-	return waitUntil(plan, fmt.Sprintf("step %s reached status %v", name, status), func() bool {
-		node := plan.GetNodeByName(name)
-		return node != nil && node.State().Status == status
-	})
-}
-
 // waitForNodeDoneCount waits with waitUntil until the named node's DoneCount
 // is at least minCount.
 func waitForNodeDoneCount(plan *runtime.Plan, name string, minCount int) error {

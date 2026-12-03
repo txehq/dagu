@@ -2247,23 +2247,26 @@ func TestRunner(t *testing.T) {
 func TestRunner_StepLevelTimeout(t *testing.T) {
 	t.Run("SingleStepTimeoutFailsStep", func(t *testing.T) {
 		stepTimeout := platformTestDuration(100*time.Millisecond, 150*time.Millisecond)
-		sleepDuration := platformTestDuration(200*time.Millisecond, 350*time.Millisecond)
-		maxElapsed := platformTestDuration(1500*time.Millisecond, 3*time.Second)
-		r := setupRunner(t, withTimeout(2*time.Second)) // large DAG timeout to ensure step-level fires first
+		// Only a timeout can end the step: it sleeps far longer than the step
+		// timeout. The DAG timeout is 10 minutes, as long as go test's default
+		// per-binary -timeout, so it cannot win on a slow host. If the step
+		// timeout never fired, the binary's timeout would fail the test with
+		// every goroutine's stack, so a missed timeout is loud either way.
+		// TestNoElapsedTimeAssertion refuses an elapsed-time bound here
+		// (TXE-9686): the Failed status, exit code 124 and the step-timeout
+		// error show that the step-level timeout fired, where a DAG timeout
+		// would abort the step instead.
+		r := setupRunner(t, withTimeout(10*time.Minute))
 		plan := r.newPlan(t,
 			newStep("timeout_step",
-				withCommand(test.Sleep(sleepDuration)), // longer than step timeout
+				withCommand(test.Sleep(30*time.Second)),
 				withStepTimeout(stepTimeout),
 			),
 			successStep("after", "timeout_step"),
 		)
 
-		start := time.Now()
 		result := plan.assertRun(t, ir.Failed)
-		elapsed := time.Since(start)
 
-		// Step should be aborted quickly (< 2s DAG timeout)
-		assert.Less(t, elapsed, maxElapsed)
 		result.assertNodeStatus(t, "timeout_step", ir.NodeFailed)
 		// Downstream dependency is aborted since runner cancels remaining steps after failure
 		result.assertNodeStatus(t, "after", ir.NodeAborted)
@@ -2747,11 +2750,13 @@ func TestRunner_DAGPreconditions(t *testing.T) {
 	t.Run("DAGPreconditionInterruptedByTimeout", func(t *testing.T) {
 		r := setupRunner(t, withTimeout(200*time.Millisecond))
 		plan := r.newPlan(t, successStep("1"))
-		ctx := dagPreconditionContext(r, plan, &ir.Condition{Condition: test.Sleep(30 * time.Second)})
+		// The check waits on a gate the test never releases, so only the
+		// timeout can end it; a check that is not interrupted hangs into go
+		// test -timeout with the stack (TXE-9686).
+		g := newGate(t)
+		ctx := dagPreconditionContext(r, plan, &ir.Condition{Condition: g.command()})
 
-		start := time.Now()
 		err := r.runner.Run(ctx, plan.Plan, nil)
-		assert.Less(t, time.Since(start), 10*time.Second)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Equal(t, ir.Failed, r.runner.Status(ctx, plan.Plan))
 		assert.Equal(t, ir.NodeNotStarted, plan.GetNodeByName("1").State().Status)
@@ -2762,16 +2767,18 @@ func TestRunner_DAGPreconditions(t *testing.T) {
 	t.Run("DAGPreconditionInterruptedByAbort", func(t *testing.T) {
 		r := setupRunner(t)
 		plan := r.newPlan(t, successStep("1"))
-		ctx := dagPreconditionContext(r, plan, &ir.Condition{Condition: test.Sleep(30 * time.Second)})
+		// The check waits on a gate the test never releases, so only the abort
+		// can end it. The signal goes once the check has started, so it
+		// interrupts the check instead of arriving before the run.
+		g := newGate(t)
+		ctx := dagPreconditionContext(r, plan, &ir.Condition{Condition: g.command()})
 
-		go func() {
-			time.Sleep(200 * time.Millisecond)
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 			plan.signal(syscall.SIGTERM)
-		}()
+		})
 
-		start := time.Now()
 		require.NoError(t, r.runner.Run(ctx, plan.Plan, nil))
-		assert.Less(t, time.Since(start), 10*time.Second)
+		require.NoError(t, <-signaled)
 		assert.Equal(t, ir.Aborted, r.runner.Status(ctx, plan.Plan))
 		assert.Equal(t, ir.NodeNotStarted, plan.GetNodeByName("1").State().Status)
 	})
@@ -3158,20 +3165,22 @@ func TestRunner_PreconditionWithError(t *testing.T) {
 // step, and the run ends as that abort or timeout defines instead of treating
 // the step as skipped or failed.
 func TestRunner_StepPreconditionInterrupted(t *testing.T) {
-	newInterruptedPlan := func(r testHelper) planHelper {
+	// The precondition waits on a gate the test never releases, so only the
+	// abort or timeout can end it; a check that is not interrupted hangs into
+	// go test -timeout with the stack (TXE-9686).
+	newInterruptedPlan := func(t *testing.T, r testHelper) (planHelper, gate) {
+		g := newGate(t)
 		return r.newPlan(t, newStep("1",
-			withPrecondition(&ir.Condition{Condition: test.Sleep(30 * time.Second)}),
+			withPrecondition(&ir.Condition{Condition: g.command()}),
 			withCommand("echo should_not_run"),
-		))
+		)), g
 	}
 
 	t.Run("Timeout", func(t *testing.T) {
 		r := setupRunner(t, withTimeout(200*time.Millisecond), withOnFailure(successStep("onFailure")))
-		plan := newInterruptedPlan(r)
+		plan, _ := newInterruptedPlan(t, r)
 
-		start := time.Now()
 		result := plan.assertRun(t, ir.Failed)
-		assert.Less(t, time.Since(start), 10*time.Second)
 		require.ErrorIs(t, result.Error, context.DeadlineExceeded)
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 		result.assertNodeStatus(t, "onFailure", ir.NodeSucceeded)
@@ -3179,17 +3188,15 @@ func TestRunner_StepPreconditionInterrupted(t *testing.T) {
 
 	t.Run("Abort", func(t *testing.T) {
 		r := setupRunner(t, withOnAbort(successStep("onAbort")))
-		plan := newInterruptedPlan(r)
+		plan, g := newInterruptedPlan(t, r)
 
-		// The 30 s precondition holds step 1 running while the test acts.
-		signaled := actWhen(func() error { return waitForNodeStatus(plan.Plan, "1", ir.NodeRunning) }, func() {
+		// The signal goes once the check has started, so it interrupts it.
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 			plan.signal(syscall.SIGTERM)
 		})
 
-		start := time.Now()
 		result := plan.assertRun(t, ir.Aborted)
 		require.NoError(t, <-signaled)
-		assert.Less(t, time.Since(start), 10*time.Second)
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 		result.assertNodeStatus(t, "onAbort", ir.NodeSucceeded)
 	})
@@ -3229,13 +3236,14 @@ func TestRunner_TimeoutDuringRetry(t *testing.T) {
 		),
 	)
 
-	start := time.Now()
 	result := plan.assertRun(t, ir.Failed)
-	elapsed := time.Since(start)
 
-	// Should timeout before completing all retries
-	assert.Less(t, elapsed, 5*time.Second)
+	// The timeout cut the retries short. Each attempt sleeps 100 ms, so all
+	// 11 take at least 1.1 s and cannot finish inside the 500 ms timeout on
+	// any host; no elapsed-time bound is needed (TXE-9686).
+	require.ErrorIs(t, result.Error, context.DeadlineExceeded)
 	result.assertNodeStatus(t, "1", ir.NodeAborted)
+	assert.Less(t, result.nodeByName(t, "1").State().RetryCount, 10)
 }
 
 func TestRunner_CancelDuringHandlerExecution(t *testing.T) {
