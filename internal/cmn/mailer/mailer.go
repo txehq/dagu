@@ -607,9 +607,7 @@ func (m *Client) composeMultipartMail(
 func newMessageID(from string) string {
 	domain := messageIDDomain(from)
 	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return fmt.Sprintf("<%d@%s>", time.Now().UnixNano(), domain)
-	}
+	_, _ = rand.Read(random[:]) // never fails since Go 1.24
 	return "<" + hex.EncodeToString(random[:]) + "@" + domain + ">"
 }
 

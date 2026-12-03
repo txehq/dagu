@@ -5,6 +5,7 @@ package browserhost
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -79,7 +80,10 @@ func trySlot(ctx context.Context, lock dirlock.DirLock, dir string, limit int) (
 	}
 	pid := os.Getpid()
 	startedAt, _ := procutil.StartTime(pid)
-	slot := &Slot{path: filepath.Join(dir, fmt.Sprintf("%d-%d%s", pid, time.Now().UnixNano(), recordFileExt))}
+	// The name needs only to be new: readers go by the extension and the
+	// record. A clock reading is not new on Windows, where two calls in one
+	// process can return the same instant (TXE-9665).
+	slot := &Slot{path: filepath.Join(dir, fmt.Sprintf("%d-%s%s", pid, rand.Text(), recordFileExt))}
 	if err := slot.write(slotHolder{PID: pid, StartedAt: startedAt}); err != nil {
 		return nil, err
 	}

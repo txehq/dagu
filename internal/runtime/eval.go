@@ -11,7 +11,6 @@ import (
 	"maps"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
@@ -276,9 +275,7 @@ func GenerateSubDAGRunIDForTarget(ctx context.Context, dagName, params string, r
 		// If this is a repeated sub DAG run, we need to generate a unique ID with randomness
 		// to avoid collisions with previous runs.
 		randomBytes := make([]byte, 8)
-		if _, err := rand.Read(randomBytes); err != nil {
-			randomBytes = fmt.Appendf(nil, "%d", time.Now().UnixNano())
-		}
+		_, _ = rand.Read(randomBytes) // never fails since Go 1.24
 		return stringutil.Base58EncodeSHA256(
 			fmt.Sprintf("%s:%s:%s:%x", GetEnv(ctx).DAGRunID, GetEnv(ctx).Step.Name, identity, randomBytes),
 		)

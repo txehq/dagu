@@ -4,6 +4,7 @@ package docker
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -277,7 +278,7 @@ func TestClientRun_StopsContainer_WhenContextCanceled(t *testing.T) {
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-timeout-test-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-timeout-test-%s", rand.Text())
 	cfg, err := LoadConfigFromMap(map[string]any{
 		"image":          "alpine:latest",
 		"container_name": name,
@@ -317,7 +318,7 @@ func TestClientRun_LeavesStoppedContainer_WhenKeepContainerAndCanceled(t *testin
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-keep-timeout-test-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-keep-timeout-test-%s", rand.Text())
 	cfg, err := LoadConfigFromMap(map[string]any{
 		"image":          "alpine:latest",
 		"container_name": name,
@@ -360,7 +361,7 @@ func TestClientExec_StopsStepProcessAndDescendants_WhenContextCanceled(t *testin
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-exec-timeout-test-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-exec-timeout-test-%s", rand.Text())
 	cfg, err := LoadConfigFromMap(map[string]any{
 		"image":          "alpine:latest",
 		"container_name": name,
@@ -408,7 +409,7 @@ func TestClientExec_StopsNonRootStepWithoutContainerShell(t *testing.T) {
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-exec-shellless-timeout-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-exec-shellless-timeout-%s", rand.Text())
 	cfg, err := LoadConfigFromMap(map[string]any{
 		"image":          "alpine:latest",
 		"container_name": name,
@@ -435,7 +436,7 @@ func TestClientExec_StopsNonRootStepWithCopiedHelper(t *testing.T) {
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-exec-copied-helper-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-exec-copied-helper-%s", rand.Text())
 	cfg, err := LoadConfigFromMap(map[string]any{
 		"image":          "alpine:latest",
 		"container_name": name,
@@ -474,7 +475,7 @@ func TestStartNewContainer_RemovesReadOnlyContainerWhenHelperCopyFails(t *testin
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-readonly-helper-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-readonly-helper-%s", rand.Text())
 	cfg, err := LoadConfigFromMap(map[string]any{
 		"image":          "alpine:latest",
 		"container_name": name,
@@ -514,7 +515,7 @@ func TestClientExec_StopsNonRootStepInExternalContainer(t *testing.T) {
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-external-timeout-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-external-timeout-%s", rand.Text())
 	createExternalContainer(t, dockerSDK, name)
 	cli := newExternalContainerClient(t, name, "65534")
 
@@ -540,7 +541,7 @@ func TestClientExec_ReturnsCleanupErrorForShelllessExternalContainer(t *testing.
 	defer pullCancel()
 	pullImageOrSkip(t, dockerSDK, pullCtx, "alpine:latest")
 
-	name := fmt.Sprintf("dagu-external-shellless-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("dagu-external-shellless-%s", rand.Text())
 	createExternalContainer(t, dockerSDK, name)
 	runContainerCommand(t, dockerSDK, name, client.ExecCreateOptions{
 		User: "0",

@@ -675,12 +675,13 @@ func removeLockDir(lockPath string) error {
 	return nil
 }
 
+// crypto/rand.Read never returns an error (Go 1.24 and later), so the ids
+// below need no fallback.
+
 func releasedLockPath(lockPath string) string {
 	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err == nil {
-		return fmt.Sprintf("%s.releasing.%d.%s", lockPath, os.Getpid(), hex.EncodeToString(suffix[:]))
-	}
-	return fmt.Sprintf("%s.releasing.%d.%d", lockPath, os.Getpid(), time.Now().UnixNano())
+	_, _ = rand.Read(suffix[:])
+	return fmt.Sprintf("%s.releasing.%d.%s", lockPath, os.Getpid(), hex.EncodeToString(suffix[:]))
 }
 
 // isStaleInfo checks if a lock is stale based on file info
@@ -704,17 +705,12 @@ func (l *dirLock) runAfterClaim() {
 
 func newUniqueID() string {
 	var suffix [16]byte
-	if _, err := rand.Read(suffix[:]); err == nil {
-		return hex.EncodeToString(suffix[:])
-	}
-	return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	_, _ = rand.Read(suffix[:])
+	return hex.EncodeToString(suffix[:])
 }
 
 func newFenceToken(hostname string) string {
 	var suffix [16]byte
-	if _, err := rand.Read(suffix[:]); err == nil {
-		return fmt.Sprintf("%s-%d-%s", hostname, os.Getpid(), hex.EncodeToString(suffix[:]))
-	}
-
-	return fmt.Sprintf("%s-%d-%d", hostname, os.Getpid(), time.Now().UnixNano())
+	_, _ = rand.Read(suffix[:])
+	return fmt.Sprintf("%s-%d-%s", hostname, os.Getpid(), hex.EncodeToString(suffix[:]))
 }

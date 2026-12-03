@@ -49,6 +49,44 @@ func TestTakeSlotWaitsUntilAnOpenBrowserReleasesIt(t *testing.T) {
 	require.NoError(t, <-taken)
 }
 
+// Slots taken back to back by one process are separate slots. Their names
+// were the pid and time.Now().UnixNano(), which repeats on Windows within one
+// process: the second slot then overwrote the first one's record, the limit
+// let one browser too many open, and releasing either slot freed both
+// (TXE-9665).
+func TestTakeSlotBackToBackInOneProcessTakesSeparateSlots(t *testing.T) {
+	const limit = 50
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), slotWait)
+	defer cancel()
+	slots := make([]*browserhost.Slot, 0, limit)
+	for range limit {
+		slot, err := browserhost.TakeSlot(ctx, dir, limit, func() { t.Error("waited with free slots") })
+		require.NoError(t, err)
+		slots = append(slots, slot)
+	}
+
+	// Every slot is held, so one more waits.
+	full, cancelFull := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancelFull()
+	_, err := browserhost.TakeSlot(full, dir, limit, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a slot was taken twice: the limit let one browser too many open")
+
+	// Releasing one slot frees that slot and no other.
+	slots[0].Release()
+	next, err := browserhost.TakeSlot(ctx, dir, limit, nil)
+	require.NoError(t, err)
+	still, cancelStill := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancelStill()
+	_, err = browserhost.TakeSlot(still, dir, limit, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "releasing one slot freed another")
+
+	next.Release()
+	for _, slot := range slots[1:] {
+		slot.Release()
+	}
+}
+
 // A browser left open after its step keeps its slot until its process exits.
 func TestTakeSlotCountsABrowserUntilItsProcessExits(t *testing.T) {
 	dir := t.TempDir()

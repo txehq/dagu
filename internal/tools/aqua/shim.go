@@ -4,12 +4,12 @@
 package aqua
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 func createCommandShim(binDir, command, targetPath, platform string) (string, error) {
@@ -26,7 +26,7 @@ func createCommandShim(binDir, command, targetPath, platform string) (string, er
 		return shimPath, nil
 	}
 
-	tmpPath := filepath.Join(binDir, fmt.Sprintf(".%s.%d.%d.tmp", filepath.Base(shimPath), os.Getpid(), time.Now().UnixNano()))
+	tmpPath := filepath.Join(binDir, fmt.Sprintf(".%s.%d.%s.tmp", filepath.Base(shimPath), os.Getpid(), rand.Text()))
 	if err := createShimFile(tmpPath, targetPath, platform); err != nil {
 		return "", fmt.Errorf("create command shim %q: %w", command, err)
 	}
