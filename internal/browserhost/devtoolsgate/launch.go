@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/procutil"
@@ -32,6 +35,11 @@ type browserProcess struct {
 // hands it its two pipe ends the way this platform does. Nothing is sent
 // yet; the caller speaks to the browser through the returned pipe.
 func launchBrowser(cfg Config) (*browserProcess, error) {
+	return launchBrowserOn(runtime.GOOS, cfg)
+}
+
+// launchBrowserOn is launchBrowser with the browser's flags for goos.
+func launchBrowserOn(goos string, cfg Config) (*browserProcess, error) {
 	// The browser reads commands from browserRead and writes replies to
 	// browserWrite; the gate holds the other ends.
 	browserRead, gateWrite, err := os.Pipe()
@@ -47,6 +55,7 @@ func launchBrowser(cfg Config) (*browserProcess, error) {
 	args := make([]string, 0, len(cfg.Args)+2)
 	args = append(args, pipeFlags(browserRead, browserWrite)...)
 	args = append(args, cfg.Args...)
+	args = withoutCodeSignClone(goos, args)
 	cmd := exec.Command(cfg.Executable, args...) //nolint:gosec // starting the configured browser is the gate's purpose
 	// The standard handles are the null device, never a writer: for a
 	// writer os/exec makes a pipe that the browser's helper processes
@@ -77,6 +86,71 @@ func launchBrowser(cfg Config) (*browserProcess, error) {
 		close(process.done)
 	}()
 	return process, nil
+}
+
+// codeSignCloneFeature is Chrome's code-sign clone on macOS
+// (kMacAppCodeSignClone, in Chromium's
+// chrome/browser/mac/code_sign_clone_manager.mm), on by default.
+//
+// The clone works like this:
+//   - As it starts, the browser clones its whole app bundle into a
+//     temporary directory and makes the clone's main executable a hard link
+//     to its own.
+//   - When the browser exits, a helper deletes that clone.
+//
+// So the executable a browser is started from also has a name in every
+// other running browser's clone. A browser started while another one was
+// ending could abort at once:
+//   - the system loader looked for the browser's framework in the clone
+//     that was being deleted, and found none there;
+//   - it ended the browser with SIGABRT before the browser answered its
+//     pipe ("signal: abort trap").
+//
+// On a Mac running Chromes in quick succession, every one of 6 such aborts
+// was this (TXE-9714).
+//
+// The clone exists so that a browser running while Chrome updates itself
+// on disk can still start its helpers. A browser the gate starts is short
+// lived and has a profile of its own, so it goes without the clone.
+const codeSignCloneFeature = "MacAppCodeSignClone"
+
+// disableFeaturesFlag is Chrome's switch that turns features off. Chrome
+// reads only the last one on its command line.
+const disableFeaturesFlag = "--disable-features"
+
+// withoutCodeSignClone returns args with codeSignCloneFeature turned off
+// when goos is macOS, and args unchanged elsewhere. The feature joins the
+// last disableFeaturesFlag among the switches, which is the one Chrome
+// reads, or a flag of its own comes first when there is none. args is not
+// changed.
+func withoutCodeSignClone(goos string, args []string) []string {
+	if goos != "darwin" {
+		return args
+	}
+	switches := args
+	if end := slices.Index(args, "--"); end >= 0 {
+		// Chrome reads no switch after "--".
+		switches = args[:end]
+	}
+	last := -1
+	for i, arg := range switches {
+		if arg == disableFeaturesFlag || strings.HasPrefix(arg, disableFeaturesFlag+"=") {
+			last = i
+		}
+	}
+	if last < 0 {
+		return append([]string{disableFeaturesFlag + "=" + codeSignCloneFeature}, args...)
+	}
+	features, _ := strings.CutPrefix(strings.TrimPrefix(args[last], disableFeaturesFlag), "=")
+	if slices.Contains(strings.Split(features, ","), codeSignCloneFeature) {
+		return args
+	}
+	if features != "" {
+		features += ","
+	}
+	out := slices.Clone(args)
+	out[last] = disableFeaturesFlag + "=" + features + codeSignCloneFeature
+	return out
 }
 
 func (p *browserProcess) pid() int {
