@@ -237,13 +237,7 @@ var selectWindowAllowed = map[string]struct {
 	count  int
 	reason string
 }{
-	"runner_internal_test.go TestReportWaitsForAck":     {1, "asserts that report has NOT returned before the ack. A starved runner can only make this pass weakly, never fail it, and absence cannot be shown without time"},
-	"runner_helper_test.go waitForNodeStatus":           {1, "deadline poll with about 20 callers; each needs its own analysis (TXE-9684)"},
-	"runner_helper_test.go waitForNodeDoneCountAtLeast": {1, "deadline poll; TXE-9684"},
-	"runner_helper_test.go waitForNodeRepeatScheduled":  {1, "deadline poll; TXE-9684"},
-	"runner_helper_test.go waitForFile":                 {1, "deadline poll; TXE-9684"},
-	"runner_helper_test.go waitForHandlerNodeStatus":    {1, "deadline poll; TXE-9684"},
-	"runner_test.go TestRunner":                         {1, "inline deadline poll for the first retry; TXE-9684"},
+	"runner_internal_test.go TestReportWaitsForAck": {1, "asserts that report has NOT returned before the ack. A starved runner can only make this pass weakly, never fail it, and absence cannot be shown without time"},
 }
 
 // TestSelectHasNoWindow refuses a select in this package's tests that waits

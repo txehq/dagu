@@ -210,13 +210,6 @@ func repeatExpectedCondition(counterFile, expected string) *ir.Condition {
 	return &ir.Condition{Condition: repeatCounterEqualsCommand(counterFile, expected)}
 }
 
-func repeatConditionMutationTimeout() time.Duration {
-	if windowsShellTest() {
-		return 90 * time.Second
-	}
-	return 5 * time.Second
-}
-
 func readRepeatCounterValue(t *testing.T, counterFile string) int {
 	t.Helper()
 
@@ -750,20 +743,25 @@ func TestRunner(t *testing.T) {
 	})
 	t.Run("Cancel", func(t *testing.T) {
 		r := setupRunner(t)
+		g := newGate(t)
 
 		// 1 -> 2 (cancel when running) -> 3 (should not be executed)
 		plan := r.newPlan(t,
 			successStep("1"),
-			newStep("2", withDepends("1"), withCommand("sleep 0.5")),
+			newStep("2", withDepends("1"), withCommand(g.command())),
 			failStep("3", "2"),
 		)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "2", ir.NodeRunning, 5*time.Second)
+		// Cancel marks running steps aborted and starts nothing new; it does
+		// not stop a running command. The gate is released after the cancel, so
+		// step 2 ends while it is marked aborted.
+		canceled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 			plan.cancel(t)
-		}()
+			_ = g.open()
+		})
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-canceled)
 
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 		result.assertNodeStatus(t, "2", ir.NodeAborted)
@@ -877,8 +875,9 @@ func TestRunner(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- r.runner.Run(ctx, plan.Plan, nil) }()
 		node := plan.GetNodeByName("1")
-		require.Eventually(t, func() bool { return node.GetRetryCount() == 1 },
-			platformTestDuration(5*time.Second, 30*time.Second), 10*time.Millisecond)
+		// The 30 s retry interval holds RetryCount at 1 while the test acts.
+		require.NoError(t, waitUntil(plan.Plan, "the first retry was scheduled",
+			func() bool { return node.GetRetryCount() == 1 }))
 		lastError := node.Error()
 		require.Error(t, lastError)
 		r.runner.Signal(ctx, plan.Plan, os.Kill, nil, false)
@@ -904,27 +903,18 @@ func TestRunner(t *testing.T) {
 			),
 		)
 
-		waitTimeout := 5 * time.Second
-		if windowsShellTest() {
-			waitTimeout = 30 * time.Second
-		}
 		fileReady := make(chan error, 1)
 		go func() {
 			// Wait until at least one retry has happened before creating the file
-			// so that the first attempt and first retry both fail.
-			deadline := time.After(waitTimeout)
-			for {
-				select {
-				case <-deadline:
-					fileReady <- fmt.Errorf("timed out waiting for retry count to increment")
-					return
-				default:
-				}
+			// so that the first attempt and first retry both fail. RetryCount only
+			// rises; if a starved poll misses all three retries, the run fails and
+			// waitUntil reports it.
+			if err := waitUntil(plan.Plan, "the first retry", func() bool {
 				node := plan.GetNodeByName("1")
-				if node != nil && node.State().RetryCount > 0 {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
+				return node != nil && node.State().RetryCount > 0
+			}); err != nil {
+				fileReady <- err
+				return
 			}
 
 			// Create file during the retry interval
@@ -1080,17 +1070,16 @@ func TestRunner(t *testing.T) {
 	})
 	t.Run("OnAbortHandler", func(t *testing.T) {
 		r := setupRunner(t, withOnAbort(successStep("onAbort")))
+		g := newGate(t)
 
 		plan := r.newPlan(t,
-			newStep("1", withCommand("sleep 0.5")),
+			newStep("1", withCommand(g.command())),
 		)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
-			plan.signal(syscall.SIGTERM)
-		}()
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() { plan.signal(syscall.SIGTERM) })
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 		result.assertNodeStatus(t, "onAbort", ir.NodeSucceeded)
@@ -1203,12 +1192,11 @@ func TestRunner(t *testing.T) {
 			withOnAbort(successStep("onAbort")),
 		)
 
-		plan := r.newPlan(t, newStep("1", withCommand("sleep 0.5")))
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
-			plan.signal(syscall.SIGTERM)
-		}()
+		g := newGate(t)
+		plan := r.newPlan(t, newStep("1", withCommand(g.command())))
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() { plan.signal(syscall.SIGTERM) })
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 		require.Nil(t, r.runner.HandlerNode(ir.HandlerOnAbort))
@@ -1288,17 +1276,16 @@ func TestRunner(t *testing.T) {
 	})
 	t.Run("CancelOnSignal", func(t *testing.T) {
 		r := setupRunner(t)
+		g := newGate(t)
 
 		plan := r.newPlan(t,
-			newStep("1", withCommand("sleep 0.5")),
+			newStep("1", withCommand(g.command())),
 		)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
-			plan.signal(syscall.SIGTERM)
-		}()
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() { plan.signal(syscall.SIGTERM) })
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 	})
@@ -1330,12 +1317,11 @@ func TestRunner(t *testing.T) {
 			),
 		)
 
-		go func() {
-			waitForNodeDoneCount(plan.Plan, "1", 1, 5*time.Second)
-			plan.cancel(t)
-		}()
+		// DoneCount only rises, and the step repeats until the cancel.
+		canceled := actWhen(func() error { return waitForNodeDoneCount(plan.Plan, "1", 1) }, func() { plan.cancel(t) })
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-canceled)
 
 		// 1 should be repeated 2 times
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
@@ -1370,26 +1356,23 @@ func TestRunner(t *testing.T) {
 	// The attempt blocks until released so the stop is certain to arrive while
 	// it runs; a running node may not have started its first attempt yet.
 	t.Run("StopRepetitiveTaskGracefully", func(t *testing.T) {
-		dir := t.TempDir()
-		started, release := filepath.Join(dir, "started"), filepath.Join(dir, "release")
+		g := newGate(t)
 		r := setupRunner(t)
 
 		plan := r.newPlan(t,
 			newStep("1",
-				withCommand(gatedCommand(started, release)),
+				withCommand(g.command()),
 				withRepeatPolicy(true, time.Millisecond*50),
 			),
 		)
 
-		running := make(chan bool, 1)
-		go func() {
-			running <- waitForFile(started, platformTestDuration(5*time.Second, 30*time.Second))
+		running := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 			plan.signal(syscall.SIGTERM)
-			_ = os.WriteFile(release, nil, 0600)
-		}()
+			_ = g.open()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
-		require.True(t, <-running, "attempt did not start")
+		require.NoError(t, <-running, "attempt did not start")
 
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 	})
@@ -1811,14 +1794,12 @@ func TestRunner(t *testing.T) {
 			),
 		)
 
-		go func() {
-			if !waitForNodeRepeatScheduled(plan.Plan, "1", repeatConditionMutationTimeout()) {
-				return
-			}
+		mutated := actWhen(func() error { return waitForNodeRepeatScheduled(plan.Plan, "1") }, func() {
 			_ = os.WriteFile(stateFile, []byte("ready"), 0600)
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
+		require.NoError(t, <-mutated)
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 		assert.GreaterOrEqual(t, readRepeatCounterValue(t, counterFile), 2)
 	})
@@ -1898,14 +1879,12 @@ func TestRunner(t *testing.T) {
 			),
 		)
 
-		go func() {
-			if !waitForNodeRepeatScheduled(plan.Plan, "1", repeatConditionMutationTimeout()) {
-				return
-			}
+		mutated := actWhen(func() error { return waitForNodeRepeatScheduled(plan.Plan, "1") }, func() {
 			_ = os.WriteFile(stateFile, []byte("done"), 0600)
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
+		require.NoError(t, <-mutated)
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 		node := result.nodeByName(t, "1")
 		assert.GreaterOrEqual(t, node.State().DoneCount, 2)
@@ -2872,7 +2851,10 @@ func TestRunner_StepPreconditionReferencePreserved(t *testing.T) {
 func TestRunner_StatusDefersForcedStatusUntilTerminal(t *testing.T) {
 	t.Run("RunningStatusWinsBeforeForcedTerminalStatus", func(t *testing.T) {
 		r := setupRunner(t, withForcedStatus(ir.Failed))
-		plan := r.newPlan(t, newStep("1", withCommand("sleep 0.2")))
+		// The gate holds step 1 running until the test has seen Running, so a
+		// starved poll cannot miss the state.
+		g := newGate(t)
+		plan := r.newPlan(t, newStep("1", withCommand(g.command())))
 
 		dag := &ir.DAG{Name: "test_dag", WorkingDir: plan.workDir}
 		logFilename := fmt.Sprintf("%s_%s.log", dag.Name, r.cfg.DAGRunID)
@@ -2884,9 +2866,10 @@ func TestRunner_StatusDefersForcedStatusUntilTerminal(t *testing.T) {
 			done <- r.runner.Run(ctx, plan.Plan, nil)
 		}()
 
-		require.Eventually(t, func() bool {
+		require.NoError(t, waitUntil(plan.Plan, "the run reported Running", func() bool {
 			return r.runner.Status(ctx, plan.Plan) == ir.Running
-		}, 2*time.Second, 10*time.Millisecond)
+		}))
+		require.NoError(t, g.open())
 
 		require.NoError(t, <-done)
 		require.Equal(t, ir.Failed, r.runner.Status(ctx, plan.Plan))
@@ -2916,25 +2899,26 @@ func TestRunner_SignalHandling(t *testing.T) {
 
 	t.Run("SignalWithDoneChannel", func(t *testing.T) {
 		r := setupRunner(t)
+		g := newGate(t)
 
 		plan := r.newPlan(t,
-			newStep("1", withCommand("sleep 0.5")),
+			newStep("1", withCommand(g.command())),
 			successStep("2", "1"),
 		)
 
 		done := make(chan bool, 1)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 			r.runner.Signal(r.Context, plan.Plan, syscall.SIGTERM, done, false)
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 
 		// Signal promises no latency, so there is no window here (TXE-9674).
-		// The Aborted run, an aborted step 1 and a step 2 that never started
-		// show the cancel; an elapsed-time bound would not, since step 1 sleeps
-		// only 0.5 s.
+		// Step 1 is held until it is stopped, so it cannot finish by itself: the
+		// Aborted run, an aborted step 1 and a step 2 that never started show
+		// the cancel.
 		<-done
 
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
@@ -2943,17 +2927,18 @@ func TestRunner_SignalHandling(t *testing.T) {
 
 	t.Run("SignalWithOverride", func(t *testing.T) {
 		r := setupRunner(t)
+		g := newGate(t)
 
 		plan := r.newPlan(t,
-			newStep("1", withCommand("sleep 0.5")),
+			newStep("1", withCommand(g.command())),
 		)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 			r.runner.Signal(r.Context, plan.Plan, syscall.SIGKILL, nil, true)
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 	})
 }
@@ -3196,13 +3181,14 @@ func TestRunner_StepPreconditionInterrupted(t *testing.T) {
 		r := setupRunner(t, withOnAbort(successStep("onAbort")))
 		plan := newInterruptedPlan(r)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
+		// The 30 s precondition holds step 1 running while the test acts.
+		signaled := actWhen(func() error { return waitForNodeStatus(plan.Plan, "1", ir.NodeRunning) }, func() {
 			plan.signal(syscall.SIGTERM)
-		}()
+		})
 
 		start := time.Now()
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 		assert.Less(t, time.Since(start), 10*time.Second)
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 		result.assertNodeStatus(t, "onAbort", ir.NodeSucceeded)
@@ -3253,24 +3239,22 @@ func TestRunner_TimeoutDuringRetry(t *testing.T) {
 }
 
 func TestRunner_CancelDuringHandlerExecution(t *testing.T) {
-	r := setupRunner(t,
-		withOnExit(newStep("onExit", withScript(test.JoinLines(
-			test.Output("handler started"),
-			test.Sleep(100*time.Millisecond),
-			test.Output("handler done"),
-		)))),
-	)
+	// The gate holds the onExit handler running until the cancel has been
+	// sent, so the cancel lands during the handler on every run.
+	g := newGate(t)
+	r := setupRunner(t, withOnExit(newStep("onExit", withCommand(g.command()))))
 
 	plan := r.newPlan(t, successStep("1"))
 
-	go func() {
-		waitForHandlerNodeStatus(r.runner, ir.HandlerOnExit, ir.NodeRunning, 5*time.Second)
+	canceled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 		r.runner.Cancel(plan.Plan)
-	}()
+		_ = g.open()
+	})
 
-	// Since we cancel during handler execution, the final status depends on timing
-	// The plan completes successfully before cancel takes effect
+	// Cancel stops the plan's steps, not its lifecycle handlers, and step 1
+	// has already succeeded, so the run still succeeds.
 	result := plan.assertRun(t, ir.Succeeded)
+	require.NoError(t, <-canceled)
 
 	result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 	// Handler should complete successfully
@@ -3382,21 +3366,25 @@ func TestRunner_RepeatPolicyWithCancel(t *testing.T) {
 		),
 	)
 
-	cancelWait := platformTestDuration(5*time.Second, 30*time.Second)
-	repeated := make(chan bool, 1)
-	go func() {
-		ready := waitForNodeRepeatScheduled(plan.Plan, "1", cancelWait)
-		repeated <- ready
-		if ready {
-			time.Sleep(platformTestDuration(50*time.Millisecond, 1*time.Second))
-		}
-		r.runner.Cancel(plan.Plan)
-	}()
+	// The second attempt writes 2 to the counter and then sleeps, so the
+	// cancel lands during the repeat. Waiting for the count, not a fixed
+	// sleep after the repeat was scheduled, keeps a slow host from cancelling
+	// before the second attempt has counted.
+	canceled := actWhen(func() error {
+		return waitUntil(plan.Plan, "the second attempt counted", func() bool {
+			data, err := os.ReadFile(counterFile)
+			if err != nil {
+				return false
+			}
+			count, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			return err == nil && count >= 2
+		})
+	}, func() { r.runner.Cancel(plan.Plan) })
 
 	result := plan.assertRun(t, ir.Aborted)
 	result.assertNodeStatus(t, "1", ir.NodeAborted)
 	node := result.nodeByName(t, "1")
-	assert.True(t, <-repeated, "runner should schedule repeat before cancel")
+	require.NoError(t, <-canceled, "runner should repeat the step before the cancel")
 	assert.GreaterOrEqual(t, readRepeatCounterValue(t, counterFile), 2)
 	assert.Equal(t, 1, node.State().DoneCount)
 }
@@ -3422,23 +3410,20 @@ func TestRunner_RepeatStopDuringCheck(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
-			started, release := filepath.Join(dir, "started"), filepath.Join(dir, "release")
+			g := newGate(t)
 			r := setupRunner(t)
 			plan := r.newPlan(t, newStep("1", tt.action(t), func(step *ir.Step) {
 				step.RepeatPolicy.RepeatMode = ir.RepeatModeWhile
-				step.RepeatPolicy.Condition = &ir.Condition{Condition: gatedCommand(started, release)}
+				step.RepeatPolicy.Condition = &ir.Condition{Condition: g.command()}
 			}))
 
-			checking := make(chan bool, 1)
-			go func() {
-				checking <- waitForFile(started, platformTestDuration(5*time.Second, 30*time.Second))
+			checking := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() {
 				r.runner.Signal(r.Context, plan.Plan, syscall.SIGTERM, nil, false)
-				_ = os.WriteFile(release, nil, 0600)
-			}()
+				_ = g.open()
+			})
 
 			result := plan.assertRun(t, ir.Aborted)
-			require.True(t, <-checking, "repeat condition did not start")
+			require.NoError(t, <-checking, "repeat condition did not start")
 			result.assertNodeStatus(t, "1", ir.NodeAborted)
 			require.Equal(t, 1, result.nodeByName(t, "1").State().DoneCount)
 		})
@@ -3504,24 +3489,21 @@ func TestRunner_RepeatPolicyWithLimitAndCondition(t *testing.T) {
 func TestRunner_ComplexRetryScenarios(t *testing.T) {
 	t.Run("RetryWithSignalTermination", func(t *testing.T) {
 		r := setupRunner(t)
+		g := newGate(t)
 
-		// Create a script that will be terminated by signal
+		// Create a script that will be terminated by signal. The gate holds it
+		// running until the signal arrives.
 		plan := r.newPlan(t,
 			newStep("1",
-				withScript(`
-					trap 'exit 143' TERM
-					sleep 10
-				`),
+				withScript(test.ForOS("trap 'exit 143' TERM\n", "")+g.command()),
 				withRetryPolicy(2, 20*time.Millisecond),
 			),
 		)
 
-		go func() {
-			waitForNodeStatus(plan.Plan, "1", ir.NodeRunning, 5*time.Second)
-			plan.signal(syscall.SIGTERM)
-		}()
+		signaled := actWhen(func() error { return waitForFile(plan.Plan, g.started) }, func() { plan.signal(syscall.SIGTERM) })
 
 		result := plan.assertRun(t, ir.Aborted)
+		require.NoError(t, <-signaled)
 		result.assertNodeStatus(t, "1", ir.NodeAborted)
 	})
 
@@ -3669,15 +3651,13 @@ func TestRunner_ComplexRetryScenarios(t *testing.T) {
 			),
 		)
 
-		go func() {
-			if !waitForNodeRepeatScheduled(plan.Plan, "1", repeatConditionMutationTimeout()) {
-				return
-			}
+		mutated := actWhen(func() error { return waitForNodeRepeatScheduled(plan.Plan, "1") }, func() {
 			f, _ := os.Create(gateFile)
 			_ = f.Close()
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
+		require.NoError(t, <-mutated)
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 
 		assert.GreaterOrEqual(t, readRepeatCounterValue(t, counterFile), 2)
@@ -3709,14 +3689,12 @@ func TestRunner_ComplexRetryScenarios(t *testing.T) {
 			),
 		)
 
-		go func() {
-			if !waitForNodeRepeatScheduled(plan.Plan, "1", repeatConditionMutationTimeout()) {
-				return
-			}
+		mutated := actWhen(func() error { return waitForNodeRepeatScheduled(plan.Plan, "1") }, func() {
 			_ = os.WriteFile(stateFile, []byte("stop"), 0600)
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
+		require.NoError(t, <-mutated)
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 
 		assert.GreaterOrEqual(t, readRepeatCounterValue(t, counterFile), 2)
@@ -3759,15 +3737,13 @@ func TestRunner_ComplexRetryScenarios(t *testing.T) {
 			),
 		)
 
-		go func() {
-			if !waitForNodeRepeatScheduled(plan.Plan, "1", repeatConditionMutationTimeout()) {
-				return
-			}
+		mutated := actWhen(func() error { return waitForNodeRepeatScheduled(plan.Plan, "1") }, func() {
 			f, _ := os.Create(gateFile)
 			_ = f.Close()
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
+		require.NoError(t, <-mutated)
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 
 		assert.GreaterOrEqual(t, readRepeatCounterValue(t, counterFile), 2)
@@ -3799,14 +3775,12 @@ func TestRunner_ComplexRetryScenarios(t *testing.T) {
 			),
 		)
 
-		go func() {
-			if !waitForNodeRepeatScheduled(plan.Plan, "1", repeatConditionMutationTimeout()) {
-				return
-			}
+		mutated := actWhen(func() error { return waitForNodeRepeatScheduled(plan.Plan, "1") }, func() {
 			_ = os.WriteFile(stateFile, []byte("ready"), 0600)
-		}()
+		})
 
 		result := plan.assertRun(t, ir.Succeeded)
+		require.NoError(t, <-mutated)
 		result.assertNodeStatus(t, "1", ir.NodeSucceeded)
 
 		assert.GreaterOrEqual(t, readRepeatCounterValue(t, counterFile), 2)
