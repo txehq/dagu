@@ -43,9 +43,18 @@ import (
 // does when it cannot reach the API server. Connected, it serves the UI and coordinator ports as
 // a healthy forward, and exits 1 when the upstream closes its connection, as kubectl does when its
 // shared connection ends. SIGTERM, SIGINT and SIGHUP end it with 0, as the main fake does.
+//
+// With a 6th argument "probed" (TXE-9723), it does not exit when the upstream closes: it writes
+// the same line, then accepts each connection on both ports and closes it unanswered, so both of
+// the supervisor's probes fail at once, and exits 1 only once it has accepted a connection on the
+// coordinator port, holding that connection open until it exits. The supervisor probes that port
+// only after the UI probe has failed, so it has run one failing round, and logged it, before
+// kubectl's exit can be seen: the order that the default mode leaves to the scheduler.
 const upstreamKubectl = `
 import os, signal, socket, sys, threading
 upstream, ui, coord, launches, pid_file = sys.argv[1:6]
+probed = sys.argv[6:7] == ["probed"]
+lost = threading.Event()
 with open(launches, "a") as f:
     f.write(f"{os.getpid()}\n")
 open(pid_file, "w").write(str(os.getpid()))
@@ -62,6 +71,11 @@ def serve(port, kind):
     ls.bind(("127.0.0.1", int(port))); ls.listen(16)
     while True:
         c, _ = ls.accept()
+        if lost.is_set():
+            if kind == "h2":
+                os._exit(1)
+            c.close()
+            continue
         try:
             if kind == "http":
                 c.recv(4096)
@@ -78,7 +92,11 @@ for port, kind in ((ui, "http"), (coord, "h2")):
 while up.recv(4096):
     pass
 sys.stderr.write("fake kubectl: lost connection to the upstream\n")
-sys.exit(1)
+if not probed:
+    sys.exit(1)
+sys.stderr.flush()
+lost.set()
+threading.Event().wait()
 `
 
 // upstreamRig is one supervised agent's files, kept across launches the way launchd's agent keeps
@@ -105,6 +123,13 @@ func newUpstreamRig(t *testing.T, history []byte) *upstreamRig {
 // launchd starts the agent: a new process each time, over the same state file.
 func (r *upstreamRig) launch(t *testing.T, n int) *supervised {
 	t.Helper()
+	return r.launchWith(t, n, "", nil)
+}
+
+// launchWith is launch with the fake in the given mode ("" for the default) and extra supervisor
+// options, which override the short timings.
+func (r *upstreamRig) launchWith(t *testing.T, n int, mode string, extra []string) *supervised {
+	t.Helper()
 	script := supervisorScript(t)
 	py, err := exec.LookPath("python3")
 	require.NoError(t, err)
@@ -112,8 +137,12 @@ func (r *upstreamRig) launch(t *testing.T, n int) *supervised {
 	args := []string{"-I", script, "--ui-port", fmt.Sprint(r.ui), "--coord-port", fmt.Sprint(r.coord),
 		"--worker-log", r.workerLog, "--state", r.state,
 		"--interval", "0.2", "--grace", "0.3", "--probe-timeout", "0.3", "--unhealthy-after", "1.5",
-		"--worker-gap", "0.6", "--kill-timeout", "0.5",
-		"--", py, "-I", r.fake, fmt.Sprint(r.upstream), fmt.Sprint(r.ui), fmt.Sprint(r.coord), r.launches, s.pidFile}
+		"--worker-gap", "0.6", "--kill-timeout", "0.5"}
+	args = append(args, extra...)
+	args = append(args, "--", py, "-I", r.fake, fmt.Sprint(r.upstream), fmt.Sprint(r.ui), fmt.Sprint(r.coord), r.launches, s.pidFile)
+	if mode != "" {
+		args = append(args, mode)
+	}
 	s.cmd = exec.Command(py, args...)
 	s.stderr = &syncBuffer{}
 	s.cmd.Stdout, s.cmd.Stderr = s.stderr, s.stderr
@@ -162,8 +191,35 @@ func recentHistory(ages ...time.Duration) []byte {
 // exits 1. The supervisor exits 1 too, with no replacement, and its history is byte for byte what
 // it was: an exit of kubectl is not one of the supervisor's own replacements and never slows the
 // next one.
+//
+// A stream check may run between the upstream closing and the supervisor seeing kubectl's exit, and
+// log the path B line (TXE-9723): that line is allowed. The exit is still passed through at once:
+// with secondRoundReplaces, a second failing round would have replaced the forward, so no
+// "replacing" and an unchanged history show at most one failing round ran before the exit was taken.
+// TestTunnelSupervisePathAPassesKubectlsExitAfterAStreamCheck runs that order every time.
 func TestTunnelSupervisePathAPassesKubectlsExitWhenItsUpstreamCloses(t *testing.T) {
 	seeded := recentHistory(10 * time.Minute)
+	r, s := closeUpstreamAfterHealthyRounds(t, "", seeded)
+
+	assert.Equal(t, 1, s.exit(t, 5*time.Second), "the supervisor exits with kubectl's code")
+	out := s.stderr.String()
+	assert.Contains(t, out, "fake kubectl: lost connection to the upstream")
+	assert.LessOrEqual(t, strings.Count(out, "new streams through the forward are failing"), 1)
+	assert.NotContains(t, out, "replacing", "the exit is passed through at once, not after a second failing round")
+	assert.Equal(t, seeded, r.history(t), "path A is not recorded in the supervisor's history")
+	assert.Equal(t, 1, r.launchCount(t))
+}
+
+// secondRoundReplaces makes a second failing round replace the forward: new streams alone are
+// enough after 1 ms (2 ms with the seeded replacement), and the first failing round has failed for
+// 0 s. So a run that ends with kubectl's code, no "replacing" and an unchanged history ran at most
+// one failing round, and took kubectl's exit at the wait that follows it.
+var secondRoundReplaces = []string{"--streams-only-after", "0.001"}
+
+// closeUpstreamAfterHealthyRounds starts one supervisor over a fake kubectl in the given mode,
+// lets it run several healthy rounds, and then closes the fake's connection to the upstream.
+func closeUpstreamAfterHealthyRounds(t *testing.T, mode string, seeded []byte) (*upstreamRig, *supervised) {
+	t.Helper()
 	r := newUpstreamRig(t, seeded)
 	up, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", r.upstream))
 	require.NoError(t, err)
@@ -175,7 +231,7 @@ func TestTunnelSupervisePathAPassesKubectlsExitWhenItsUpstreamCloses(t *testing.
 		}
 	}()
 
-	s := r.launch(t, 1)
+	s := r.launchWith(t, 1, mode, secondRoundReplaces)
 	var conn net.Conn
 	select {
 	case conn = <-conns:
@@ -185,14 +241,22 @@ func TestTunnelSupervisePathAPassesKubectlsExitWhenItsUpstreamCloses(t *testing.
 	// Several healthy rounds first, so the exit below is not a start-up failure.
 	s.stillRunning(t, time.Second)
 	require.NoError(t, conn.Close())
+	return r, s
+}
 
-	start := time.Now()
+// Path A when a stream check runs before kubectl's exit is seen (TXE-9723): the fake holds its exit
+// until the supervisor has probed both ports, so the supervisor logs the path B line every time.
+// The line is allowed: the exit is still passed through at the next wait, with no replacement, the
+// history byte for byte what it was, and one launch.
+func TestTunnelSupervisePathAPassesKubectlsExitAfterAStreamCheck(t *testing.T) {
+	seeded := recentHistory(10 * time.Minute)
+	r, s := closeUpstreamAfterHealthyRounds(t, "probed", seeded)
+
 	assert.Equal(t, 1, s.exit(t, 5*time.Second), "the supervisor exits with kubectl's code")
-	assert.Less(t, time.Since(start), 2*time.Second, "the exit is passed through at once, not at a round")
 	out := s.stderr.String()
 	assert.Contains(t, out, "fake kubectl: lost connection to the upstream")
-	assert.NotContains(t, out, "replacing")
-	assert.NotContains(t, out, "failing")
+	assert.Equal(t, 1, strings.Count(out, "new streams through the forward are failing"), "one failing round ran")
+	assert.NotContains(t, out, "replacing", "the exit was taken at the wait after that round, not at a second one")
 	assert.Equal(t, seeded, r.history(t), "path A is not recorded in the supervisor's history")
 	assert.Equal(t, 1, r.launchCount(t))
 }
