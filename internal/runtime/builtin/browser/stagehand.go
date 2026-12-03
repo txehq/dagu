@@ -720,6 +720,17 @@ type windowHold struct {
 // takes to go; a window still open then is a page in its own right, such
 // as a form to fill in, and is never held again, even by a load its
 // opener begins after that quiet period.
+//
+// A page may open its window a moment before it posts, and the two are seen
+// apart, so a window the action opened is held from the moment it opens,
+// for settleQuiet, while its opener has not yet begun a load: a load that
+// begins within that time holds it as above, and so does one it began less
+// than settleQuiet before, as a page that posts first does. A load the
+// opener began earlier, while the action waited for its model too, is not
+// the post. An opener that begins its load more than settleQuiet after it
+// opened the window has opened a page in its own right, which is not held;
+// so is a window whose opener loads nothing, such as a list of regions to
+// tick.
 func (e *stagehandEngine) heldWindows() map[string]string {
 	holds := map[string]windowHold{}
 	openers := map[string]string{}
@@ -727,17 +738,17 @@ func (e *stagehandEngine) heldWindows() map[string]string {
 		load := e.loads.PageLoad(window.Opener)
 		hold, known := e.holds[window.TargetID]
 		if !known {
-			if e.acted.IsZero() || window.Opened.Before(e.acted) || load.Began.Before(e.acted) {
+			if e.acted.IsZero() || window.Opened.Before(e.acted) {
 				continue
 			}
-			hold = windowHold{opener: window.Opener, began: load.Began}
+			var undecided bool
+			hold, undecided = newWindowHold(window, e.acted, e.settleQuiet, time.Now())
+			if undecided {
+				openers[window.TargetID] = window.Opener
+				continue
+			}
 		}
-		if !hold.released {
-			// A load begun a quiet period after the held one ended is
-			// another.
-			anotherLoad := load.Ended.After(hold.began) && load.Began.Sub(load.Ended) >= e.settleQuiet
-			hold.released = anotherLoad || !load.Loading && time.Since(load.Ended) >= e.settleQuiet
-		}
+		hold = settleHold(hold, load, e.settleQuiet, time.Now())
 		holds[window.TargetID] = hold
 		if !hold.released {
 			openers[window.TargetID] = hold.opener
@@ -745,6 +756,39 @@ func (e *stagehandEngine) heldWindows() map[string]string {
 	}
 	e.holds = holds
 	return openers
+}
+
+// newWindowHold decides whether window, which the action begun at acted
+// opened, is held, as heldWindows states. The post it is held for is the
+// first load its opener began after it opened, or, for a page that posts
+// first, the load its opener last began as it opened, if that began since
+// the action and within quiet of the opening; a load the opener began
+// earlier, even since the action, is not the post. At now the opener may
+// not have posted yet, while quiet has not passed since the window opened,
+// which leaves the window undecided and held until then.
+func newWindowHold(window browserhost.Window, acted time.Time, quiet time.Duration, now time.Time) (hold windowHold, undecided bool) {
+	posted := window.OpenerPosted
+	switch {
+	case !posted.IsZero() && posted.Sub(window.Opened) < quiet:
+		return windowHold{opener: window.Opener, began: posted}, false
+	case !window.OpenerBegan.IsZero() && !window.OpenerBegan.Before(acted) && window.Opened.Sub(window.OpenerBegan) < quiet:
+		return windowHold{opener: window.Opener, began: window.OpenerBegan}, false
+	case posted.IsZero() && now.Sub(window.Opened) < quiet:
+		return windowHold{}, true
+	}
+	return windowHold{opener: window.Opener, released: true}, false
+}
+
+// settleHold lets hold go, for good, once load, the loads of the window's
+// opener, shows the load it was held for over: the opener has stopped
+// loading for quiet, or began another load quiet after that one ended.
+func settleHold(hold windowHold, load browserhost.PageLoad, quiet time.Duration, now time.Time) windowHold {
+	if hold.released {
+		return hold
+	}
+	anotherLoad := load.Ended.After(hold.began) && load.Began.Sub(load.Ended) >= quiet
+	hold.released = anotherLoad || !load.Loading && now.Sub(load.Ended) >= quiet
+	return hold
 }
 
 // Goto loads url over the page's own DevTools connection: the browser

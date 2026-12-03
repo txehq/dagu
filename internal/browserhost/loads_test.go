@@ -147,3 +147,43 @@ func TestFrameLoadWatcherTellsWindows(t *testing.T) {
 	read(cdpEvent{Method: "Target.detachedFromTarget", Params: map[string]any{"sessionId": "page-1"}})
 	assert.Equal(t, browserhost.PageLoad{}, watcher.PageLoad("target-1"), "a page that closed")
 }
+
+// A window tells when its opener last began a load as it opened, and when
+// its opener first began one after; a later load, of another frame too, does
+// not move that.
+func TestFrameLoadWatcherTellsWhenAWindowsOpenerPosted(t *testing.T) {
+	t.Parallel()
+
+	fake := newScriptedBrowser(t, func(command cdpCommand) []cdpEvent {
+		if command.Method == "Target.setAutoAttach" && command.SessionID == "" {
+			return []cdpEvent{pageAttached("page-1", "target-1")}
+		}
+		return nil
+	})
+	watcher, err := browserhost.WatchFrameLoads(context.Background(), fake.url())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = watcher.Close() })
+	read := eventReader(t, fake)
+	window := func() browserhost.Window {
+		t.Helper()
+		windows := watcher.Windows()
+		require.Len(t, windows, 1)
+		return windows[0]
+	}
+
+	read(frameEvent("Page.frameStartedLoading", "page-1", "main"), frameEvent("Page.frameStoppedLoading", "page-1", "main"))
+	before := watcher.PageLoad("target-1").Began
+	read(windowAttached("page-2", "target-2", "target-1"))
+	assert.Equal(t, before, window().OpenerBegan, "the load the opener last began as the window opened")
+	assert.True(t, window().OpenerPosted.IsZero(), "nothing begun after")
+
+	read(frameEvent("Page.frameStartedLoading", "page-1", "results"))
+	posted := window().OpenerPosted
+	require.False(t, posted.IsZero(), "the first load begun after the window opened")
+	assert.False(t, posted.Before(window().Opened))
+
+	read(frameEvent("Page.frameStartedLoading", "page-1", "ad"))
+	assert.Equal(t, posted, window().OpenerPosted, "a later load of another frame does not move it")
+	assert.Equal(t, before, window().OpenerBegan)
+	assert.False(t, watcher.PageLoad("target-1").Began.Before(posted), "it moves the latest")
+}

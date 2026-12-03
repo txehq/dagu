@@ -45,6 +45,9 @@ type watchedPage struct {
 	// began is when a frame of the page last began loading a document, and
 	// ended when the page last stopped loading.
 	began, ended time.Time
+	// For a window: openerBegan is when its opener last began a load as the
+	// window opened, and openerPosted when its opener first began one after.
+	openerBegan, openerPosted time.Time
 }
 
 // Window is a page that another page opened, as window.open does.
@@ -54,6 +57,11 @@ type Window struct {
 	TargetID, Opener string
 	// Opened is when the watcher saw the window open.
 	Opened time.Time
+	// OpenerBegan is when the opener last began loading a document before
+	// the window opened, and OpenerPosted when it first began loading one
+	// after: a later load, of another frame too, does not move it. Each is
+	// zero until seen.
+	OpenerBegan, OpenerPosted time.Time
 }
 
 // PageLoad is what the watcher saw of the documents a page's frames load.
@@ -120,7 +128,10 @@ func (w *FrameLoadWatcher) Windows() []Window {
 	var windows []Window
 	for _, page := range w.pages {
 		if page.opener != "" && w.pageWithTarget(page.opener) != nil {
-			windows = append(windows, Window{TargetID: page.targetID, Opener: page.opener, Opened: page.opened})
+			windows = append(windows, Window{
+				TargetID: page.targetID, Opener: page.opener, Opened: page.opened,
+				OpenerBegan: page.openerBegan, OpenerPosted: page.openerPosted,
+			})
 		}
 	}
 	return windows
@@ -197,7 +208,11 @@ func (w *FrameLoadWatcher) read(ctx context.Context, acknowledged chan<- error) 
 			w.mu.Lock()
 			switch event.TargetInfo.Type {
 			case targetTypePage:
-				w.pages[event.SessionID] = &watchedPage{targetID: event.TargetInfo.TargetID, opener: event.TargetInfo.OpenerID, opened: time.Now()}
+				page := &watchedPage{targetID: event.TargetInfo.TargetID, opener: event.TargetInfo.OpenerID, opened: time.Now()}
+				if opener := w.pageWithTarget(page.opener); page.opener != "" && opener != nil {
+					page.openerBegan = opener.began
+				}
+				w.pages[event.SessionID] = page
 			case targetTypeIframe:
 				w.parents[event.SessionID] = message.SessionID
 			default:
@@ -261,6 +276,11 @@ func (w *FrameLoadWatcher) update(session string, change func()) {
 	now := time.Now()
 	if len(w.loading[session]) > before {
 		page.began = now
+		for _, window := range w.pages {
+			if window.opener == page.targetID && window.openerPosted.IsZero() {
+				window.openerPosted = now
+			}
+		}
 	}
 	if wasLoading && !w.pageLoading(page) {
 		page.ended = now
