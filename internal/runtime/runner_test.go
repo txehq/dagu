@@ -100,6 +100,28 @@ func registerStoppedStatusExecutor(t *testing.T) (string, <-chan *stoppedStatusE
 	return executorType, execCh
 }
 
+// waitRunDone returns what Runner.Run, started by the caller in a goroutine,
+// sends on done. It sets no wall-clock window. The runner promises no latency
+// for returning after a stop, and the time it takes depends on the host: in
+// TXE-9670 a loaded CI runner took 4.9 s for an attempt that takes 10 ms on
+// an idle one, and a 2 s window failed the test. A Run that never returns is
+// still caught: go test -timeout fails the test binary and prints the stack
+// of every goroutine, which shows where Run is blocked. TestRunWaitHasNoWindow
+// refuses a time.After window on a Run done channel.
+func waitRunDone(t *testing.T, done <-chan error) error {
+	t.Helper()
+	return <-done
+}
+
+// assertSingleAttempt checks that the runner made no executor after the one
+// the test took from execCh. It is called once Run has returned, so a stop
+// that did not end the step's repeat loop shows up as a second executor
+// instead of as a run that takes too long.
+func assertSingleAttempt(t *testing.T, execCh <-chan *stoppedStatusExecutor) {
+	t.Helper()
+	require.Empty(t, execCh, "the runner started another attempt after the stop")
+}
+
 // reportedStatusExecutor finishes at once and reports its own node status,
 // as executors such as dag.run do.
 type reportedStatusExecutor struct {
@@ -860,12 +882,7 @@ func TestRunner(t *testing.T) {
 		lastError := node.Error()
 		require.Error(t, lastError)
 		r.runner.Signal(ctx, plan.Plan, os.Kill, nil, false)
-		select {
-		case err := <-done:
-			require.ErrorIs(t, err, lastError)
-		case <-time.After(5 * time.Second):
-			t.Fatal("canceled retry did not finish")
-		}
+		require.ErrorIs(t, waitRunDone(t, done), lastError)
 		require.Equal(t, ir.NodeAborted, node.State().Status)
 		require.Equal(t, ir.Aborted, r.runner.Status(ctx, plan.Plan))
 		require.Equal(t, 1, node.GetRetryCount())
@@ -2967,12 +2984,8 @@ func TestRunner_CancelSuppressesPostStopExecutorStatusError(t *testing.T) {
 
 	r.runner.Signal(ctx, plan.Plan, syscall.SIGTERM, nil, false)
 
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(platformTestDuration(2*time.Second, 10*time.Second)):
-		t.Fatal("runner did not finish after cancellation")
-	}
+	require.NoError(t, waitRunDone(t, done))
+	assertSingleAttempt(t, execCh)
 
 	require.Equal(t, ir.Aborted, r.runner.Status(ctx, plan.Plan))
 	result := runResult{planHelper: plan}
@@ -3295,15 +3308,12 @@ func TestRunner_RepeatErrorCanceled(t *testing.T) {
 				r.runner.Cancel(plan.Plan)
 				require.NoError(t, exec.Kill(syscall.SIGTERM))
 
-				select {
-				case err := <-done:
-					require.NoError(t, err)
-				case <-time.After(platformTestDuration(2*time.Second, 10*time.Second)):
-					t.Fatal("runner did not finish after cancellation")
-				}
+				require.NoError(t, waitRunDone(t, done))
+				assertSingleAttempt(t, execCh)
 				require.Equal(t, ir.Aborted, r.runner.Status(ctx, plan.Plan))
 				result := runResult{planHelper: plan}
 				result.assertNodeStatus(t, "1", ir.NodeAborted)
+				require.Zero(t, result.nodeByName(t, "1").State().DoneCount)
 				require.ErrorContains(t, result.nodeByName(t, "1").State().Error, "executor stopped")
 			})
 		}
