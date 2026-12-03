@@ -1164,8 +1164,13 @@ func (h *Handler) createSubAttemptForTask(ctx context.Context, task *coordinator
 	labels := labelsForInitialStatus(task, dag)
 	task.Labels = strings.Join(labels, ",")
 
+	// A sub-DAG retry is dispatched under the sub-run id of its first run,
+	// so it is created as a retry: a new attempt of the existing sub-run. A
+	// START of a sub-run that already ran is a duplicate id, which the store
+	// refuses with ErrDAGRunAlreadyExists.
 	attempt, err := h.dagRunRepository.CreateAttempt(ctx, dag, time.Now(), task.DagRunId, persis.DAGRunCreateAttemptOptions{
 		RootDAGRun:       rootRef,
+		Retry:            task.Operation == coordinatorv1.Operation_OPERATION_RETRY,
 		TrackPreparation: h.canAbandonPreparations(),
 	})
 	if err != nil {

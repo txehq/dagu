@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagucloud/dagu/v2/api/v1"
+	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	filedagrun "github.com/dagucloud/dagu/v2/internal/persis/file/dagrun"
@@ -194,15 +195,20 @@ func TestTxeNativeRoutesDecideAnOwnersDAGInEnforce(t *testing.T) {
 		"a sub-run within an owner's run is that owner's")
 
 	// A sub-run path that loops is refused, never taken for no owner's
-	// (TXE-9650). Two sub-runs stored under one id make one sub-run whose
-	// latest attempt names itself as its parent, so the walk to the root
-	// never ends; it stops at its bound and answers 503. Ids made from
-	// time.Now().UnixNano() collided this way on loaded Windows runners.
+	// (TXE-9650). A sub-run whose latest attempt names the sub-run itself as
+	// its parent makes the walk to the root never end; it stops at its bound
+	// and answers 503. Ids made from time.Now().UnixNano() once collided this
+	// way on loaded Windows runners, when a second sub-run stored under one
+	// id became a newer attempt of the first. The store now refuses that
+	// duplicate (TXE-9666), so the looping attempt is written as a retry.
 	loopRoot := storeAliasRun(t, h.server, &ir.DAG{Name: "hub-root", YamlData: []byte("steps:\n  - name: s\n    run: echo s\n")})
 	loopRef := ir.NewDAGRunRef("hub-root", loopRoot)
 	shared := newTestRunID(t, "sub")
 	storeSubRunWithID(t, h.server, loopRef, loopRef, &ir.DAG{Name: "nightly-alias", SourceFile: sourceFile}, shared)
-	storeSubRunWithID(t, h.server, loopRef, ir.NewDAGRunRef("nightly-alias", shared), &ir.DAG{Name: "plain-child"}, shared)
+	_, err := h.server.DAGRunRepository.CreateAttempt(context.Background(), &ir.DAG{Name: "plain-child"}, time.Now(), shared,
+		persis.DAGRunCreateAttemptOptions{RootDAGRun: loopRef})
+	require.ErrorIs(t, err, dagrun.ErrDAGRunAlreadyExists, "a second sub-run under one id is refused")
+	storeSubRunAttempt(t, h.server, loopRef, ir.NewDAGRunRef("nightly-alias", shared), &ir.DAG{Name: "plain-child"}, shared, true)
 	looped := "/api/v1/dag-runs/hub-root/" + loopRoot + "/sub-dag-runs/" + shared + "/steps/s"
 	require.Equal(t, http.StatusServiceUnavailable, status(http.MethodPost, looped+"/agent-interactions/i1/respond", h.admin, map[string]any{"answer": "x"}),
 		"a sub-run path that loops is refused")
@@ -236,9 +242,17 @@ func newTestRunID(t *testing.T, prefix string) string {
 // parent, with the run id runID, and returns runID.
 func storeSubRunWithID(t *testing.T, server test.Server, root, parent ir.DAGRunRef, dag *ir.DAG, runID string) string {
 	t.Helper()
+	return storeSubRunAttempt(t, server, root, parent, dag, runID, false)
+}
+
+// storeSubRunAttempt stores a finished attempt of dag under root, called by
+// parent, with the run id runID; with retry it is a newer attempt of the
+// existing sub-run runID. It returns runID.
+func storeSubRunAttempt(t *testing.T, server test.Server, root, parent ir.DAGRunRef, dag *ir.DAG, runID string, retry bool) string {
+	t.Helper()
 	ctx := context.Background()
 	dag.YamlData = []byte("steps:\n  - name: s\n    run: echo s\n")
-	attempt, err := server.DAGRunRepository.CreateAttempt(ctx, dag, time.Now(), runID, persis.DAGRunCreateAttemptOptions{RootDAGRun: root})
+	attempt, err := server.DAGRunRepository.CreateAttempt(ctx, dag, time.Now(), runID, persis.DAGRunCreateAttemptOptions{RootDAGRun: root, Retry: retry})
 	require.NoError(t, err)
 	st := ir.InitialStatus(dag)
 	st.DAGRunID, st.AttemptID, st.Status = runID, attempt.ID(), ir.Succeeded

@@ -415,6 +415,14 @@ func (store *Store) newChildAttempt(ctx context.Context, req persis.DAGRunCreate
 		}
 		run = r
 	} else {
+		// A sub-run id names one sub-run under its root. A sub-run that
+		// already has a visible attempt is refused as for a root run, so a
+		// duplicate id fails here instead of becoming a newer attempt of
+		// the earlier run. A directory with no visible attempt is not a run
+		// yet and is reused.
+		if err := refuseExistingSubDAGRun(ctx, root, req.DAGRunID, store.cache); err != nil {
+			return nil, err
+		}
 		r, err := root.CreateSubDAGRun(ctx, req.DAGRunID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create sub dag-run: %w", err)
@@ -434,6 +442,27 @@ func (store *Store) newChildAttempt(ctx context.Context, req persis.DAGRunCreate
 	attempt.SetDAG(req.DAG)
 
 	return attempt, nil
+}
+
+// refuseExistingSubDAGRun returns ErrDAGRunAlreadyExists when the sub-run
+// subID already has a visible attempt under root. The caller holds the root
+// run's data-root lock.
+func refuseExistingSubDAGRun(ctx context.Context, root *DAGRun, subID string, cache *fileutil.Cache[*ir.DAGRunStatus]) error {
+	sub, err := root.FindSubDAGRun(ctx, subID)
+	if errors.Is(err, dagrun.ErrDAGRunIDNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check for an existing sub dag-run: %w", err)
+	}
+	attempt, err := sub.LatestAttempt(ctx, cache)
+	if errors.Is(err, dagrun.ErrNoStatusData) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to check for an existing sub dag-run: %w", err)
+	}
+	return fmt.Errorf("%w: sub dag-run %s under %s (attempt %s)", dagrun.ErrDAGRunAlreadyExists, subID, root.dagRunID, attempt.ID())
 }
 
 // RecentStatuses returns the newest readable status for recent DAG runs.
