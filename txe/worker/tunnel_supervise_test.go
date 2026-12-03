@@ -102,14 +102,30 @@ while True:
 
 // syncBuffer is the supervisor's output, read by the test while the process still writes it.
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu   sync.Mutex
+	buf  bytes.Buffer
+	wake chan struct{} // closed at the next write; nil until next asks for it
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.wake != nil {
+		close(b.wake)
+		b.wake = nil
+	}
 	return b.buf.Write(p)
+}
+
+// next returns a channel that is closed at the next write. Take it before reading the buffer, so
+// that a write between the read and the wait is not missed.
+func (b *syncBuffer) next() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.wake == nil {
+		b.wake = make(chan struct{})
+	}
+	return b.wake
 }
 
 func (b *syncBuffer) String() string {
