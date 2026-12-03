@@ -2254,8 +2254,8 @@ func TestRunner_StepLevelTimeout(t *testing.T) {
 		// per-binary -timeout, so it cannot win on a slow host. If the step
 		// timeout never fired, the binary's timeout would fail the test with
 		// every goroutine's stack, so a missed timeout is loud either way.
-		// TestNoElapsedTimeAssertion refuses an elapsed-time bound here
-		// (TXE-9686): the Failed status, exit code 124 and the step-timeout
+		// internal/tools/elapsedtime refuses an elapsed-time bound here
+		// (TXE-9686, TXE-9750): the Failed status, exit code 124 and the step-timeout
 		// error show that the step-level timeout fired, where a DAG timeout
 		// would abort the step instead.
 		r := setupRunner(t, withTimeout(10*time.Minute))
