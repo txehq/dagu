@@ -720,6 +720,14 @@ type windowHold struct {
 // takes to go; a window still open then is a page in its own right, such
 // as a form to fill in, and is never held again, even by a load its
 // opener begins after that quiet period.
+//
+// A page may open its window a moment before it posts, and the two are seen
+// apart, so a window the action opened is held from the moment it opens,
+// for settleQuiet, while its opener has not yet begun a load: a load that
+// begins within that time holds it as above. An opener that begins its
+// load more than settleQuiet after it opened the window has opened a page
+// in its own right, which is not held; so is a window whose opener loads
+// nothing, such as a list of regions to tick.
 func (e *stagehandEngine) heldWindows() map[string]string {
 	holds := map[string]windowHold{}
 	openers := map[string]string{}
@@ -727,10 +735,20 @@ func (e *stagehandEngine) heldWindows() map[string]string {
 		load := e.loads.PageLoad(window.Opener)
 		hold, known := e.holds[window.TargetID]
 		if !known {
-			if e.acted.IsZero() || window.Opened.Before(e.acted) || load.Began.Before(e.acted) {
+			if e.acted.IsZero() || window.Opened.Before(e.acted) {
 				continue
 			}
-			hold = windowHold{opener: window.Opener, began: load.Began}
+			loaded := !load.Began.Before(e.acted)
+			switch {
+			case loaded && load.Began.Sub(window.Opened) < e.settleQuiet:
+				hold = windowHold{opener: window.Opener, began: load.Began}
+			case !loaded && time.Since(window.Opened) < e.settleQuiet:
+				// Its opener may yet post.
+				openers[window.TargetID] = window.Opener
+				continue
+			default:
+				hold = windowHold{opener: window.Opener, released: true}
+			}
 		}
 		if !hold.released {
 			// A load begun a quiet period after the held one ended is
