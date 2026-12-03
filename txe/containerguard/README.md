@@ -350,7 +350,9 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
   passed bound (files, bytes, depth, each spent per entry as both walks stream each directory; time stops it) or a
   hash mismatch, the only exemption go's own go.mod copy beside an identical _go.mod; corruption
   detection under the trusted-host, trusted-cache model, not independent authenticity: the .ziphash is mutable with
-  the tree, so a deliberate coordinated replacement is out of scope, and exec bits are not hashed; no container
+  the tree, so a deliberate coordinated replacement is out of scope, and exec bits are not hashed; the bounds and
+  change checks are cooperative file-I/O checks, not hard real-time guarantees, with no protection against a
+  malicious same-uid process racing the identity checks; no container
   mount, network or flag changes): PENDING. The row still carries the evidence for 82465108 below until root's
   exact-byte review of 05f7bd0f and the custodian's (cc3) acknowledgment of the same bytes replace it. Root held
   b46db977 on three findings (removal of a seed-toolchain it did not create, unbounded check walk and listings,

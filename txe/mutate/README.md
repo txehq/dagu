@@ -106,7 +106,10 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   A deliberate writer with the runner's uid already owns its trust root (the launcher, the go on PATH,
   docker, the checkout), so an independent anchor would buy nothing against it. **Limit:** exec bits
   are not hashed (an `h1` covers names and contents only); the copy's modes come from the fixed policy
-  above. The `VERSION` check stays an identity sanity check against a mislabelled directory.
+  above. **Limit:** the copy's bounds (entries, bytes, depth, time) and its change checks are
+  cooperative file-I/O checks made as the walk goes, not hard real-time guarantees, and the
+  device-and-inode identity checks give no protection against a malicious process of the same uid
+  racing them. The `VERSION` check stays an identity sanity check against a mislabelled directory.
   Before TXE-9667 a host go older than go.mod's `go` line, with `GOTOOLCHAIN=local` in the caller's
   go env file, refused every run at the seed (TXE-9666: Homebrew go 1.27.3, dagu's go.mod at 1.27.4).
 - **Host checks after every run.** The identity (device, inode and, where the filesystem records
