@@ -126,7 +126,7 @@ var allowed = map[string]struct {
 	"internal/runtime/builtin/browser/stagehand_test.go TestStagehandSearchingWindowWaitEndsWithTimeout":               {1, drainedBy + "TXE-9762"},
 	"internal/runtime/builtin/browser/stagehand_test.go TestStagehandSelectorWaitKeepsItsTimeout":                      {1, drainedBy + "TXE-9762"},
 	"internal/runtime/builtin/browser/stagehand_test.go TestStagehandWaitsForTheFrameAPressLoads":                      {1, drainedBy + "TXE-9762"},
-	"internal/runtime/builtin/browser/stagehand_test.go TestStagehandWorksBehindASearchingWindow":                      {1, drainedBy + "TXE-9762"},
+	"internal/runtime/builtin/browser/stagehand_test.go worksBehindASearchingWindow":                                   {1, drainedBy + "TXE-9762"},
 	"internal/runtime/builtin/clickhouse/clickhouse_test.go TestTimeoutStopsStatementOnServer":                         {1, drainedBy + "TXE-9761"},
 	"internal/runtime/builtin/clickhouse/live_test.go TestLive_Timeout":                                                {1, drainedBy + "TXE-9761"},
 	"internal/runtime/builtin/command/command_cancel_unix_test.go TestCommandExecutor_CancelBeforeStart":               {1, drainedBy + "TXE-9761"},
