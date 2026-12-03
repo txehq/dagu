@@ -55,9 +55,36 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   `GOPROXY=file://<shared GOMODCACHE>/cache/download,<your GOPROXY>`. Go never writes to a file
   proxy, and `go mod download` runs no project code. The seed's environment is built from
   nothing: PATH, HOME (unchanged, never overridden), the standard proxy variables, the caller's
-  resolved GOPROXY/GOSUMDB/GOPRIVATE/GONOPROXY/GONOSUMDB/GOINSECURE/GOTOOLCHAIN, the owned caches,
-  and `GOWORK=off`, `GOENV=off`, so no caller variable can point Go at a live file. `--no-seed` skips
+  resolved GOPROXY/GOSUMDB/GOPRIVATE/GONOPROXY/GONOSUMDB/GOINSECURE, the owned caches, and
+  `GOWORK=off`, `GOENV=off`, `GOTOOLCHAIN=local`, so no caller variable can point Go at a live file
+  or make the seed switch to another toolchain. `--no-seed` skips
   this for a tree with no module dependencies.
+- **The seed's go follows the copy's go.mod (TXE-9667).** The runner reads go.mod's `go` and
+  `toolchain` directives as text. Leading whitespace does not matter; block context does: the lines
+  of a `verb (` ... `)` block are its entries. A `go` or `toolchain` block, a repeated or malformed
+  directive, a block that is never closed, or a version the runner cannot read is refused with exit
+  2, never guessed. With no go.mod or no `go` line, the host's go (the first `go` on PATH) seeds, as
+  before. Otherwise the runner asks that binary itself for `GOVERSION`, `GOHOSTOS` and `GOHOSTARCH`
+  with `GOTOOLCHAIN=local`, so a caller's `GOTOOLCHAIN` (an explicit release, `auto`, `path`) cannot
+  make the answer describe a toolchain it would switch to. When it satisfies the `go` line, it seeds.
+  Otherwise the seed runs the official toolchain module
+  `<shared GOMODCACHE>/golang.org/toolchain@v0.0.1-<name>.<GOHOSTOS>-<GOHOSTARCH>/bin/go` in place,
+  with the same owned caches. `<name>` is the `toolchain` line when it is at least the `go` line,
+  else `go<go line>` (`go1.N.0` for a bare `1.N`). One that is absent, a link, not executable, or
+  whose `VERSION` is not `<name>` is refused with exit 2, the version and path named; cache it once
+  with `GOTOOLCHAIN=<name> go version`. Every seed, the host's go included, runs with
+  `GOTOOLCHAIN=local`: no caller setting and no go.mod `toolchain` line can make it switch to or
+  fetch another toolchain, so the runner never downloads one. The earlier `go env` read of the
+  shared caches and proxy settings also runs with `GOTOOLCHAIN=local`, so a caller's explicit
+  `GOTOOLCHAIN` cannot switch or fetch before any of this. The version read and the download share
+  the run's command budget: the download gets what the read left. A `devel` go counts as newer
+  than every release. The report's `seed_go` records which go seeded (`path`, `version`, `source`).
+  **Trust:** the shared module cache is trusted, as the host's own go is. Go verified the toolchain
+  module against the checksum database when it extracted it there, but the runner does not re-verify
+  it: the `VERSION` check is an identity sanity check against a mislabelled directory, not proof of
+  the bytes, and anyone who can write into the shared cache can replace the toolchain.
+  Before TXE-9667 a host go older than go.mod's `go` line, with `GOTOOLCHAIN=local` in the caller's
+  go env file, refused every run at the seed (TXE-9666: Homebrew go 1.27.3, dagu's go.mod at 1.27.4).
 - **Host checks after every run.** The identity (device, inode and, where the filesystem records
   one, birth time) of the shared GOMODCACHE, its `cache/download`, GOCACHE, GOPATH, HOME and the
   live tree; for each of those that held readable entries at the first check, that at least one of

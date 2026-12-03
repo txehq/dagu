@@ -926,7 +926,7 @@ class Repository(unittest.TestCase):
         self.assertEqual(classified, {"txe/mutate/fixture-demo.py", "txe/mutate/mutate-sandboxed.py"})
         evidence = {  # each row's owner_ack and review_evidence, bound to that file's reviewed bytes
             "txe/mutate/fixture-demo.py": ("msg_47e1330eb699", "msg_8aa61a2eb4f7"),
-            "txe/mutate/mutate-sandboxed.py": ("msg_78b526d8960c", "msg_8e57ddce2374"),
+            "txe/mutate/mutate-sandboxed.py": ("msg_23b23afbc908", "msg_f3b5e0f25e41"),
         }
         for r in [x.split("\t") for x in reg.splitlines()[1:]]:
             self.assertEqual((r[8], r[9]), evidence[r[1]], r[1])

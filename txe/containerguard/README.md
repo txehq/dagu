@@ -340,26 +340,35 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
 - `txe/mutate/fixture-demo.py` (836458c6): `review_evidence` is root's scoped exact-byte source review,
   `msg_8aa61a2eb4f7`, and `owner_ack` is the current custodian's (cc3-s975c73) acknowledgment of the same,
   `msg_47e1330eb699`.
-- `txe/mutate/mutate-sandboxed.py` (41211769, the TXE-9626 bytes: c4bb5dd7 with read_id_list naming O_CLOEXEC in
-  its open, inert under PEP 446, and two comments saying the recursion is bounded; c4bb5dd7 being the TXE-9581
-  bytes: a nonzero exit is a kill only when it is a
-  declared kill exit; opt-in structured outcomes are passed to the container as one fixed env value,
-  MUTATE_OUTCOMES=/work/outcomes.json, and read on the host only after the container is confirmed stopped, through
-  plain_target, O_RDONLY|O_NOFOLLOW|O_NONBLOCK, a regular single-link file owned by the euid, a bounded read and a
-  strict JSON parse as data, then copied outside every mount O_CREAT|O_EXCL|O_NOFOLLOW; a flagged run's directory
-  is retained, bounded by --max-retained-runs and --max-work-mib, which stop the run and never trim it; no new
-  container mount, network or capability; JSON nested deeper than 16 levels is refused by a linear scan before
-  decoding, and an error message names an untrusted value through reprlib, bounded in depth and length (bounded
-  recursion, not none); on top of TXE-9551's owner-writable removal of settled trees and the earlier bytes
-  listed below): `review_evidence` is root's exact-byte review of 41211769, `msg_8e57ddce2374`, which reviewed the
-  change from c4bb5dd7 (diff 390f1929) on top of root's delta review of c4bb5dd7, `msg_c18d60c24f66`; it approves
-  the re-bind only, not a merge, a launcher pin or an activation. `owner_ack` is the custodian's (cc3-s975c73)
-  acknowledgment of those bytes (blob 4a7dafeb), `msg_78b526d8960c`, which supersedes `msg_2a09a19a9af2`; it is
-  for the row only, not an adoption.
+- `txe/mutate/mutate-sandboxed.py` (82465108, the TXE-9667 bytes: 41211769 with the host-side Go module seed's go
+  chosen from the copy's go.mod (seed_go): the host go, its GOVERSION, GOHOSTOS and GOHOSTARCH read from that binary
+  with GOTOOLCHAIN=local, when it satisfies the go line, otherwise the official toolchain module already in the shared
+  module cache, executed in place and read-only with the seed's owned caches, refused and never downloaded when it is
+  absent, a link, not executable or its VERSION is not its directory's name (an identity sanity check, not proof of
+  the bytes: the shared cache is trusted, as the host's go is); every seed, and the earlier go env read of the shared
+  caches and proxy settings, runs with GOTOOLCHAIN=local; an ambiguous go.mod is refused; the version read and the
+  download share the command budget; no container mount, network or flag changes): `review_evidence` is root's
+  exact-byte review of 82465108, `msg_f3b5e0f25e41`, after root held b9155450 and 255bc126; it approves the re-bind
+  only, not a merge, a launcher pin or an activation. `owner_ack` is the custodian's (cc3) acknowledgment of those
+  bytes (blob 65847de5), `msg_23b23afbc908`, which supersedes `msg_78b526d8960c`; it is for the exact-byte boundary
+  re-bind only, not an adoption.
 Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
 attestation, not behavioural acceptance and not adoption or a global pin.
 
 **Historical evidence, kept apart:**
+- `msg_8e57ddce2374` (root's exact-byte review of 41211769, which reviewed the change from c4bb5dd7, diff 390f1929,
+  on top of root's delta review of c4bb5dd7, `msg_c18d60c24f66`) and `msg_78b526d8960c` (the custodian's ack,
+  superseded, blob 4a7dafeb) covered the runner's TXE-9626 bytes (41211769, main before TXE-9667: c4bb5dd7 with
+  read_id_list naming O_CLOEXEC in its open, inert under PEP 446, and two comments saying the recursion is bounded;
+  c4bb5dd7 being the TXE-9581 bytes: a nonzero exit is a kill only when it is a declared kill exit; opt-in
+  structured outcomes are passed to the container as one fixed env value, MUTATE_OUTCOMES=/work/outcomes.json, and
+  read on the host only after the container is confirmed stopped, through plain_target,
+  O_RDONLY|O_NOFOLLOW|O_NONBLOCK, a regular single-link file owned by the euid, a bounded read and a strict JSON
+  parse as data, then copied outside every mount O_CREAT|O_EXCL|O_NOFOLLOW; a flagged run's directory is retained,
+  bounded by --max-retained-runs and --max-work-mib, which stop the run and never trim it; no new container mount,
+  network or capability; JSON nested deeper than 16 levels is refused by a linear scan before decoding, and an error
+  message names an untrusted value through reprlib, bounded in depth and length (bounded recursion, not none); on
+  top of TXE-9551's owner-writable removal of settled trees and the earlier bytes listed below).
 - `msg_c18d60c24f66` (root's scoped static delta review of the change from 49f59025, diff 9cb48751) and
   `msg_2a09a19a9af2` (the custodian's ack, superseded, blob 11bfc90d) covered the runner's TXE-9581 bytes
   (c4bb5dd7, main before TXE-9626). That review assumed the existing trusted host and daemon and a settled owned
