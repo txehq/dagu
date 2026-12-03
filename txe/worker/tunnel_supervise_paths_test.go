@@ -50,16 +50,23 @@ import (
 // coordinator port, holding that connection open until it exits. The supervisor probes that port
 // only after the UI probe has failed, so it has run one failing round, and logged it, before
 // kubectl's exit can be seen: the order that the default mode leaves to the scheduler.
+//
+// With a 6th argument "held" (TXE-9752), it waits after it has recorded its launch, before it
+// tries the upstream, until the test opens the FIFO at <launches>.hold for writing: the test
+// decides when kubectl may exit, so a round can be made to run first with no sleep.
 const upstreamKubectl = `
 import os, signal, socket, sys, threading
 upstream, ui, coord, launches, pid_file = sys.argv[1:6]
 probed = sys.argv[6:7] == ["probed"]
+held = sys.argv[6:7] == ["held"]
 lost = threading.Event()
 with open(launches, "a") as f:
     f.write(f"{os.getpid()}\n")
 open(pid_file, "w").write(str(os.getpid()))
 for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(s, lambda n, _f: os._exit(0))
+if held:
+    open(launches + ".hold", "rb").close()
 try:
     up = socket.create_connection(("127.0.0.1", int(upstream)), timeout=2)
 except OSError as e:
@@ -373,6 +380,102 @@ print(json.dumps({
 	assert.Equal(t, 180, round(got.Expired), "a replacement exactly an hour old no longer counts")
 }
 
+// hangLimit bounds a wait for an event that a working supervisor and fake reach in well under a
+// second on an idle host. It exists only so that a hang fails with the supervisor's output, which
+// a go test -timeout panic would lose; it is over 20 times the longest stall seen on a CI runner
+// (4.9 s, TXE-9670), so no passing run comes near it, and nothing here measures elapsed time.
+const hangLimit = 2 * time.Minute
+
+// refusedGrace keeps the supervisor's first round 30 s away while a refused kubectl exits within
+// milliseconds of its start: only a supervisor that does not take that exit at its wait ever runs
+// a round before it.
+var refusedGrace = []string{"--grace", "30"}
+
+// exitTakenBeforeAnyRound is whether the supervisor's output shows that no round ran: each round
+// with kubectl gone fails both probes and logs "failing", and a replacement logs "replacing".
+func exitTakenBeforeAnyRound(out string) bool {
+	return !strings.Contains(out, "failing") && !strings.Contains(out, "replacing")
+}
+
+// waitForOutput waits until the supervisor's output contains want, failing if the supervisor
+// exits first or nothing comes within hangLimit.
+func waitForOutput(t *testing.T, s *supervised, want string) {
+	t.Helper()
+	limit := time.After(hangLimit)
+	for {
+		wake := s.stderr.next()
+		if strings.Contains(s.stderr.String(), want) {
+			return
+		}
+		select {
+		case <-wake:
+		case err := <-s.done:
+			// A write and the exit can both be ready, and select picks either: look once more,
+			// and leave the exit in s.done for the caller's s.exit.
+			if strings.Contains(s.stderr.String(), want) {
+				s.done <- err
+				return
+			}
+			t.Fatalf("supervisor exited (%v) before %q; output:\n%s", err, want, s.stderr)
+		case <-limit:
+			t.Fatalf("no %q within %s; output:\n%s", want, hangLimit, s.stderr)
+		}
+	}
+}
+
+// releaseHeld lets a "held" fake go on by opening its FIFO for writing. The open blocks until the
+// fake has opened the FIFO for reading: a failing round shows only that the fake is not serving,
+// not that it has reached its open yet (a slow start looks the same to the probes), so the release
+// waits for the reader rather than assuming one. It fails if nothing opens within hangLimit; a
+// cleanup then opens the read end so that the blocked open returns.
+//
+// It does not watch the supervisor's exit: a released fake is refused and exits at once, and so
+// may the supervisor, before this function has read the release, and a select with both ready
+// picks either (TXE-9752 review). The exit stays in s.done for the caller's s.exit; a fake that
+// dies before it reaches its open fails here at hangLimit, with the output.
+func releaseHeld(t *testing.T, s *supervised, hold string) {
+	t.Helper()
+	released := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(hold, os.O_WRONLY, 0)
+		if err == nil {
+			err = f.Close()
+		}
+		released <- err
+	}()
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(hold, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+	select {
+	case err := <-released:
+		require.NoError(t, err)
+	case <-time.After(hangLimit):
+		t.Fatalf("the held fake never opened %s within %s; output:\n%s", hold, hangLimit, s.stderr)
+	}
+}
+
+// The shape exitTakenBeforeAnyRound exists to catch (TXE-9752): a refused kubectl whose exit is
+// seen only after a round. The fake is held until the supervisor, at its default 0.3 s grace, has
+// logged a failing round, and only then refused; the order is forced by the test, not by timing.
+// The run takes well under the 3 s that the loop test's former elapsed-time bound allowed, so
+// that bound passed this shape; the outcome does not.
+func TestTunnelSuperviseRefusedLaunchOutcomeSeesAnExitTakenAtARound(t *testing.T) {
+	r := newUpstreamRig(t, recentHistory(10*time.Minute))
+	hold := r.launches + ".hold"
+	require.NoError(t, syscall.Mkfifo(hold, 0o600))
+
+	s := r.launchWith(t, 1, "held", nil)
+	waitForOutput(t, s, "new streams through the forward are failing")
+	releaseHeld(t, s, hold)
+
+	assert.Equal(t, 1, s.exit(t, hangLimit), "the supervisor exits with kubectl's code")
+	out := s.stderr.String()
+	assert.Contains(t, out, "fake kubectl: upstream refused")
+	assert.False(t, exitTakenBeforeAnyRound(out), "an exit seen only after a round must not pass; output:\n%s", out)
+}
+
 // Repeated early exits before the upstream recovers. A harness plays launchd: it starts the agent,
 // and after each exit starts it again one ThrottleInterval (5 s) later. The spacing is kept on a
 // virtual clock, so the test does not sleep it. While the upstream refuses (the first 20 s), each
@@ -382,6 +485,11 @@ print(json.dumps({
 // and records nothing; the first launch after the upstream accepts is the one that recovers; there
 // are N + 1 launches in all. Nothing here bounds N: it is the refused time over launchd's spacing,
 // and the supervisor's history, unchanged, cannot slow or stop the loop.
+//
+// "At once" is an outcome, not an elapsed time (TXE-9752): each refused launch runs with
+// refusedGrace, and its output shows no round ran (exitTakenBeforeAnyRound), so the supervisor
+// took kubectl's exit at its wait. TestTunnelSuperviseRefusedLaunchOutcomeSeesAnExitTakenAtARound
+// shows that the outcome catches an exit seen only after a round.
 func TestTunnelSuperviseRepeatedEarlyExitsBeforeTheUpstreamRecovers(t *testing.T) {
 	const (
 		spacing    = 5 * time.Second  // launchd's ThrottleInterval, on the virtual clock
@@ -404,19 +512,18 @@ func TestTunnelSuperviseRepeatedEarlyExitsBeforeTheUpstreamRecovers(t *testing.T
 			up = l
 			t.Cleanup(func() { _ = l.Close() })
 		}
-		s := r.launch(t, n)
 		if up == nil {
-			start := time.Now()
-			code := s.exit(t, 5*time.Second)
-			assert.Less(t, time.Since(start), 3*time.Second, "launch %d: the exit is passed through at start", n)
+			s := r.launchWith(t, n, "", refusedGrace)
+			code := s.exit(t, hangLimit)
 			out := s.stderr.String()
 			assert.Contains(t, out, "fake kubectl: upstream refused", "launch %d", n)
-			assert.NotContains(t, out, "replacing", "launch %d", n)
+			assert.True(t, exitTakenBeforeAnyRound(out), "launch %d: the exit is passed through at start, before any round; output:\n%s", n, out)
 			codes = append(codes, code)
 			assert.Equal(t, seeded, r.history(t), "launch %d: an early exit is recorded", n)
 			virtual += spacing
 			continue
 		}
+		s := r.launch(t, n) // the default 0.3 s grace: the recovered forward is probed for real
 		accepted := make(chan net.Conn, 1)
 		go func() {
 			if c, err := up.Accept(); err == nil {
@@ -426,7 +533,7 @@ func TestTunnelSuperviseRepeatedEarlyExitsBeforeTheUpstreamRecovers(t *testing.T
 		select {
 		case c := <-accepted:
 			t.Cleanup(func() { _ = c.Close() })
-		case <-time.After(5 * time.Second):
+		case <-time.After(hangLimit):
 			t.Fatalf("launch %d never reached the upstream; output:\n%s", n, s.stderr)
 		}
 		s.stillRunning(t, 1500*time.Millisecond)
