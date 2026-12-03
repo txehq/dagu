@@ -34,6 +34,8 @@ type FrameLoadWatcher struct {
 	// each cross-origin frame is attached under.
 	pages   map[string]*watchedPage
 	parents map[string]string
+	// marked is when the latest action began, as Mark noted it.
+	marked time.Time
 }
 
 // watchedPage is an open page and what the watcher saw of its loads.
@@ -45,6 +47,9 @@ type watchedPage struct {
 	// began is when a frame of the page last began loading a document, and
 	// ended when the page last stopped loading.
 	began, ended time.Time
+	// firstBegan is when a frame of the page first began loading a
+	// document since the watcher was last marked.
+	firstBegan time.Time
 }
 
 // Window is a page that another page opened, as window.open does.
@@ -64,6 +69,10 @@ type PageLoad struct {
 	// Began is when such a load last began, and Ended when the page last
 	// stopped loading; each is zero until seen.
 	Began, Ended time.Time
+	// FirstBegan is when the first such load since the watcher was last
+	// marked began, zero until seen: a later load does not move it, as it
+	// moves Began.
+	FirstBegan time.Time
 }
 
 // WatchFrameLoads watches the frames of the pages of the browser at cdpURL,
@@ -126,6 +135,18 @@ func (w *FrameLoadWatcher) Windows() []Window {
 	return windows
 }
 
+// Mark notes that an action begins now, and returns when: from then, each
+// page's FirstBegan is the first load the page begins.
+func (w *FrameLoadWatcher) Mark() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.marked = time.Now()
+	for _, page := range w.pages {
+		page.firstBegan = time.Time{}
+	}
+	return w.marked
+}
+
 // PageLoad reports the loads of the open page with targetID; a page that is
 // not open loads nothing.
 func (w *FrameLoadWatcher) PageLoad(targetID string) PageLoad {
@@ -135,7 +156,7 @@ func (w *FrameLoadWatcher) PageLoad(targetID string) PageLoad {
 	if page == nil {
 		return PageLoad{}
 	}
-	return PageLoad{Loading: w.pageLoading(page), Began: page.began, Ended: page.ended}
+	return PageLoad{Loading: w.pageLoading(page), Began: page.began, Ended: page.ended, FirstBegan: page.firstBegan}
 }
 
 // Open reports whether the page with targetID is open, as far as the
@@ -261,6 +282,9 @@ func (w *FrameLoadWatcher) update(session string, change func()) {
 	now := time.Now()
 	if len(w.loading[session]) > before {
 		page.began = now
+		if page.firstBegan.IsZero() {
+			page.firstBegan = now
+		}
 	}
 	if wasLoading && !w.pageLoading(page) {
 		page.ended = now

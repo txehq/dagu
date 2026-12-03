@@ -147,3 +147,37 @@ func TestFrameLoadWatcherTellsWindows(t *testing.T) {
 	read(cdpEvent{Method: "Target.detachedFromTarget", Params: map[string]any{"sessionId": "page-1"}})
 	assert.Equal(t, browserhost.PageLoad{}, watcher.PageLoad("target-1"), "a page that closed")
 }
+
+// A mark notes an action, and each page's first load since then keeps its
+// time while later loads, of other frames too, move only the latest.
+func TestFrameLoadWatcherMarksTheFirstLoad(t *testing.T) {
+	t.Parallel()
+
+	fake := newScriptedBrowser(t, func(command cdpCommand) []cdpEvent {
+		if command.Method == "Target.setAutoAttach" && command.SessionID == "" {
+			return []cdpEvent{pageAttached("page-1", "target-1")}
+		}
+		return nil
+	})
+	watcher, err := browserhost.WatchFrameLoads(context.Background(), fake.url())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = watcher.Close() })
+	read := eventReader(t, fake)
+
+	read(frameEvent("Page.frameStartedLoading", "page-1", "main"), frameEvent("Page.frameStoppedLoading", "page-1", "main"))
+	marked := watcher.Mark()
+	assert.True(t, watcher.PageLoad("target-1").FirstBegan.IsZero(), "a load before the mark is not the first since it")
+
+	read(frameEvent("Page.frameStartedLoading", "page-1", "results"))
+	first := watcher.PageLoad("target-1").FirstBegan
+	require.False(t, first.IsZero(), "the first load since the mark")
+	assert.False(t, first.Before(marked))
+
+	read(frameEvent("Page.frameStartedLoading", "page-1", "ad"))
+	load := watcher.PageLoad("target-1")
+	assert.Equal(t, first, load.FirstBegan, "a later load of another frame does not move the first")
+	assert.False(t, load.Began.Before(first), "it moves the latest")
+
+	watcher.Mark()
+	assert.True(t, watcher.PageLoad("target-1").FirstBegan.IsZero(), "a new mark starts over")
+}

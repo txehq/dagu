@@ -738,16 +738,11 @@ func (e *stagehandEngine) heldWindows() map[string]string {
 			if e.acted.IsZero() || window.Opened.Before(e.acted) {
 				continue
 			}
-			loaded := !load.Began.Before(e.acted)
-			switch {
-			case loaded && load.Began.Sub(window.Opened) < e.settleQuiet:
-				hold = windowHold{opener: window.Opener, began: load.Began}
-			case !loaded && time.Since(window.Opened) < e.settleQuiet:
-				// Its opener may yet post.
+			var undecided bool
+			hold, undecided = newWindowHold(window, load, e.acted, e.settleQuiet, time.Now())
+			if undecided {
 				openers[window.TargetID] = window.Opener
 				continue
-			default:
-				hold = windowHold{opener: window.Opener, released: true}
 			}
 		}
 		if !hold.released {
@@ -765,6 +760,25 @@ func (e *stagehandEngine) heldWindows() map[string]string {
 	return openers
 }
 
+// newWindowHold decides whether window, which the action begun at acted
+// opened, is held, given load, the loads of its opener, as heldWindows
+// states; at now the opener may not have posted yet, while quiet has not
+// passed since the window opened, which leaves it undecided and held until
+// then. Whether the opener posted in time is told by the first load it began
+// since the action, which a later load, of another frame, does not hide.
+func newWindowHold(window browserhost.Window, load browserhost.PageLoad, acted time.Time, quiet time.Duration, now time.Time) (hold windowHold, undecided bool) {
+	began := load.FirstBegan
+	switch {
+	case !began.IsZero() && !began.Before(acted):
+		if began.Sub(window.Opened) < quiet {
+			return windowHold{opener: window.Opener, began: began}, false
+		}
+	case now.Sub(window.Opened) < quiet:
+		return windowHold{}, true
+	}
+	return windowHold{opener: window.Opener, released: true}, false
+}
+
 // Goto loads url over the page's own DevTools connection: the browser
 // runtime's goto waits for a document even when the load brings none, and
 // so fails a download only once its timeout ends.
@@ -774,7 +788,7 @@ func (e *stagehandEngine) Goto(ctx context.Context, url string, timeout time.Dur
 	if err != nil {
 		return err
 	}
-	e.acted = time.Now()
+	e.acted = e.loads.Mark()
 	loadCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	downloads := 0
@@ -939,7 +953,7 @@ func (e *stagehandEngine) Replay(ctx context.Context, recorded recordedAction, v
 // watch readies the document the page shows to tell when what an action
 // starts on it has finished, and notes when the action began.
 func (e *stagehandEngine) watch(ctx context.Context) {
-	e.acted = time.Now()
+	e.acted = e.loads.Mark()
 	_, _ = boundCall(ctx, e.pageCallTimeout, func(ctx context.Context) (json.RawMessage, error) {
 		page, err := e.page(ctx)
 		if err != nil {

@@ -887,6 +887,82 @@ func TestHeldWindowPostBoundIsSettleQuiet(t *testing.T) {
 	assert.Greater(t, searchPostsLate, defaultSettleQuiet)
 }
 
+// A window the action opened is held when its opener posts within the quiet
+// period after it opened, judged by the first load the opener began since
+// the action, even when another frame begins loading later; it is undecided
+// while the opener may yet post, and otherwise a page in its own right.
+func TestNewWindowHold(t *testing.T) {
+	t.Parallel()
+
+	acted := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	opened := acted.Add(50 * time.Millisecond)
+	const quiet = 500 * time.Millisecond
+	window := browserhost.Window{TargetID: "searching", Opener: "menu", Opened: opened}
+	held := func(began time.Time) windowHold { return windowHold{opener: "menu", began: began} }
+	released := windowHold{opener: "menu", released: true}
+	for _, tc := range []struct {
+		name      string
+		load      browserhost.PageLoad
+		now       time.Time
+		hold      windowHold
+		undecided bool
+	}{
+		{
+			name: "posts as it opens the window",
+			load: browserhost.PageLoad{Loading: true, Began: opened.Add(5 * time.Millisecond), FirstBegan: opened.Add(5 * time.Millisecond)},
+			now:  opened.Add(time.Second),
+			hold: held(opened.Add(5 * time.Millisecond)),
+		},
+		{
+			name: "posts before it opens the window",
+			load: browserhost.PageLoad{Loading: true, Began: acted.Add(10 * time.Millisecond), FirstBegan: acted.Add(10 * time.Millisecond)},
+			now:  opened.Add(time.Second),
+			hold: held(acted.Add(10 * time.Millisecond)),
+		},
+		{
+			name: "posts a moment after",
+			load: browserhost.PageLoad{Loading: true, Began: opened.Add(300 * time.Millisecond), FirstBegan: opened.Add(300 * time.Millisecond)},
+			now:  opened.Add(time.Second),
+			hold: held(opened.Add(300 * time.Millisecond)),
+		},
+		{
+			name: "posts a moment after and another frame loads past the quiet period",
+			load: browserhost.PageLoad{Loading: true, Began: opened.Add(900 * time.Millisecond), FirstBegan: opened.Add(300 * time.Millisecond)},
+			now:  opened.Add(time.Second),
+			hold: held(opened.Add(300 * time.Millisecond)),
+		},
+		{
+			name:      "has not posted within the quiet period yet",
+			now:       opened.Add(200 * time.Millisecond),
+			undecided: true,
+		},
+		{
+			name:      "loaded only before the action",
+			load:      browserhost.PageLoad{Began: acted.Add(-time.Second), Ended: acted.Add(-900 * time.Millisecond), FirstBegan: acted.Add(-time.Second)},
+			now:       opened.Add(200 * time.Millisecond),
+			undecided: true,
+		},
+		{
+			name: "posts nothing",
+			now:  opened.Add(quiet),
+			hold: released,
+		},
+		{
+			name: "posts after the quiet period",
+			load: browserhost.PageLoad{Loading: true, Began: opened.Add(800 * time.Millisecond), FirstBegan: opened.Add(800 * time.Millisecond)},
+			now:  opened.Add(time.Second),
+			hold: released,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hold, undecided := newWindowHold(window, tc.load, acted, quiet, tc.now)
+			assert.Equal(t, tc.undecided, undecided)
+			assert.Equal(t, tc.hold, hold)
+		})
+	}
+}
+
 // A "searching" window a search opens, which its answer closes, is not the
 // page the operations after the search work on, even when the answer takes
 // longer than a page takes to settle, and when the search posts a moment
