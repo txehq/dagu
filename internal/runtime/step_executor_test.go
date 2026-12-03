@@ -10,7 +10,6 @@ import (
 	"os"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/executor/registry"
 	"github.com/dagucloud/dagu/v2/internal/runctx"
@@ -178,20 +177,19 @@ func TestStepExecutorPeriodicallyFlushesRemoteOutputWhileExecutorRuns(t *testing
 		executionDone <- runtime.NewStepExecutor().Execute(ctx, node)
 	}()
 
+	// No window on either wait: the executor blocks until release, so an
+	// early finish still fails at once, and a start or flush that never
+	// comes hangs into go test -timeout with every goroutine's stack.
 	select {
 	case <-started:
 	case err := <-executionDone:
 		require.FailNow(t, "executor completed before blocking", "error: %v", err)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "executor did not start")
 	}
 
 	select {
 	case <-writer.observed:
 	case err := <-executionDone:
 		require.FailNow(t, "executor completed before periodic output flush", "error: %v", err)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "remote output was not flushed while executor was running")
 	}
 
 	select {

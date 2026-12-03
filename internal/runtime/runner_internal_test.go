@@ -805,6 +805,10 @@ func TestReportWaitsForAck(t *testing.T) {
 
 	update := <-ch
 	require.Same(t, node, update.Node)
+	// A negative sampling window: it shows report has not returned before
+	// the ack. A starved runner can only make it pass weakly, never fail it,
+	// and absence cannot be shown without time. TestSelectHasNoWindow
+	// allowlists it.
 	select {
 	case <-returned:
 		t.Fatal("report returned before the update was acknowledged")
@@ -812,11 +816,7 @@ func TestReportWaitsForAck(t *testing.T) {
 	}
 
 	update.Ack(nil)
-	select {
-	case <-returned:
-	case <-time.After(time.Second):
-		t.Fatal("report did not return after the update was acknowledged")
-	}
+	<-returned
 }
 
 // A receiver that reports a persistence failure must not change the run
@@ -852,11 +852,7 @@ func TestReportStopsWaitingOnContextDone(t *testing.T) {
 		close(done)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("report did not return after the context was cancelled")
-	}
+	<-done
 }
 
 // A nil progress channel is the "nobody is listening" case and must never
@@ -882,18 +878,9 @@ func TestAckDoesNotBlockAfterSenderAbandonsWait(t *testing.T) {
 	}()
 
 	update := <-ch
-	acked := make(chan struct{})
-	go func() {
-		update.Ack(nil)
-		update.Ack(nil)
-		close(acked)
-	}()
-
-	select {
-	case <-acked:
-	case <-time.After(time.Second):
-		t.Fatal("Ack blocked after the sender stopped waiting")
-	}
+	// A blocking Ack hangs here, and go test -timeout prints its stack.
+	update.Ack(nil)
+	update.Ack(nil)
 }
 
 func TestResolveHumanTaskArtifacts(t *testing.T) {

@@ -31,10 +31,6 @@ func outputCommandTimeout() time.Duration {
 	return 10 * time.Second
 }
 
-func outputCommandCleanupWait() time.Duration {
-	return 2 * time.Second
-}
-
 func executeNodeWithTimeout(t *testing.T, node *Node, ctx context.Context) error {
 	t.Helper()
 
@@ -51,13 +47,10 @@ func executeNodeWithTimeout(t *testing.T, node *Node, ctx context.Context) error
 		require.NoError(t, node.Teardown())
 		return err
 	case <-execCtx.Done():
+		// The test has failed either way. done is buffered, so the execution
+		// goroutine cannot block on it after this returns.
 		_ = node.Teardown()
-		select {
-		case err := <-done:
-			t.Fatalf("node execution exceeded %s and returned after teardown: %v", outputCommandTimeout(), err)
-		case <-time.After(outputCommandCleanupWait()):
-			t.Fatalf("node execution did not finish within %s", outputCommandTimeout())
-		}
+		t.Fatalf("node execution did not finish within %s", outputCommandTimeout())
 	}
 
 	return execCtx.Err()
