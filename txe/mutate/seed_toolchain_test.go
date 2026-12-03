@@ -19,34 +19,57 @@ import (
 )
 
 // fakeGoProg is a go that records each call (its own path, its arguments and the environment the
-// seed sets) and, like the real go under GOTOOLCHAIN=local, refuses `mod download` when the
-// copy's go.mod needs a newer go than its own version. `env -json` answers with envJSON.
+// seed sets) and follows the real go's toolchain rules closely enough to show a switch:
+//   - `env -json` answers with envJSON, except that a GOTOOLCHAIN in its environment is reported,
+//     and an explicit one (goX.Y.Z) makes GOVERSION that toolchain's, as the real go switches to it
+//     before it answers;
+//   - `mod download` under GOTOOLCHAIN=local refuses when go.mod's go line is newer than its own
+//     version (TXE-9666's message); under any other GOTOOLCHAIN it "fetches" the toolchain an
+//     explicit value, the go line or the toolchain line asks for when that is newer than its own,
+//     recording {"fetch": name}, the download the runner must never cause.
 func fakeGoProg(log, version, envJSON string) string {
 	return `#!/usr/bin/env python3
 import json, os, re, sys
 LOG = ` + fmt.Sprintf("%q", log) + `
 VERSION = ` + fmt.Sprintf("%q", version) + `
-with open(LOG, "a") as f:
-    f.write(json.dumps({"go": sys.argv[0], "args": sys.argv[1:], "env": {k: os.environ.get(k) for k in
-        ("GOTOOLCHAIN", "GOMODCACHE", "GOPROXY", "HOME", "GOWORK", "GOENV")}}) + "\n")
+def record(rec):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+record({"go": sys.argv[0], "args": sys.argv[1:], "env": {k: os.environ.get(k) for k in
+    ("GOTOOLCHAIN", "GOMODCACHE", "GOPROXY", "HOME", "GOWORK", "GOENV")}})
+tc = os.environ.get("GOTOOLCHAIN", "")
+num = lambda v: tuple(int(x) for x in v.split("."))
 if sys.argv[1:3] == ["env", "-json"]:
-    print(` + fmt.Sprintf("%q", envJSON) + `)
+    out = json.loads(` + fmt.Sprintf("%q", envJSON) + `)
+    if tc:
+        out["GOTOOLCHAIN"] = tc
+    if tc.startswith("go"):
+        out["GOVERSION"] = tc
+    print(json.dumps(out))
 elif sys.argv[1:3] == ["mod", "download"]:
-    need = None
-    if os.path.exists("go.mod"):
-        m = re.search(r"(?m)^go\s+(\S+)", open("go.mod").read())
-        need = m.group(1) if m else None
-    num = lambda v: tuple(int(x) for x in v.split("."))
-    if need and num(need) > num(VERSION) and os.environ.get("GOTOOLCHAIN") == "local":
-        sys.stderr.write(f"go: go.mod requires go >= {need} (running go {VERSION}; GOTOOLCHAIN=local)\n")
-        sys.exit(1)
+    text = open("go.mod").read() if os.path.exists("go.mod") else ""
+    m = re.search(r"(?m)^\s*go\s+(\S+)", text)
+    need = m.group(1) if m else None
+    m = re.search(r"(?m)^\s*toolchain\s+go(\S+)", text)
+    want = m.group(1) if m else None
+    if tc == "local":
+        if need and num(need) > num(VERSION):
+            sys.stderr.write(f"go: go.mod requires go >= {need} (running go {VERSION}; GOTOOLCHAIN=local)\n")
+            sys.exit(1)
+    else:
+        target = tc[2:] if tc.startswith("go") else max([v for v in (need, want) if v] or [VERSION], key=num)
+        if num(target) > num(VERSION):
+            sys.stderr.write(f"go: downloading go{target}\n")
+            record({"fetch": "go" + target})
     os.makedirs(os.path.join(os.environ["GOMODCACHE"], "cache", "download"), exist_ok=True)
 `
 }
 
 // goVersionProg loads the runner as a module and prints, one line each: the order Go gives its
-// version strings, toolchain_name for a language-only go line, the directives of a go.mod with a
-// comment and a block, and what an unreadable version gives.
+// version strings, toolchain_name for a language-only go line, the directives of go.mod texts
+// (a comment, a require block, indented top-level directives), what each ambiguous text gives
+// (a go or toolchain block, a repeated go line, a go line with extra words, an unclosed block),
+// and what an unreadable version gives.
 const goVersionProg = `
 import importlib.util, sys, tempfile
 from pathlib import Path
@@ -57,21 +80,38 @@ keys = [ms.go_version_key(v) for v in order]
 print(all(a < b for a, b in zip(keys, keys[1:])))
 print(ms.toolchain_name("1.27"), ms.toolchain_name("1.27.4"), ms.toolchain_name("1.27rc1"))
 d = Path(tempfile.mkdtemp()) / "go.mod"
-d.write_text("module x // go 9.9\nrequire (\n\tgo 1.0\n)\n\ngo 1.27.4 // the floor\ntoolchain go1.27.5\n")
-print(sorted(ms.gomod_directives(d).items()))
+def parse(text):
+    d.write_text(text)
+    try:
+        return sorted(ms.gomod_directives(d).items())
+    except ms.Refused:
+        return "refused"
+print(parse("module x // go 9.9\nrequire (\n\tgo 1.0\n\ttoolchain go9.9\n)\n\ngo 1.27.4 // the floor\ntoolchain go1.27.5\n"))
+print(parse("module x\n\n\tgo 1.27.4\n  toolchain go1.27.5\n"))
+print(parse("module x\nrequire example.com/y v1.0.0\n"))
+print([parse(t) for t in ("module x\ngo (\n\t1.27.4\n)\n", "module x\ntoolchain (\n\tgo1.27.5\n)\n",
+                          "module x\ngo 1.27.3\ngo 1.27.4\n", "module x\ngo 1.27.4 extra\n",
+                          "module x\nrequire (\n\texample.com/y v1.0.0\ngo 1.27.4\n")])
 print(ms.go_version_key("1.27.x"), ms.go_version_key("2.0"), ms.go_version_key("1.27.4 "))
 `
 
 func TestGoVersionOrder(t *testing.T) {
 	out, err := exec.Command(python(t), "-I", "-B", "-c", goVersionProg, script(t, "mutate-sandboxed.py")).CombinedOutput()
 	require.NoError(t, err, string(out))
-	assert.Equal(t, "True\ngo1.27.0 go1.27.4 go1.27rc1\n[('go', '1.27.4'), ('toolchain', 'go1.27.5')]\nNone None None\n", string(out))
+	assert.Equal(t, "True\n"+
+		"go1.27.0 go1.27.4 go1.27rc1\n"+
+		"[('go', '1.27.4'), ('toolchain', 'go1.27.5')]\n"+
+		"[('go', '1.27.4'), ('toolchain', 'go1.27.5')]\n"+
+		"[]\n"+
+		"['refused', 'refused', 'refused', 'refused', 'refused']\n"+
+		"None None None\n", string(out))
 }
 
 type goCall struct {
-	Go   string            `json:"go"`
-	Args []string          `json:"args"`
-	Env  map[string]string `json:"env"`
+	Go    string            `json:"go"`
+	Args  []string          `json:"args"`
+	Env   map[string]string `json:"env"`
+	Fetch string            `json:"fetch"`
 }
 
 func goCalls(t *testing.T, log string) []goCall {
@@ -88,17 +128,20 @@ func goCalls(t *testing.T, log string) []goCall {
 }
 
 // TXE-9667: the seed's go is chosen from the copy's go.mod, never from whatever go is first on the
-// host's PATH. A host go older than go.mod's go line seeds with the matching official toolchain
-// already cached in the shared module cache (run in place, GOTOOLCHAIN=local, owned caches), and
-// is refused, naming the version and the path, when that toolchain is absent or is not what its
-// directory says. A host go that satisfies go.mod keeps seeding as before. The red form of the
-// first case is TXE-9666's refusal: "go: go.mod requires go >= 1.27.4 (running go 1.27.3;
-// GOTOOLCHAIN=local)".
+// host's PATH. The host go's version and platform are read from that binary itself under
+// GOTOOLCHAIN=local, so a caller's GOTOOLCHAIN cannot make them describe a different toolchain.
+// A host go older than go.mod's go line seeds with the matching official toolchain already cached
+// in the shared module cache (run in place, owned caches), and is refused, naming the version and
+// the path, when that toolchain is absent or is not what its directory says. Every seed runs with
+// GOTOOLCHAIN=local, whatever the caller set, so no seed switches or fetches a toolchain. The red
+// form of the first case is TXE-9666's refusal: "go: go.mod requires go >= 1.27.4 (running go
+// 1.27.3; GOTOOLCHAIN=local)".
 func TestSeedToolchainFollowsGoMod(t *testing.T) {
 	const goos, goarch = "testos", "testarch"
 	cases := []struct {
 		name     string
 		host     string // the host go's version
+		caller   string // the caller's GOTOOLCHAIN, "" for unset (the go env file's local applies)
 		gomod    string
 		cached   string // the toolchain directory's name, "" for none
 		version  string // what its VERSION file says
@@ -116,8 +159,24 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 			wantOut: []string{"go1.27.4", "go1.27.5", "VERSION"}},
 		{name: "host older: toolchain line chosen", host: "1.27.3", gomod: "go 1.27.4\n\ntoolchain go1.27.5\n",
 			cached: "go1.27.5", version: "go1.27.5", wantCode: 0, wantGo: "go1.27.5"},
+		{name: "host older: indented go line", host: "1.27.3", gomod: "\tgo 1.27.4\n",
+			cached: "go1.27.4", version: "go1.27.4", wantCode: 0, wantGo: "go1.27.4"},
 		{name: "host satisfies go.mod", host: "1.27.4", gomod: "// a comment\ngo 1.27.4\n",
 			wantCode: 0, wantGo: "host"},
+		// Root's review of b9155450, finding 1: the caller's explicit GOTOOLCHAIN made `go env`
+		// report the switched toolchain's GOVERSION, so the PATH binary passed as new enough.
+		{name: "caller explicit GOTOOLCHAIN: host older and toolchain absent", host: "1.27.3", caller: "go1.27.4",
+			gomod: "go 1.27.4\n", wantCode: 2, wantOut: []string{"the host go is go1.27.3", "toolchain@v0.0.1-go1.27.4."}},
+		{name: "caller explicit GOTOOLCHAIN: host older and toolchain cached", host: "1.27.3", caller: "go1.27.4",
+			gomod: "go 1.27.4\n", cached: "go1.27.4", version: "go1.27.4", wantCode: 0, wantGo: "go1.27.4"},
+		// Finding 2: the host branch kept the caller's GOTOOLCHAIN, so auto switched to (and
+		// fetched) a newer toolchain line.
+		{name: "caller auto: host satisfies go line and toolchain line is newer", host: "1.27.4", caller: "auto",
+			gomod: "go 1.27.4\ntoolchain go1.27.5\n", wantCode: 0, wantGo: "host"},
+		{name: "caller auto: host older and toolchain absent", host: "1.27.3", caller: "auto",
+			gomod: "go 1.27.4\n", wantCode: 2, wantOut: []string{"toolchain@v0.0.1-go1.27.4."}},
+		{name: "host older: go block refused", host: "1.27.3", gomod: "go (\n\t1.27.4\n)\n",
+			cached: "go1.27.4", version: "go1.27.4", wantCode: 2, wantOut: []string{"go.mod"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,6 +194,12 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 			require.NoError(t, os.MkdirAll(bin, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "go"), []byte(fakeGoProg(goLog, tc.host, string(env))), 0o755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if tc.caller != "" {
+				t.Setenv("GOTOOLCHAIN", tc.caller)
+			} else {
+				t.Setenv("GOTOOLCHAIN", "") // restored after the test
+				require.NoError(t, os.Unsetenv("GOTOOLCHAIN"))
+			}
 			var tcGo string
 			if tc.cached != "" {
 				dir := filepath.Join(f.modcache, "golang.org", "toolchain@v0.0.1-"+tc.cached+"."+goos+"-"+goarch)
@@ -156,8 +221,13 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 
 			var downloads []goCall
 			for _, c := range goCalls(t, goLog) {
+				assert.Empty(t, c.Fetch, "no seed switches to or fetches a toolchain")
 				if len(c.Args) >= 2 && c.Args[0] == "mod" && c.Args[1] == "download" {
 					downloads = append(downloads, c)
+				}
+				if len(c.Args) >= 2 && c.Args[0] == "env" && c.Go == filepath.Join(bin, "go") &&
+					strings.Contains(strings.Join(c.Args, " "), "GOVERSION") {
+					assert.Equal(t, "local", c.Env["GOTOOLCHAIN"], "the host go's version is read without a switch")
 				}
 			}
 			if tc.wantCode != 0 {
@@ -173,8 +243,8 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 				realGo, err := filepath.EvalSymlinks(tcGo)
 				require.NoError(t, err)
 				assert.Equal(t, realGo, d.Go, "the cached toolchain seeds, in place")
-				assert.Equal(t, "local", d.Env["GOTOOLCHAIN"], "the chosen toolchain never switches again")
 			}
+			assert.Equal(t, "local", d.Env["GOTOOLCHAIN"], "every seed runs the chosen go as itself")
 			realMod, err := filepath.EvalSymlinks(f.modcache)
 			require.NoError(t, err)
 			assert.NotContains(t, d.Env["GOMODCACHE"], realMod, "the seed's module cache stays owned")
