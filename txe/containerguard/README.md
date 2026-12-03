@@ -340,7 +340,31 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
 - `txe/mutate/fixture-demo.py` (836458c6): `review_evidence` is root's scoped exact-byte source review,
   `msg_8aa61a2eb4f7`, and `owner_ack` is the current custodian's (cc3-s975c73) acknowledgment of the same,
   `msg_47e1330eb699`.
-- `txe/mutate/mutate-sandboxed.py` (82465108, the TXE-9667 bytes: 41211769 with the host-side Go module seed's go
+- `txe/mutate/mutate-sandboxed.py` (05f7bd0f, the TXE-9677 bytes: 82465108 with the cached toolchain never run in
+  place: its .ziphash read once, O_NOFOLLOW, as one h1; the toolchain copied into the work directory, every
+  directory opened O_DIRECTORY|O_NOFOLLOW relative to its parent and every file O_NOFOLLOW|O_NONBLOCK, the exact
+  bytes written hashed; the copy run only when its dirhash h1 equals the .ziphash, its files 0500 where go marks them
+  executable and 0400 otherwise, its directories 0500, and removed after the seed whatever the outcome, only while it
+  is the directory this run created (device and inode at creation); refused on a missing or malformed .ziphash, a
+  symlink, special file or newline name, a change during the copy, a seed-toolchain that already exists (kept), a
+  passed bound (files, bytes, depth, each spent per entry as both walks stream each directory; time stops it) or a
+  hash mismatch, the only exemption go's own go.mod copy beside an identical _go.mod; corruption
+  detection under the trusted-host, trusted-cache model, not independent authenticity: the .ziphash is mutable with
+  the tree, so a deliberate coordinated replacement is out of scope, and exec bits are not hashed; the bounds and
+  change checks are cooperative file-I/O checks, not hard real-time guarantees, with no protection against a
+  malicious same-uid process racing the identity checks; no container
+  mount, network or flag changes): `review_evidence` is root's exact-byte review of 05f7bd0f, `msg_a4ac4903e87d`,
+  after root held b46db977 on three findings (removal of a seed-toolchain it did not create, an unbounded check walk
+  and listings, a copy left when the budget check after it stopped the seed), which 05f7bd0f fixes; it approves the
+  boundary only, not a merge, a launcher pin or an activation, and qualifies it as cache-corruption detection on a
+  trusted host. `owner_ack` is the custodian's (cc3) acknowledgment of the same bytes, `msg_9f1982d6cbcb`; it is for
+  the exact-byte boundary re-bind only, not an adoption.
+Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
+attestation, not behavioural acceptance and not adoption or a global pin.
+
+**Historical evidence, kept apart:**
+- `msg_f3b5e0f25e41` (root's exact-byte review of 82465108) and `msg_23b23afbc908` (the custodian's ack, blob
+  65847de5) covered the runner's TXE-9667 bytes (82465108, main before TXE-9677: 41211769 with the host-side Go module seed's go
   chosen from the copy's go.mod (seed_go): the host go, its GOVERSION, GOHOSTOS and GOHOSTARCH read from that binary
   with GOTOOLCHAIN=local, when it satisfies the go line, otherwise the official toolchain module already in the shared
   module cache, executed in place and read-only with the seed's owned caches, refused and never downloaded when it is
@@ -352,10 +376,6 @@ The evidence for each row is bound to that row's exact bytes (TXE-8053):
   only, not a merge, a launcher pin or an activation. `owner_ack` is the custodian's (cc3) acknowledgment of those
   bytes (blob 65847de5), `msg_23b23afbc908`, which supersedes `msg_78b526d8960c`; it is for the exact-byte boundary
   re-bind only, not an adoption.
-Each review accepts the classification and the declared partial guards only. It is not a fixed-argv floor
-attestation, not behavioural acceptance and not adoption or a global pin.
-
-**Historical evidence, kept apart:**
 - `msg_8e57ddce2374` (root's exact-byte review of 41211769, which reviewed the change from c4bb5dd7, diff 390f1929,
   on top of root's delta review of c4bb5dd7, `msg_c18d60c24f66`) and `msg_78b526d8960c` (the custodian's ack,
   superseded, blob 4a7dafeb) covered the runner's TXE-9626 bytes (41211769, main before TXE-9667: c4bb5dd7 with
