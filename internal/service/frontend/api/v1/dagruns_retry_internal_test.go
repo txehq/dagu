@@ -554,11 +554,28 @@ func TestRetryDAGRun_RejectsWaitingDAGAndStepRetry(t *testing.T) {
 }
 
 func TestRetryDAGRun_ResolvesLatestPathDagRunID(t *testing.T) {
-	ctx := context.Background()
-	tmpDir := t.TempDir()
+	// The repository limits "latest" to runs created since local midnight
+	// (LatestStatusToday), so the test pins one clock for the repository and
+	// for every fixture time. On the real clock, a run stamped a minute ago is
+	// yesterday's during the first minute after midnight (TXE-9659).
+	midnight := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+		// wantFound says whether "latest" resolves the run created a
+		// minute before now.
+		wantFound bool
+	}{
+		{name: "Midday", now: midnight.Add(12 * time.Hour), wantFound: true},
+		{name: "RunFromBeforeMidnightIsNotToday", now: midnight.Add(30 * time.Second), wantFound: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmpDir := t.TempDir()
+			now := tc.now
 
-	dagFile := filepath.Join(tmpDir, "distributed-retry-latest.yaml")
-	require.NoError(t, os.WriteFile(dagFile, []byte(`
+			dagFile := filepath.Join(tmpDir, "distributed-retry-latest.yaml")
+			require.NoError(t, os.WriteFile(dagFile, []byte(`
 name: distributed_retry_latest_dag
 worker_selector:
   region: apac
@@ -567,56 +584,71 @@ steps:
     run: echo distributed retry latest
 `), 0o600))
 
-	dag, err := spec.Load(ctx, dagFile)
-	require.NoError(t, err)
+			dag, err := spec.Load(ctx, dagFile)
+			require.NoError(t, err)
 
-	dagRunRepository := testutil.NewFileDAGRunRepository(filepath.Join(tmpDir, "dag-runs"), persis.DAGRunRepositoryOptions{LatestStatusToday: true})
-	attempt, err := dagRunRepository.CreateAttempt(
-		ctx,
-		dag,
-		time.Now().Add(-time.Minute),
-		"latest-run",
-		persis.DAGRunCreateAttemptOptions{},
-	)
-	require.NoError(t, err)
+			dagRunRepository := testutil.NewFileDAGRunRepository(filepath.Join(tmpDir, "dag-runs"), persis.DAGRunRepositoryOptions{
+				LatestStatusToday: true,
+				Location:          time.UTC,
+				Now:               func() time.Time { return now },
+			})
+			attempt, err := dagRunRepository.CreateAttempt(
+				ctx,
+				dag,
+				now.Add(-time.Minute),
+				"latest-run",
+				persis.DAGRunCreateAttemptOptions{},
+			)
+			require.NoError(t, err)
 
-	status := ir.NewStatusBuilder(dag).Create(
-		"latest-run",
-		ir.Failed,
-		0,
-		time.Now().Add(-time.Minute),
-		ir.WithAttemptID(attempt.ID()),
-		ir.WithFinishedAt(time.Now().Add(-30*time.Second)),
-		ir.WithError("step failed"),
-	)
-	require.NoError(t, attempt.Open(ctx))
-	require.NoError(t, attempt.Write(ctx, status))
-	require.NoError(t, attempt.Close(ctx))
+			status := ir.NewStatusBuilder(dag).Create(
+				"latest-run",
+				ir.Failed,
+				0,
+				now.Add(-time.Minute),
+				ir.WithAttemptID(attempt.ID()),
+				ir.WithFinishedAt(now.Add(-30*time.Second)),
+				ir.WithError("step failed"),
+			)
+			require.NoError(t, attempt.Open(ctx))
+			require.NoError(t, attempt.Write(ctx, status))
+			require.NoError(t, attempt.Close(ctx))
 
-	coordinatorCli := &retryCoordinatorRecorder{}
-	api := &API{
-		dagRunRepository: dagRunRepository,
-		config: &config.Config{
-			Server: config.Server{
-				Permissions: map[config.Permission]bool{
-					config.PermissionRunDAGs: true,
+			coordinatorCli := &retryCoordinatorRecorder{}
+			api := &API{
+				dagRunRepository: dagRunRepository,
+				config: &config.Config{
+					Server: config.Server{
+						Permissions: map[config.Permission]bool{
+							config.PermissionRunDAGs: true,
+						},
+					},
 				},
-			},
-		},
-		coordinatorCli:  coordinatorCli,
-		defaultExecMode: config.ExecutionModeLocal,
+				coordinatorCli:  coordinatorCli,
+				defaultExecMode: config.ExecutionModeLocal,
+			}
+
+			resp, err := api.RetryDAGRun(ctx, openapiv1.RetryDAGRunRequestObject{
+				Name:     dag.Name,
+				DagRunId: "latest",
+			})
+			if !tc.wantFound {
+				require.Nil(t, resp)
+				var apiErr *Error
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, http.StatusNotFound, apiErr.HTTPStatus)
+				require.Equal(t, openapiv1.ErrorCodeNotFound, apiErr.Code)
+				require.Empty(t, coordinatorCli.dispatched)
+				return
+			}
+			require.NoError(t, err)
+			_, ok := resp.(openapiv1.RetryDAGRun200JSONResponse)
+			require.True(t, ok)
+
+			require.Len(t, coordinatorCli.dispatched, 1)
+			require.Equal(t, "latest-run", coordinatorCli.dispatched[0].DAGRunID)
+		})
 	}
-
-	resp, err := api.RetryDAGRun(ctx, openapiv1.RetryDAGRunRequestObject{
-		Name:     dag.Name,
-		DagRunId: "latest",
-	})
-	require.NoError(t, err)
-	_, ok := resp.(openapiv1.RetryDAGRun200JSONResponse)
-	require.True(t, ok)
-
-	require.Len(t, coordinatorCli.dispatched, 1)
-	require.Equal(t, "latest-run", coordinatorCli.dispatched[0].DAGRunID)
 }
 
 func TestRetryDAGRun_TargetsPersistedChildStepFromRoot(t *testing.T) {
