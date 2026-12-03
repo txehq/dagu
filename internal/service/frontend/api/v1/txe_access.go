@@ -6,6 +6,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 
 	api "github.com/dagucloud/dagu/v2/api/v1"
@@ -30,7 +31,7 @@ func (a *API) txeAccessCaller(ctx context.Context) (txeauth.Caller, authz.Scope,
 	caller := txeauth.Classify(ctx)
 	scope, err := a.txeAuth.Scope(ctx, caller)
 	if err != nil {
-		return caller, authz.Scope{}, errTxeAuthzUnavailable
+		return caller, authz.Scope{}, txeAuthzUnavailable(ctx, "caller scope", err)
 	}
 	return caller, scope, nil
 }
@@ -49,13 +50,13 @@ func (a *API) txeRequirePlatformAdmin(ctx context.Context) (authz.Scope, error) 
 
 // txeAuthzError maps a refusal of the owner store to the API's errors. A
 // store that cannot be read is unavailable, never an answer.
-func txeAuthzError(err error) error {
+func txeAuthzError(ctx context.Context, err error) error {
 	e, ok := errors.AsType[*authz.Error](err)
 	if !ok {
 		if _, isAPI := errors.AsType[*Error](err); isAPI {
 			return err
 		}
-		return errTxeAuthzUnavailable
+		return txeAuthzUnavailable(ctx, "owner store", err)
 	}
 	out := &Error{HTTPStatus: http.StatusConflict, Code: api.ErrorCodeConflict, Message: e.Message,
 		Details: map[string]any{"code": string(e.Code)}}
@@ -90,7 +91,7 @@ func (a *API) RequestTxeBinding(ctx context.Context, _ api.RequestTxeBindingRequ
 	}
 	request, err := a.txeAuth.Store().RequestBinding(ctx, caller.Principal, authz.Shown{Username: caller.Username})
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeConvert[api.TxeBindingRequest](request)
 	return api.RequestTxeBinding201JSONResponse(out), err
@@ -103,7 +104,7 @@ func (a *API) ListTxeBindingRequests(ctx context.Context, _ api.ListTxeBindingRe
 	}
 	requests, err := a.txeAuth.Store().PendingRequests(ctx)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeConvert[[]api.TxeBindingRequest](requests)
 	if out == nil {
@@ -124,7 +125,7 @@ func (a *API) ApproveTxeBinding(ctx context.Context, req api.ApproveTxeBindingRe
 	}
 	b, err := a.txeAuth.Store().ApproveBindingRequest(ctx, admin, authn.Identity{Issuer: body.Issuer, Subject: body.Subject}, req.OwnerId, body.RequestGeneration)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeBindingOut(b)
 	return api.ApproveTxeBinding200JSONResponse(out), err
@@ -142,7 +143,7 @@ func (a *API) ListTxeOwnerBindings(ctx context.Context, req api.ListTxeOwnerBind
 	}
 	bindings, err := a.txeAuth.Store().Bindings(ctx, req.OwnerId)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out := make([]api.TxeBinding, 0, len(bindings))
 	for _, b := range bindings {
@@ -167,7 +168,7 @@ func (a *API) RevokeTxeBinding(ctx context.Context, req api.RevokeTxeBindingRequ
 	}
 	bindings, err := a.txeAuth.Store().Bindings(ctx, req.OwnerId)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	for _, b := range bindings {
 		if authz.BindingID(b.Identity()) != req.BindingId {
@@ -175,7 +176,7 @@ func (a *API) RevokeTxeBinding(ctx context.Context, req api.RevokeTxeBindingRequ
 		}
 		revoked, err := a.txeAuth.Store().RevokeBinding(ctx, admin, b.Identity(), body.Reason)
 		if err != nil {
-			return nil, txeAuthzError(err)
+			return nil, txeAuthzError(ctx, err)
 		}
 		out, err := txeBindingOut(revoked)
 		return api.RevokeTxeBinding200JSONResponse(out), err
@@ -205,11 +206,11 @@ func (a *API) ListTxeShares(ctx context.Context, _ api.ListTxeSharesRequestObjec
 	}
 	granted, err := a.txeAuth.Store().Shares(ctx, owner)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	received, err := a.txeAuth.Store().SharesReceived(ctx, owner)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	for _, list := range []struct {
 		in  []*authz.Share
@@ -249,7 +250,7 @@ func (a *API) GrantTxeShare(ctx context.Context, req api.GrantTxeShareRequestObj
 		Permissions:    permissions,
 	})
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := a.txeShareOut(ctx, share)
 	return api.GrantTxeShare201JSONResponse(out), err
@@ -273,7 +274,7 @@ func (a *API) RevokeTxeShare(ctx context.Context, req api.RevokeTxeShareRequestO
 	}
 	shares, err := a.txeAuth.Store().Shares(ctx, scope.OwnerID())
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	for _, sh := range shares {
 		if authz.ShareID(sh) != req.ShareId {
@@ -281,7 +282,7 @@ func (a *API) RevokeTxeShare(ctx context.Context, req api.RevokeTxeShareRequestO
 		}
 		revoked, err := a.txeAuth.Store().RevokeShare(ctx, scope, sh.Resource, sh.GranteeOwnerID, body.Reason)
 		if err != nil {
-			return nil, txeAuthzError(err)
+			return nil, txeAuthzError(ctx, err)
 		}
 		out, err := a.txeShareOut(ctx, revoked)
 		return api.RevokeTxeShare200JSONResponse(out), err
@@ -313,7 +314,7 @@ func (a *API) ApplyTxeEnrolment(ctx context.Context, req api.ApplyTxeEnrolmentRe
 	}
 	application, err := a.txeAuth.Store().ApplyForEnrolment(ctx, caller.Principal, req.MachineId)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeConvert[api.TxeEnrolmentApplication](application)
 	return api.ApplyTxeEnrolment200JSONResponse(out), err
@@ -334,7 +335,7 @@ func (a *API) txeOwnsMachine(ctx context.Context, scope authz.Scope, machineID s
 		return false, nil
 	}
 	if err != nil {
-		return false, errTxeAuthzUnavailable
+		return false, txeAuthzUnavailable(ctx, "machine owner", err, slog.String("machine", machineID))
 	}
 	return owner == scope.OwnerID(), nil
 }
@@ -354,7 +355,7 @@ func (a *API) ListTxeEnrolmentApplications(ctx context.Context, req api.ListTxeE
 	}
 	applications, err := a.txeAuth.Store().EnrolmentApplications(ctx, req.MachineId)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeConvert[[]api.TxeEnrolmentApplication](applications)
 	if out == nil {
@@ -379,7 +380,7 @@ func (a *API) EnrolTxeMachine(ctx context.Context, req api.EnrolTxeMachineReques
 	enrolment, err := a.txeAuth.Store().EnrolFromApplication(ctx, scope, req.MachineId, authn.Class(body.Class), body.ClientId,
 		authn.Identity{Issuer: body.Issuer, Subject: body.Subject})
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeEnrolmentOut(enrolment)
 	return api.EnrolTxeMachine200JSONResponse(out), err
@@ -401,7 +402,7 @@ func (a *API) ListTxeEnrolments(ctx context.Context, req api.ListTxeEnrolmentsRe
 		if err != nil {
 			// A registry that cannot be read is an outage, not a missing
 			// machine.
-			return nil, errTxeAuthzUnavailable
+			return nil, txeAuthzUnavailable(ctx, "machine owner", err, slog.String("machine", req.MachineId))
 		}
 		owner = o
 	} else {
@@ -414,7 +415,7 @@ func (a *API) ListTxeEnrolments(ctx context.Context, req api.ListTxeEnrolmentsRe
 	}
 	enrolments, err := a.txeAuth.Store().Enrolments(ctx, owner)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out := []api.TxeEnrolment{}
 	for _, e := range enrolments {
@@ -445,7 +446,7 @@ func (a *API) RevokeTxeEnrolment(ctx context.Context, req api.RevokeTxeEnrolment
 	}
 	enrolment, err := a.txeAuth.Store().RevokeEnrolment(ctx, scope, req.MachineId, authn.Class(req.Class), body.Reason)
 	if err != nil {
-		return nil, txeAuthzError(err)
+		return nil, txeAuthzError(ctx, err)
 	}
 	out, err := txeEnrolmentOut(enrolment)
 	return api.RevokeTxeEnrolment200JSONResponse(out), err

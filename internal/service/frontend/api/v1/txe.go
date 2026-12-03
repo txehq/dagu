@@ -553,7 +553,7 @@ func (a *API) ListTxeMachines(ctx context.Context, _ api.ListTxeMachinesRequestO
 	caller := txeauth.Classify(ctx)
 	scope, err := a.txeAuth.Scope(ctx, caller)
 	if err != nil {
-		return nil, errTxeAuthzUnavailable
+		return nil, txeAuthzUnavailable(ctx, "caller scope", err)
 	}
 	all, err := s.ListMachines(ctx, "")
 	if err != nil {
@@ -596,11 +596,11 @@ func (a *API) ListTxeMachines(ctx context.Context, _ api.ListTxeMachinesRequestO
 		case approver:
 			applications, err := a.txeAuth.Store().EnrolmentApplications(ctx, m.MachineID)
 			if err != nil {
-				return nil, txeAuthzError(err)
+				return nil, txeAuthzError(ctx, err)
 			}
 			enrolments, err := enrolledBy()
 			if err != nil {
-				return nil, txeAuthzError(err)
+				return nil, txeAuthzError(ctx, err)
 			}
 			pending := 0
 			for _, application := range applications {

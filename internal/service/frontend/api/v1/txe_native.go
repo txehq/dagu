@@ -5,11 +5,13 @@ package api
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strings"
 
 	api "github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/auth"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/txe/authz"
@@ -139,7 +141,7 @@ func (a *API) txeNativeCheck(ctx context.Context, dagName string, permission aut
 		// A caller held to its owner is always decided in enforce; it is
 		// named here as well so a lookup failure can never let it through.
 		if c.ownerOnly() || c.mode == authz.ModeEnforce {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "DAG owner", err, tag.DAG(dagName))
 		}
 		return nil
 	}
@@ -305,7 +307,7 @@ func (a *API) txeRunIdentityCheck(ctx context.Context, status *ir.DAGRunStatus, 
 		attempt, err := a.dagRunRepository.FindAttempt(ctx, self)
 		if err != nil {
 			if strict {
-				return errTxeAuthzUnavailable
+				return txeAuthzUnavailable(ctx, "run attempt", err, tag.DAG(self.Name), tag.RunID(self.ID))
 			}
 			return nil
 		}
@@ -317,7 +319,7 @@ func (a *API) txeRunIdentityCheck(ctx context.Context, status *ir.DAGRunStatus, 
 	attempt, err := a.dagRunRepository.FindSubAttempt(ctx, root, status.DAGRunID)
 	if err != nil {
 		if strict {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "sub-run attempt", err, tag.DAG(status.Name), tag.RunID(status.DAGRunID), slog.String("root", root.String()))
 		}
 		return nil
 	}
@@ -362,11 +364,11 @@ func (a *API) txeRetryPathCheck(ctx context.Context, root ir.DAGRunRef, path dag
 	for _, hop := range path.Hops {
 		attempt, err := a.dagRunRepository.FindSubAttempt(ctx, root, hop.RunID)
 		if err != nil {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "retry path attempt", err, tag.RunID(hop.RunID), slog.String("root", root.String()))
 		}
 		status, err := attempt.ReadStatus(ctx)
 		if err != nil || status == nil {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "retry path status", err, tag.RunID(hop.RunID), slog.String("root", root.String()))
 		}
 		if err := a.txeRunOwnerCheck(ctx, status, authz.PermissionExecute); err != nil {
 			return err
