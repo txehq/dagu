@@ -3202,6 +3202,60 @@ func TestRunner_StepPreconditionInterrupted(t *testing.T) {
 	})
 }
 
+// A step precondition check that fails with an error fails that step, as a
+// failing command does: Spec 023 makes it "a step failure for DAG-run status
+// calculation". The run is not canceled. A step already running in parallel
+// stays Running and runs to its own end, its dependent still runs, the failed
+// step's dependent is blocked as after any failed dependency, and the run ends
+// Failed with the failure handler, not Aborted with the abort handler.
+func TestRunner_StepPreconditionErrorIsAStepFailure(t *testing.T) {
+	r := setupRunner(t, withOnAbort(successStep("onAbort")), withOnFailure(successStep("onFailure")))
+	held := newGate(t)
+
+	// waitHeld ends only once held's command has started, so bad's
+	// precondition is checked while held's command is held open.
+	plan := r.newPlan(t,
+		newStep("held", withCommand(held.command())),
+		successStep("afterHeld", "held"),
+		newStep("waitHeld", withCommand(gatedCommand(filepath.Join(t.TempDir(), "started"), held.started))),
+		newStep("bad",
+			withDepends("waitHeld"),
+			withPrecondition(&ir.Condition{Condition: "not-a-number", Expected: "num:>=0.8"}),
+			withCommand("exit 0"),
+		),
+		successStep("afterBad", "bad"),
+	)
+
+	// held is read once bad has failed, while its command is still held open,
+	// and only then released.
+	var heldWhileOpen ir.NodeStatus
+	badFailed := func() error {
+		return waitUntil(plan.Plan, "step bad failed", func() bool {
+			return plan.GetNodeByName("bad").State().Status == ir.NodeFailed
+		})
+	}
+	released := actWhen(badFailed, func() {
+		heldWhileOpen = plan.GetNodeByName("held").State().Status
+		_ = held.open()
+	})
+
+	result := plan.assertRun(t, ir.Failed)
+	require.NoError(t, <-released)
+	require.ErrorContains(t, result.Error, "is not a number")
+
+	assert.Equal(t, ir.NodeRunning.String(), heldWhileOpen.String(),
+		"a step running when another step's precondition failed must stay running")
+	result.assertNodeStatus(t, "held", ir.NodeSucceeded)
+	assert.Equal(t, 1, result.nodeByName(t, "held").State().DoneCount)
+	result.assertNodeStatus(t, "afterHeld", ir.NodeSucceeded)
+	result.assertNodeStatus(t, "waitHeld", ir.NodeSucceeded)
+	result.assertNodeStatus(t, "bad", ir.NodeFailed)
+	result.assertNodeStatus(t, "afterBad", ir.NodeAborted)
+	require.ErrorIs(t, result.nodeByName(t, "afterBad").State().Error, runtime.ErrUpstreamFailed)
+	result.assertNodeStatus(t, "onFailure", ir.NodeSucceeded)
+	result.assertNodeStatus(t, "onAbort", ir.NodeNotStarted)
+}
+
 func TestRunner_MultipleHandlerExecution(t *testing.T) {
 	recordHandler := func(name string) ir.Step {
 		return newStep(name, withScript(fmt.Sprintf(`echo "Handler %s executed"`, name)))

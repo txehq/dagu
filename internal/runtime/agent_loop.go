@@ -565,7 +565,7 @@ func (r *Runner) executeAgentAction(ctx context.Context, plan *Plan, node *Node,
 	defer r.recoverNodePanic(ctx, node, progressCh)
 
 	if node.Step().HumanTask != nil {
-		r.runHumanTask(ctx, plan, node, progressCh)
+		r.runHumanTask(ctx, node, progressCh)
 		return
 	}
 
