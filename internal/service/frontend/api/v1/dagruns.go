@@ -3643,7 +3643,7 @@ func (a *API) DequeueDAGRun(ctx context.Context, request api.DequeueDAGRunReques
 			return nil, err
 		}
 	} else if a.txeAuth != nil && (a.txeOwnerOnly(ctx) || a.txeAuth.Mode() == authz.ModeEnforce) {
-		return nil, errTxeAuthzUnavailable
+		return nil, txeAuthzUnavailable(ctx, "run attempt", findErr, tag.DAG(dagRun.Name), tag.RunID(dagRun.ID))
 	}
 	queueName, err := a.queueNameForDAGRun(ctx, dagRun)
 	if err != nil {

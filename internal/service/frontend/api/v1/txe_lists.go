@@ -154,11 +154,11 @@ func (a *API) txeOwnerVisibleDAGNames(ctx context.Context) (map[string]bool, err
 	}
 	jobs, err := s.ListJobs(ctx, registry.JobFilter{})
 	if err != nil {
-		return nil, errTxeAuthzUnavailable
+		return nil, txeAuthzUnavailable(ctx, "job list", err)
 	}
 	machines, err := s.ListMachines(ctx, "")
 	if err != nil {
-		return nil, errTxeAuthzUnavailable
+		return nil, txeAuthzUnavailable(ctx, "machine list", err)
 	}
 	candidates := make([]string, 0, len(jobs)+3*len(machines))
 	for _, job := range jobs {

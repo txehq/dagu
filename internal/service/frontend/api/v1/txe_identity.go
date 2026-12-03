@@ -183,7 +183,7 @@ func (a *API) GetTxeIdentity(ctx context.Context, _ api.GetTxeIdentityRequestObj
 	caller := txeauth.Classify(ctx)
 	scope, err := a.txeAuth.Scope(ctx, caller)
 	if err != nil {
-		return nil, errTxeAuthzUnavailable
+		return nil, txeAuthzUnavailable(ctx, "caller scope", err)
 	}
 
 	out := api.TxeIdentity{
@@ -207,7 +207,7 @@ func (a *API) GetTxeIdentity(ctx context.Context, _ api.GetTxeIdentityRequestObj
 	if owner := scope.OwnerID(); owner != "" {
 		name, err := a.txeAuth.Registry().OwnerDisplayName(ctx, owner)
 		if err != nil {
-			return nil, errTxeAuthzUnavailable
+			return nil, txeAuthzUnavailable(ctx, "owner display name", err)
 		}
 		out.State = api.TxeIdentityStateBound
 		out.Owners = append(out.Owners, api.TxeIdentityOwner{OwnerId: owner, DisplayName: name})
@@ -222,7 +222,7 @@ func (a *API) GetTxeIdentity(ctx context.Context, _ api.GetTxeIdentityRequestObj
 	if waiting {
 		req, err := a.txeAuth.Store().PendingRequest(ctx, caller.Principal.Identity)
 		if err != nil {
-			return nil, errTxeAuthzUnavailable
+			return nil, txeAuthzUnavailable(ctx, "pending binding request", err)
 		}
 		if req != nil {
 			out.State = api.TxeIdentityStatePending

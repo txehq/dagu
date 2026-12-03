@@ -101,7 +101,7 @@ func (a *API) txeResolve(ctx context.Context) (txeCall, error) {
 	}
 	if err != nil {
 		if c.mode == authz.ModeEnforce {
-			return c, errTxeAuthzUnavailable
+			return c, txeAuthzUnavailable(ctx, "caller scope", err)
 		}
 		c.failed = true
 		a.txeLogDecision(ctx, c, "", authz.Resource{}, authz.Decision{Mode: c.mode, Evaluated: true, WouldDeny: true, Reason: authz.ReasonEvaluationFailed})
@@ -127,7 +127,7 @@ func (a *API) txeDecide(ctx context.Context, c txeCall, permission authz.Permiss
 		a.txeLogDecision(ctx, c, permission, res, d)
 	}
 	if err != nil && c.mode == authz.ModeEnforce {
-		return false, errTxeAuthzUnavailable
+		return false, txeAuthzUnavailable(ctx, "owner decision", err, slog.String("permission", string(permission)))
 	}
 	return d.Allowed, nil
 }
@@ -190,7 +190,7 @@ func (a *API) txeAuthorizeJobFor(ctx context.Context, c txeCall, jobID string, p
 			return txeJobNotFound(jobID)
 		}
 		if c.mode == authz.ModeEnforce {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "job record", err, slog.String("job", jobID))
 		}
 		return nil
 	}
@@ -321,7 +321,7 @@ func (a *API) txeAuthorizeRecordWith(ctx context.Context, permission authz.Permi
 			return false, nil
 		}
 		if c.mode == authz.ModeEnforce {
-			return false, errTxeAuthzUnavailable
+			return false, txeAuthzUnavailable(ctx, "record lookup", err)
 		}
 		return true, nil
 	}

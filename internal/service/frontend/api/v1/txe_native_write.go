@@ -5,14 +5,16 @@ package api
 
 import (
 	"context"
-	"github.com/dagucloud/dagu/v2/internal/dispatch"
-	"github.com/dagucloud/dagu/v2/internal/ir"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
 
 	api "github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
+	"github.com/dagucloud/dagu/v2/internal/dispatch"
+	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/txe/authz"
 	"github.com/dagucloud/dagu/v2/internal/txe/placement"
@@ -255,7 +257,7 @@ func (a *API) txeNativeWriteName(ctx context.Context, c txeCall, name string) er
 				return a.txeNativeWriteRefused(ctx, c, name)
 			}
 			if c.ownerOnly() || c.mode == authz.ModeEnforce {
-				return errTxeAuthzUnavailable
+				return txeAuthzUnavailable(ctx, "machine record", err, slog.String("machine", machine))
 			}
 			return nil
 		}
@@ -285,7 +287,7 @@ func (a *API) txeNativeWriteName(ctx context.Context, c txeCall, name string) er
 func (a *API) txeNativeWriteRefused(ctx context.Context, c txeCall, name string) error {
 	res, owned, err := a.txeNativeResource(ctx, name)
 	if err != nil && (c.ownerOnly() || c.mode == authz.ModeEnforce) {
-		return errTxeAuthzUnavailable
+		return txeAuthzUnavailable(ctx, "DAG owner", err, tag.DAG(name))
 	}
 	if !owned {
 		res = authz.Resource{}

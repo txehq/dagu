@@ -6,13 +6,15 @@ package api
 import (
 	"context"
 	"errors"
-	"github.com/dagucloud/dagu/v2/internal/intake"
-	"github.com/dagucloud/dagu/v2/internal/txe/txeauth"
+	"log/slog"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/intake"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/txe/authz"
+	"github.com/dagucloud/dagu/v2/internal/txe/txeauth"
 )
 
 // Owner decisions on the native routes S4 and S4b left to the hub's roles
@@ -55,7 +57,7 @@ func (a *API) txeDAGFileRoute(ctx context.Context, fileName string, permission a
 		return nil
 	case err != nil || dag == nil:
 		if a.txeOwnerOnly(ctx) || a.txeAuth.Mode() == authz.ModeEnforce {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "DAG metadata", err, tag.DAG(fileName))
 		}
 		return nil
 	}
@@ -89,7 +91,7 @@ func (a *API) txeWebhookTrigger(ctx context.Context, dag *ir.DAG) (intake.Unboun
 	})
 	switch {
 	case errors.Is(err, txeauth.ErrUnboundOwnerUnknown):
-		return intake.UnboundTrigger{}, errTxeAuthzUnavailable
+		return intake.UnboundTrigger{}, txeAuthzUnavailable(ctx, "webhook DAG owner", err, tag.DAG(dag.Name))
 	case errors.Is(err, txeauth.ErrUnboundOwnerDAG):
 		return intake.UnboundTrigger{}, errTxeNativeNotFound
 	case err != nil:
@@ -149,7 +151,7 @@ func (a *API) txeRunRoute(ctx context.Context, runName string, attempt dagrun.At
 		// shown to be no owner's, so where owners are decided it is not
 		// taken for one.
 		if a.txeOwnerOnly(ctx) || a.txeAuth.Mode() == authz.ModeEnforce {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, "run DAG", err, tag.DAG(runName), slog.String("attempt", attempt.ID()))
 		}
 		return nil
 	}
@@ -171,16 +173,17 @@ func (a *API) txeSubRunPathRoute(ctx context.Context, root ir.DAGRunRef, status 
 		return nil
 	}
 	strict := a.txeOwnerOnly(ctx) || a.txeAuth.Mode() == authz.ModeEnforce
-	unreadable := func() error {
+	unreadable := func(check string, err error, run ir.DAGRunRef) error {
 		if strict {
-			return errTxeAuthzUnavailable
+			return txeAuthzUnavailable(ctx, check, err, tag.DAG(run.Name), tag.RunID(run.ID),
+				slog.String("root", root.String()))
 		}
 		return nil
 	}
 	rootAttempt, err := a.dagRunRepository.FindAttempt(ctx, root)
 	if err != nil {
 		if strict {
-			return errTxeAuthzUnavailable
+			return unreadable("root run attempt", err, root)
 		}
 		rootAttempt = nil
 	}
@@ -190,18 +193,18 @@ func (a *API) txeSubRunPathRoute(ctx context.Context, root ir.DAGRunRef, status 
 	parent := status.Parent
 	for depth := 0; !parent.Zero() && parent.ID != root.ID; depth++ {
 		if depth == txeRunPathMaxDepth {
-			return unreadable()
+			return unreadable("sub-run path deeper than its bound", nil, parent)
 		}
 		attempt, err := a.dagRunRepository.FindSubAttempt(ctx, root, parent.ID)
 		if err != nil {
-			return unreadable()
+			return unreadable("sub-run path attempt", err, parent)
 		}
 		if err := a.txeRunRoute(ctx, parent.Name, attempt, permission); err != nil {
 			return err
 		}
 		next, err := attempt.ReadStatus(ctx)
 		if err != nil || next == nil {
-			return unreadable()
+			return unreadable("sub-run path status", err, parent)
 		}
 		parent = next.Parent
 	}
