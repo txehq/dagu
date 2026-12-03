@@ -227,3 +227,221 @@ func lastName(expr ast.Expr) string {
 	}
 	return ""
 }
+
+// selectWindowAllowed names the select windows TestSelectHasNoWindow lets
+// stay, keyed by "file function", with how many selects in that function
+// carry one and why. The count must match exactly: a new window in an allowed
+// function fails, and so does an entry whose windows are gone, so that the
+// entry is deleted with them.
+var selectWindowAllowed = map[string]struct {
+	count  int
+	reason string
+}{
+	"runner_internal_test.go TestReportWaitsForAck":     {1, "asserts that report has NOT returned before the ack. A starved runner can only make this pass weakly, never fail it, and absence cannot be shown without time"},
+	"runner_helper_test.go waitForNodeStatus":           {1, "deadline poll with about 20 callers; each needs its own analysis (TXE-9684)"},
+	"runner_helper_test.go waitForNodeDoneCountAtLeast": {1, "deadline poll; TXE-9684"},
+	"runner_helper_test.go waitForNodeRepeatScheduled":  {1, "deadline poll; TXE-9684"},
+	"runner_helper_test.go waitForFile":                 {1, "deadline poll; TXE-9684"},
+	"runner_helper_test.go waitForHandlerNodeStatus":    {1, "deadline poll; TXE-9684"},
+	"runner_test.go TestRunner":                         {1, "inline deadline poll for the first retry; TXE-9684"},
+}
+
+// TestSelectHasNoWindow refuses a select in this package's tests that waits
+// on a wall-clock window: a case that receives from time.After or time.Tick,
+// or from a variable assigned one (TXE-9674). TestRunWaitHasNoWindow covers
+// the Runner.Run case; this check covers every other wait.
+//
+// A window after a synchronization point asserts a latency the code does not
+// promise, and a starved CI runner breaks it (TXE-9670). Wait without one:
+// receive plainly and let go test -timeout catch a hang, with every
+// goroutine's stack. Where the value is already sent when a synchronous call
+// returns, check it at once with a non-blocking receive or len.
+//
+// The check reads source, so it has limits. It reads only this directory's
+// *_test.go files, not its subpackages. A variable counts only when it is
+// assigned in the same top-level function. It does not see time.NewTimer,
+// time.NewTicker, a channel passed to another function, or require.Eventually.
+func TestSelectHasNoWindow(t *testing.T) {
+	files, err := filepath.Glob("*_test.go")
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+
+	fset := token.NewFileSet()
+	perFunc := map[string][]string{}
+	for _, name := range files {
+		src, err := os.ReadFile(name)
+		require.NoError(t, err)
+		file, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		for _, w := range selectWindows(fset, file) {
+			perFunc[w.key] = append(perFunc[w.key], w.site)
+		}
+	}
+
+	var found []string
+	for key, sites := range perFunc {
+		if allowed, ok := selectWindowAllowed[key]; ok && allowed.count == len(sites) {
+			continue
+		}
+		found = append(found, sites...)
+	}
+	for key, allowed := range selectWindowAllowed {
+		if _, ok := perFunc[key]; !ok {
+			found = append(found, "stale allowlist entry "+key+" ("+allowed.reason+")")
+		}
+	}
+	sort.Strings(found)
+	assert.Empty(t, found, "a time.After or time.Tick window in a select; wait without one (TXE-9674), or allowlist it with a reason")
+}
+
+// TestSelectWindowsFindsTheShapes keeps the check honest: it must find each
+// window shape and pass the waits that replace them.
+func TestSelectWindowsFindsTheShapes(t *testing.T) {
+	const src = `package p
+
+func direct(t *testing.T) {
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("not ready")
+	}
+}
+
+func tick(t *testing.T) {
+	select {
+	case v := <-values:
+		_ = v
+	case <-time.Tick(time.Second):
+	}
+}
+
+func deadlineVar(t *testing.T) {
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case <-deadline:
+			return
+		default:
+		}
+	}
+}
+
+func inClosure(t *testing.T) {
+	go func() {
+		select {
+		case <-ready:
+		case <-time.After(time.Second):
+		}
+	}()
+}
+
+func plainReceive(t *testing.T) {
+	<-ready
+}
+
+func nonBlocking(t *testing.T) {
+	select {
+	case <-ready:
+	default:
+		t.Fatal("not sent yet")
+	}
+}
+
+func sends(t *testing.T) {
+	select {
+	case out <- 1:
+	case <-ready:
+	}
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "fixture_test.go", src, parser.SkipObjectResolution)
+	require.NoError(t, err)
+	var got []string
+	for _, w := range selectWindows(fset, file) {
+		got = append(got, w.key+" @ "+w.site)
+	}
+	assert.Equal(t, []string{
+		"fixture_test.go direct @ fixture_test.go:4 direct",
+		"fixture_test.go tick @ fixture_test.go:12 tick",
+		"fixture_test.go deadlineVar @ fixture_test.go:22 deadlineVar",
+		"fixture_test.go inClosure @ fixture_test.go:32 inClosure",
+	}, got)
+}
+
+type selectWindow struct {
+	key  string // "file function", the allowlist key
+	site string // "file:line function", the line of the select
+}
+
+// selectWindows returns each select in file with a case that receives from
+// time.After or time.Tick, or from a variable the same top-level function
+// assigns one to.
+func selectWindows(fset *token.FileSet, file *ast.File) []selectWindow {
+	var found []selectWindow
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		timerVars := timeWindowVars(fn.Body)
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectStmt)
+			if !ok {
+				return true
+			}
+			for _, stmt := range sel.Body.List {
+				clause, ok := stmt.(*ast.CommClause)
+				if !ok || clause.Comm == nil {
+					continue
+				}
+				recv := receivedFrom(clause.Comm)
+				if recv == nil {
+					continue
+				}
+				id, isIdent := recv.(*ast.Ident)
+				if isTimeWindow(recv) || (isIdent && timerVars[id.Name]) {
+					pos := fset.Position(sel.Pos())
+					name := filepath.ToSlash(pos.Filename)
+					found = append(found, selectWindow{
+						key:  name + " " + fn.Name.Name,
+						site: name + ":" + strconv.Itoa(pos.Line) + " " + fn.Name.Name,
+					})
+					break
+				}
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// timeWindowVars returns the names body assigns a time.After or time.Tick
+// call to, with := , = or var.
+func timeWindowVars(body *ast.BlockStmt) map[string]bool {
+	vars := map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch s := n.(type) {
+		case *ast.AssignStmt:
+			if len(s.Lhs) != len(s.Rhs) {
+				return true
+			}
+			for i, rhs := range s.Rhs {
+				if id, ok := s.Lhs[i].(*ast.Ident); ok && isTimeWindow(rhs) {
+					vars[id.Name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			if len(s.Names) != len(s.Values) {
+				return true
+			}
+			for i, v := range s.Values {
+				if isTimeWindow(v) {
+					vars[s.Names[i].Name] = true
+				}
+			}
+		}
+		return true
+	})
+	return vars
+}
