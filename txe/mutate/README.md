@@ -68,8 +68,8 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   with `GOTOOLCHAIN=local`, so a caller's `GOTOOLCHAIN` (an explicit release, `auto`, `path`) cannot
   make the answer describe a toolchain it would switch to. When it satisfies the `go` line, it seeds.
   Otherwise the seed runs the official toolchain module
-  `<shared GOMODCACHE>/golang.org/toolchain@v0.0.1-<name>.<GOHOSTOS>-<GOHOSTARCH>/bin/go` in place,
-  with the same owned caches. `<name>` is the `toolchain` line when it is at least the `go` line,
+  `<shared GOMODCACHE>/golang.org/toolchain@v0.0.1-<name>.<GOHOSTOS>-<GOHOSTARCH>`, never in place:
+  it runs an owned copy of it, with the same owned caches (TXE-9677, below). `<name>` is the `toolchain` line when it is at least the `go` line,
   else `go<go line>` (`go1.N.0` for a bare `1.N`). One that is absent, a link, not executable, or
   whose `VERSION` is not `<name>` is refused with exit 2, the version and path named; cache it once
   with `GOTOOLCHAIN=<name> go version`. Every seed, the host's go included, runs with
@@ -78,11 +78,32 @@ mutate-sandboxed --mutants mutants.json --tree . --image sha256:<local image id>
   shared caches and proxy settings also runs with `GOTOOLCHAIN=local`, so a caller's explicit
   `GOTOOLCHAIN` cannot switch or fetch before any of this. The version read and the download share
   the run's command budget: the download gets what the read left. A `devel` go counts as newer
-  than every release. The report's `seed_go` records which go seeded (`path`, `version`, `source`).
-  **Trust:** the shared module cache is trusted, as the host's own go is. Go verified the toolchain
-  module against the checksum database when it extracted it there, but the runner does not re-verify
-  it: the `VERSION` check is an identity sanity check against a mislabelled directory, not proof of
-  the bytes, and anyone who can write into the shared cache can replace the toolchain.
+  than every release. The report's `seed_go` records which go seeded (`path`, `version`, `source`; for a cached toolchain also `copied_from` and `h1`).
+  **The toolchain's copy (TXE-9677).** Before the seed runs a cached toolchain, the runner reads the
+  module's `cache/download/golang.org/toolchain/@v/v0.0.1-<name>.<GOHOSTOS>-<GOHOSTARCH>.ziphash` once
+  (a regular file, never through a link, holding one `h1:` hash), then copies the toolchain into
+  `<work dir>/seed-toolchain`, hashing the exact bytes it writes, and runs the copy's `bin/go` only
+  when the copy's dirhash `h1` equals that `.ziphash`. The only file left out of the hash is the
+  `go.mod` go writes beside each `_go.mod` when it first uses a toolchain, and only when its bytes are
+  the `_go.mod`'s. Refused with exit 2, the version and paths named, never run: a missing or malformed
+  `.ziphash`; a symlink, a special file or a name with a newline in the tree; a file that changes, or
+  an entry that appears, goes or changes, during the copy (the tree is walked again afterwards); more
+  than 50000 files and directories, 2 GiB or 64 levels; and a copy whose `h1` is not the `.ziphash`
+  (a changed, deleted or extra file). The copy's time is bounded by the command budget and at most
+  300 s (exit 6). The copy's files are mode 0500 when go itself marks them executable (everything
+  under `bin` and `pkg/tool`, and `lib` files named `go_?*_?*_exec`) and 0400 otherwise, whatever
+  their modes in the cache, and its directories are 0500. The copy is removed after the seed, whatever
+  the outcome. It costs about 1.3 s for go1.27.4 darwin-arm64 (12072 files, 222.9 MB), plus about
+  0.55 s to remove, and is paid only when the host go is older than the go line.
+  **Threat model.** The sandbox defends against mutants and mis-run tools, and neither gets a mount of
+  the shared cache. The residual risk is an accidental or partial change to the cache, and the
+  `.ziphash` check catches it. The `.ziphash` is mutable together with the tree, so this is
+  corruption detection under the trusted-host and trusted-cache model, not independent authenticity
+  verification: a deliberate, coordinated replacement of the tree and its `.ziphash` is out of scope.
+  A deliberate writer with the runner's uid already owns its trust root (the launcher, the go on PATH,
+  docker, the checkout), so an independent anchor would buy nothing against it. **Limit:** exec bits
+  are not hashed (an `h1` covers names and contents only); the copy's modes come from the fixed policy
+  above. The `VERSION` check stays an identity sanity check against a mislabelled directory.
   Before TXE-9667 a host go older than go.mod's `go` line, with `GOTOOLCHAIN=local` in the caller's
   go env file, refused every run at the seed (TXE-9666: Homebrew go 1.27.3, dagu's go.mod at 1.27.4).
 - **Host checks after every run.** The identity (device, inode and, where the filesystem records

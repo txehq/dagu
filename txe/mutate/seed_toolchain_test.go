@@ -174,7 +174,7 @@ func goCalls(t *testing.T, log string) []goCall {
 // host's PATH. The host go's version and platform are read from that binary itself under
 // GOTOOLCHAIN=local, so a caller's GOTOOLCHAIN cannot make them describe a different toolchain.
 // A host go older than go.mod's go line seeds with the matching official toolchain already cached
-// in the shared module cache (run in place, owned caches), and is refused, naming the version and
+// in the shared module cache (as a hash-checked owned copy since TXE-9677; owned caches), and is refused, naming the version and
 // the path, when that toolchain is absent or is not what its directory says. Every seed runs with
 // GOTOOLCHAIN=local, whatever the caller set, so no seed switches or fetches a toolchain. The red
 // form of the first case is TXE-9666's refusal: "go: go.mod requires go >= 1.27.4 (running go
@@ -245,19 +245,16 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 				t.Setenv("GOTOOLCHAIN", "") // restored after the test
 				require.NoError(t, os.Unsetenv("GOTOOLCHAIN"))
 			}
-			var tcGo string
+			writableOnCleanup(t, f.workRoot)
 			if tc.cached != "" {
-				dir := filepath.Join(f.modcache, "golang.org", "toolchain@v0.0.1-"+tc.cached+"."+goos+"-"+goarch)
-				require.NoError(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
-				tcGo = filepath.Join(dir, "bin", "go")
-				require.NoError(t, os.WriteFile(tcGo, []byte(fakeGoProg(goLog, strings.TrimPrefix(tc.cached, "go"), "{}")), 0o755))
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "VERSION"), []byte(tc.version+"\ntime 2026-12-01T00:00:00Z\n"), 0o644))
+				// With the .ziphash go records at extraction (TXE-9677), so only VERSION can disagree.
+				cacheToolchain(t, f.modcache, tc.cached, goos, goarch, fakeGoProg(goLog, strings.TrimPrefix(tc.cached, "go"), "{}"), tc.version)
 			}
 
 			report := filepath.Join(f.root, "report.json")
 			cmd := exec.Command(python(t), "-I", "-B", script(t, "mutate-sandboxed.py"), "--mutants",
 				f.mutants(t, []map[string]any{cleanupMutant}), "--tree", f.tree, "--workdir-root", f.workRoot,
-				"--docker", f.docker, "--report", report, "--image", "fixture-image", "--", "sh", "check.sh")
+				"--docker", f.docker, "--report", report, "--keep", "--image", "fixture-image", "--", "sh", "check.sh")
 			out, _ := cmd.CombinedOutput()
 			require.Equal(t, tc.wantCode, cmd.ProcessState.ExitCode(), string(out))
 			for _, w := range tc.wantOut {
@@ -286,10 +283,6 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 			d := downloads[0]
 			if tc.wantGo == "host" {
 				assert.Equal(t, filepath.Join(bin, "go"), d.Go)
-			} else {
-				realGo, err := filepath.EvalSymlinks(tcGo)
-				require.NoError(t, err)
-				assert.Equal(t, realGo, d.Go, "the cached toolchain seeds, in place")
 			}
 			assert.Equal(t, "local", d.Env["GOTOOLCHAIN"], "every seed runs the chosen go as itself")
 			realMod, err := filepath.EvalSymlinks(f.modcache)
@@ -307,6 +300,14 @@ func TestSeedToolchainFollowsGoMod(t *testing.T) {
 			seedGo, ok := rep["seed_go"].(map[string]any)
 			require.True(t, ok, "the report records which go seeded")
 			assert.Equal(t, d.Go, seedGo["path"])
+			if tc.wantGo != "host" {
+				// TXE-9677: the cached toolchain seeds from its owned, hash-checked copy, never in place.
+				workdir, _ := rep["workdir"].(string)
+				assert.Equal(t, filepath.Join(workdir, "seed-toolchain", "bin", "go"), d.Go)
+				assert.Equal(t, "cached toolchain", seedGo["source"])
+				assert.Equal(t, tc.wantGo, seedGo["version"])
+				assert.Contains(t, seedGo["copied_from"], "toolchain@v0.0.1-"+tc.wantGo+"."+goos+"-"+goarch)
+			}
 		})
 	}
 }
